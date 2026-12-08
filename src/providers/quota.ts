@@ -97,7 +97,7 @@ const VENICE_BASE_URL = "https://api.venice.ai/api/v1";
 const SYNTHETIC_BASE_URL = "https://api.synthetic.new/v2";
 const DEEPINFRA_BASE_URL = "https://api.deepinfra.com";
 const NEURALWATT_BASE_URL = "https://api.neuralwatt.com/v1";
-const MIMO_TOKEN_PLAN_USAGE_URL = "https://platform.xiaomimimo.com/api/v1/tokenPlan/usage";
+const MIMO_TOKEN_PLAN_USAGE_URL = "https://mimo.mi.com/platform/api/v1/tokenPlan/usage";
 const XAI_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing";
 const XAI_CREDITS_URL = `${XAI_BILLING_URL}?format=credits`;
 /** Keep a failed probe's previous row at most this long before dropping it. */
@@ -3155,7 +3155,7 @@ async function maybeFetchProviderQuota(
     // probe to run — the row is the active account's last in-band observation.
     if (provider.authMode === "oauth" && hasPassiveAccountQuota(name)) return fetchPassiveProviderQuota(name);
     const reader = keyQuotaReaderForProvider(name, provider);
-    return reader ? reader(name, provider) : null;
+    return reader ? await reader(name, provider) : null;
   } catch {
     return null;
   }
