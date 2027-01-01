@@ -1,8 +1,4 @@
-/**
- * RSS memory watchdog (#314 WP3): ring bound, rate-limited warn, idempotent
- * start, singleton accessor, and the /api/system/memory endpoint shape.
- */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import {
   getActiveMemoryWatchdog,
   observedMemoryCounter,
@@ -86,7 +82,6 @@ describe("startMemoryWatchdog", () => {
     expect(warns.length).toBe(1);
     expect(warns[0]).toContain("observed memory 600MB (rss)");
     expect(warns[0]).toContain("500MB");
-    // No paths/hostnames in the warn line.
     expect(warns[0]).not.toContain("/Users/");
     expect(warns[0]).not.toContain("C:\\");
   });
@@ -168,6 +163,151 @@ describe("startMemoryWatchdog", () => {
     first.stop(); // already superseded — must not null out `second`
     expect(getActiveMemoryWatchdog()).toBe(second);
   });
+
+  test("idle GC gates independently on reserve threshold, active turns, and 60s cooldown", () => {
+    jest.useFakeTimers();
+    try {
+      let nowMs = 10_000;
+      let turns = 0;
+      let reserveBytes = 16 * 1024 * 1024; // below default 32 MiB threshold
+      let gcCalls = 0;
+      const wd = startMemoryWatchdog({
+        intervalMs: 1_000,
+        ringSize: 20,
+        now: () => nowMs,
+        sample: () => sampleAt(nowMs, 100),
+        getActiveTurnCount: () => turns,
+        heapStats: () => ({ heapSize: 64 * 1024 * 1024, heapCapacity: 64 * 1024 * 1024 + reserveBytes }),
+        forceGc: () => { gcCalls += 1; },
+        warn: () => {},
+      });
+
+      jest.advanceTimersByTime(1_000);
+      expect(gcCalls).toBe(0);
+      expect(wd.snapshot().gcRuns).toBe(0);
+
+      reserveBytes = 32 * 1024 * 1024;
+      turns = 1;
+      nowMs += 1_000;
+      jest.advanceTimersByTime(1_000);
+      expect(gcCalls).toBe(0);
+      expect(wd.snapshot().gcRuns).toBe(0);
+
+      turns = 0;
+      nowMs += 1_000;
+      jest.advanceTimersByTime(1_000);
+      expect(gcCalls).toBe(1);
+      expect(wd.snapshot().gcRuns).toBe(1);
+
+      nowMs += 59_999;
+      jest.advanceTimersByTime(1_000);
+      expect(gcCalls).toBe(1);
+      expect(wd.snapshot().gcRuns).toBe(1);
+
+      turns = 1;
+      nowMs += 1;
+      jest.advanceTimersByTime(1_000);
+      expect(gcCalls).toBe(1);
+      expect(wd.snapshot().gcRuns).toBe(1);
+
+      turns = 0;
+      nowMs += 1_000;
+      jest.advanceTimersByTime(1_000);
+      expect(gcCalls).toBe(2);
+      expect(wd.snapshot().gcRuns).toBe(2);
+
+      const replacement = startMemoryWatchdog({
+        intervalMs: 60_000,
+        now: () => nowMs,
+        sample: () => sampleAt(nowMs, 100),
+        warn: () => {},
+      });
+      expect(replacement.snapshot().gcRuns).toBe(0);
+    } finally {
+      getActiveMemoryWatchdog()?.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  test("idle GC stays disabled when getActiveTurnCount is omitted and tolerates throwing hooks", () => {
+    jest.useFakeTimers();
+    try {
+      let gcCalls = 0;
+      let nowMs = 1_000;
+      const withoutTurns = startMemoryWatchdog({
+        intervalMs: 1_000,
+        now: () => nowMs,
+        sample: () => sampleAt(nowMs, 100),
+        heapStats: () => ({ heapSize: 0, heapCapacity: 128 * 1024 * 1024 }),
+        forceGc: () => { gcCalls += 1; },
+        warn: () => {},
+      });
+      jest.advanceTimersByTime(2_000);
+      expect(gcCalls).toBe(0);
+      expect(withoutTurns.snapshot().gcRuns).toBe(0);
+
+      const throwing = startMemoryWatchdog({
+        intervalMs: 1_000,
+        now: () => (nowMs += 1_000),
+        sample: () => sampleAt(nowMs, 100),
+        getActiveTurnCount: () => 0,
+        heapStats: () => ({ heapSize: 0, heapCapacity: 128 * 1024 * 1024 }),
+        forceGc: () => { throw new Error("gc failed"); },
+        warn: () => {},
+      });
+      jest.advanceTimersByTime(1_000);
+      expect(throwing.snapshot().samples.length).toBe(1);
+      expect(throwing.snapshot().gcRuns).toBe(0);
+
+      // Non-finite heapStats fail closed even when gcReserveThresholdBytes is 0.
+      for (const badStats of [
+        { heapSize: Number.NaN, heapCapacity: 128 * 1024 * 1024 },
+        { heapSize: 0, heapCapacity: Number.POSITIVE_INFINITY },
+      ]) {
+        const bad = startMemoryWatchdog({
+          intervalMs: 1_000,
+          now: () => (nowMs += 60_000),
+          sample: () => sampleAt(nowMs, 100),
+          getActiveTurnCount: () => 0,
+          gcReserveThresholdBytes: 0,
+          heapStats: () => badStats,
+          forceGc: () => { gcCalls += 1; },
+          warn: () => {},
+        });
+        jest.advanceTimersByTime(1_000);
+        expect(gcCalls).toBe(0);
+        expect(bad.snapshot().gcRuns).toBe(0);
+      }
+    } finally {
+      getActiveMemoryWatchdog()?.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  test("default bun:jsc heapStats loader runs idle GC once per minute and respects stop()", async () => {
+    let gcCalls = 0;
+    let nowMs = 100_000;
+    const wd = startMemoryWatchdog({
+      intervalMs: 10,
+      ringSize: 20,
+      now: () => nowMs,
+      sample: () => sampleAt(nowMs, 100),
+      getActiveTurnCount: () => 0,
+      gcReserveThresholdBytes: 0,
+      forceGc: () => { gcCalls += 1; },
+      warn: () => {},
+    });
+    const deadline = Date.now() + 2_000;
+    while (gcCalls < 1 && Date.now() < deadline) {
+      await Bun.sleep(5);
+    }
+    expect(gcCalls).toBe(1);
+    expect(wd.snapshot().gcRuns).toBe(1);
+    wd.stop();
+    nowMs += 120_000;
+    await Bun.sleep(30);
+    expect(gcCalls).toBe(1);
+  });
 });
 
 describe("GET /api/system/memory", () => {
@@ -199,17 +339,22 @@ describe("GET /api/system/memory", () => {
 	        spillLastWriteFailureOrigin: string | null;
 	        spillAclRetryReturnedTimeouts: number;
 	        spillAclTimeoutMemoRefusals: number;
+	        spillCapacityRefusals: number; spillHeadroomEvictions: number;
 	        spillLastWriteFailureAt: number | null;
 	        spillLastWriteSuccessAt: number | null;
 	        replayScopeMismatchDrops: number;
 	      };
+      responseSpill: {
+        scanned: number; truncated: boolean; files: number; bytes: number;
+        ownedFiles: number; ownedBytes: number; orphanFiles: number; orphanBytes: number;
+      };
 	      appOwnedBytes: ReturnType<typeof appOwnedBytesSnapshot>;
 	      inspectionCounters: {
 	        frameBufferHighWaterBytes: number; completedItemsMaxCount: number; frameCapOverflows: number;
 	        itemCapEvictions: number; postCancelDrainStops: number;
 	      };
 	      streamMode: string; eagerRelay: unknown;
-	      watchdog: { samples: unknown[]; warnThresholdBytes: number; observedBytes: number; observedMetric: string } | null;
+	      watchdog: { samples: unknown[]; warnThresholdBytes: number; observedBytes: number; observedMetric: string; gcRuns: number } | null;
 	      activeTurnCount: number; isDraining: boolean;
 	    };
     expect(body.pid).toBe(process.pid);
@@ -224,8 +369,12 @@ describe("GET /api/system/memory", () => {
     // responseState is a scalar-only continuation-store attribution block: numbers plus fixed
     // enum/null fields (no paths, messages, tokens, or account identifiers).
     // The exact count is pinned on purpose: a new field must be reviewed for privacy safety
-    // before it reaches this surface. 20 after #3522 added failure origins and counters.
-    expect(Object.keys(body.responseState)).toHaveLength(20);
+    // before it reaches this surface. 20 after #3522 added failure origins and counters; 22 after
+    // #6747 added the disk-cap refusal and admission-eviction counts (cumulative integers only).
+    expect(Object.keys(body.responseState)).toHaveLength(22);
+    for (const field of ["spillCapacityRefusals", "spillHeadroomEvictions"] as const) {
+      expect(Number.isSafeInteger(body.responseState[field]) && body.responseState[field] >= 0).toBe(true);
+    }
     const {
       spillWriteStatus,
       spillLastWriteFailureCode,
@@ -247,6 +396,15 @@ describe("GET /api/system/memory", () => {
     expect(spillLastWriteFailureAt === null || Number.isFinite(spillLastWriteFailureAt)).toBe(true);
     expect(spillLastWriteSuccessAt === null || Number.isFinite(spillLastWriteSuccessAt)).toBe(true);
     expect(body.responseState.count).toBeGreaterThanOrEqual(0);
+    // responseSpill is the dry-run spill-directory report: scalar-only counts and a
+    // truncation flag — no paths, filenames, or response ids.
+    expect(Object.keys(body.responseSpill).sort()).toEqual([
+      "bytes", "files", "orphanBytes", "orphanFiles", "ownedBytes", "ownedFiles", "scanned", "truncated",
+    ]);
+    expect(typeof body.responseSpill.truncated).toBe("boolean");
+    const { truncated: _truncated, ...numericSpill } = body.responseSpill;
+    expect(Object.values(numericSpill)
+      .every(value => typeof value === "number" && Number.isFinite(value))).toBe(true);
     expect(body.appOwnedBytes).toEqual({
       budgetBytes: expect.any(Number),
       retainedBytes: expect.any(Number),
@@ -279,6 +437,7 @@ describe("GET /api/system/memory", () => {
 	    expect(body.watchdog!.samples.length).toBeLessThanOrEqual(60);
 	    expect(typeof body.watchdog!.observedBytes).toBe("number");
 	    expect(["rss", "external", "arrayBuffers"]).toContain(body.watchdog!.observedMetric);
+	    expect(body.watchdog!.gcRuns).toBe(0);
 	    expect(typeof body.activeTurnCount).toBe("number");
 	    expect(body.activeTurnCount).toBeGreaterThanOrEqual(0);
 	    expect(typeof body.isDraining).toBe("boolean");
@@ -292,6 +451,33 @@ describe("GET /api/system/memory", () => {
     expect(body.watchdog).toBeNull();
   });
 
+  test("GET /api/system/memory reports watchdog.gcRuns for the active instance", async () => {
+    let nowMs = 5_000;
+    let gcCalls = 0;
+    jest.useFakeTimers();
+    try {
+      startMemoryWatchdog({
+        intervalMs: 1_000,
+        now: () => nowMs,
+        sample: () => sampleAt(nowMs, 100),
+        getActiveTurnCount: () => 0,
+        heapStats: () => ({ heapSize: 16 * 1024 * 1024, heapCapacity: 64 * 1024 * 1024 }),
+        forceGc: () => { gcCalls += 1; },
+        warn: () => {},
+      });
+      jest.advanceTimersByTime(1_000);
+      nowMs += 60_000;
+      jest.advanceTimersByTime(1_000);
+      expect(gcCalls).toBe(2);
+    } finally {
+      jest.useRealTimers();
+    }
+    const req = new Request("http://127.0.0.1:10100/api/system/memory");
+    const res = await handleManagementAPI(req, new URL(req.url), config());
+    const body = await res!.json() as { watchdog: { gcRuns: number } | null };
+    expect(body.watchdog?.gcRuns).toBe(2);
+  });
+
   test("serializes only an allowlisted Bun runtime provenance, omitting it otherwise (#848)", async () => {
     const inherited = process.env.OCX_BUN_RUNTIME_SOURCE;
     const read = async (): Promise<{ bunRuntimeSource?: unknown; bunRevision?: unknown }> => {
@@ -300,36 +486,30 @@ describe("GET /api/system/memory", () => {
       return await res!.json() as { bunRuntimeSource?: unknown; bunRevision?: unknown };
     };
     try {
-      for (const source of ["override", "bundled", "process"]) {
-        process.env.OCX_BUN_RUNTIME_SOURCE = source;
-        // Source alone is not enough: the marker must name THIS executable.
-        expect((await read()).bunRuntimeSource).toBeUndefined();
-        process.env.OCX_BUN_RUNTIME_PATH = process.execPath;
-        expect((await read()).bunRuntimeSource).toBe(source);
-        delete process.env.OCX_BUN_RUNTIME_PATH;
-      }
-      // A mismatched recorded path describes another binary — stay absent.
-      process.env.OCX_BUN_RUNTIME_SOURCE = "override";
-      process.env.OCX_BUN_RUNTIME_PATH = "/usr/local/bin/definitely-not-this-bun";
-      expect((await read()).bunRuntimeSource).toBeUndefined();
-      delete process.env.OCX_BUN_RUNTIME_PATH;
-      delete process.env.OCX_BUN_RUNTIME_SOURCE;
-      // An unset or unrecognized marker must leave the field absent rather than
-      // shipping a value doctor would then have to distrust.
-      const unset = await read();
-      expect(unset.bunRuntimeSource).toBeUndefined();
-      expect(typeof unset.bunRevision).toBe("string");
+      // The env-marker matrix itself — every allowlisted source, the pair contract,
+      // a mismatched recorded path, and absent or unrecognized markers — is exercised
+      // directly against the serialization target in
+      // tests/ci-workflows/bun-runtime.test.ts ("reportedBunRuntimeSource (#848
+      // launch-time provenance)"), with assertions identical to the ones this test
+      // used to route through eight full memory snapshots (~600 ms each on the
+      // shared CI runners, over this test's own deadline twice in unrelated PRs).
+      // What only this test can still prove is the wiring: the route answers THIS
+      // field from THAT function. One read per wire shape is the whole cost of that.
+      process.env.OCX_BUN_RUNTIME_SOURCE = "bundled";
+      process.env.OCX_BUN_RUNTIME_PATH = process.execPath;
+      const reported = await read();
+      expect(reported.bunRuntimeSource).toBe("bundled");
+      expect(typeof reported.bunRevision).toBe("string");
 
-      process.env.OCX_BUN_RUNTIME_SOURCE = "system";
+      delete process.env.OCX_BUN_RUNTIME_SOURCE;
+      delete process.env.OCX_BUN_RUNTIME_PATH;
       expect((await read()).bunRuntimeSource).toBeUndefined();
     } finally {
       if (inherited === undefined) delete process.env.OCX_BUN_RUNTIME_SOURCE;
       else process.env.OCX_BUN_RUNTIME_SOURCE = inherited;
       delete process.env.OCX_BUN_RUNTIME_PATH;
     }
-    // The route costs ~600 ms per read on the shared CI runners, and this test makes
-    // eight of them — marginally over bun's 5 s default on a loaded box.
-  }, 20_000);
+  });
 
   test("GET system memory includes privacy-safe appOwnedBytes scalars", async () => {
     registerDefaultAppOwnedMemoryStores();
@@ -338,8 +518,8 @@ describe("GET /api/system/memory", () => {
       appOwnedBytes: ReturnType<typeof appOwnedBytesSnapshot>;
     };
     expect(Object.keys(body.appOwnedBytes.stores).sort()).toEqual([
-      "antigravity_replay", "claude_debug", "crash_ring", "cursor_blobs", "image_normalize",
-      "injection_debug", "model_cache", "provider_debug", "request_log", "responses_continuation",
+      "antigravity_replay", "claude_debug", "crash_ring", "cursor_blobs", "gemini_interactions", "image_normalize",
+      "injection_debug", "model_cache", "native_control_replay", "provider_debug", "request_log", "responses_continuation",
       "usage_snapshot", "usage_summary", "vision_descriptions",
     ]);
     expect(Object.values(body.appOwnedBytes.stores).flatMap(snapshot => Object.values(snapshot))

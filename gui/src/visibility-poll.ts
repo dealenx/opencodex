@@ -1,35 +1,15 @@
-/**
- * Shared visibility-aware interval for the dashboard's raw pollers.
- *
- * The client-resource layer already suspends its store timers while hidden; raw
- * setInterval pollers (log viewers, settings cards, OAuth status) hand-rolled the
- * same pattern nine different ways — most without any visibility handling, so a
- * background tab kept paying full poll cost. This helper is the one place that
- * owns the rule: while document.hidden there is no interval and no callback; on
- * visible-again one make-up tick fires immediately, then the cadence resumes.
- */
+import { hostDocumentHidden, onHostVisibilityChange } from "./host-visibility";
 
-export type VisibilityPollOptions = {
-  /**
-   * Default true: hidden tabs neither tick nor hold a timer. Set false only for
-   * polls whose whole purpose is noticing something happening off-screen (a
-   * restarted server answering, for instance).
-   */
+type VisibilityPollOptions = {
   pauseWhenHidden?: boolean;
   /** Fire the callback once on start. Default false. */
   immediate?: boolean;
 };
 
 function hiddenNow(): boolean {
-  return typeof document !== "undefined" && document.visibilityState === "hidden";
+  return hostDocumentHidden();
 }
 
-/**
- * Schedule through `window` when it exists. Every migrated poller used
- * `window.setInterval`, and their tests intercept it there — the bare global binds
- * to a different timer scope than the code this helper replaced, which both hides
- * the poll from that instrumentation and changes its lifetime semantics.
- */
 function scheduleInterval(fn: () => void, ms: number): ReturnType<typeof setInterval> {
   if (typeof window !== "undefined" && typeof window.setInterval === "function") {
     return window.setInterval(fn, ms) as unknown as ReturnType<typeof setInterval>;
@@ -45,10 +25,6 @@ function cancelInterval(handle: ReturnType<typeof setInterval>): void {
   clearInterval(handle);
 }
 
-/**
- * Start an interval that exists only while the tab is visible (unless opted out).
- * Returns stop(), which removes the timer and the visibility listener in any state.
- */
 export function startVisibilityPoll(
   callback: () => void,
   intervalMs: number,
@@ -95,16 +71,12 @@ export function startVisibilityPoll(
   } else {
     arm();
   }
-  if (pauseWhenHidden && typeof document !== "undefined") {
-    document.addEventListener("visibilitychange", onVisibility);
-  }
+  const unsubscribeVisibility = pauseWhenHidden ? onHostVisibilityChange(onVisibility) : null;
   if (options?.immediate) tick();
 
   return () => {
     stopped = true;
     disarm();
-    if (pauseWhenHidden && typeof document !== "undefined") {
-      document.removeEventListener("visibilitychange", onVisibility);
-    }
+    unsubscribeVisibility?.();
   };
 }

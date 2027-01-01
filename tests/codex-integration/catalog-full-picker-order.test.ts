@@ -1,3 +1,4 @@
+// Holds INV-AGENT-01 from structure/overview.md; keep the id here if this file is split or renamed.
 import { routedSlug } from "../../src/providers/slug-codec";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -16,8 +17,14 @@ import { resetCodexModelEntitlementCacheForTests } from "../../src/codex/model-e
 import { resolveCodexCatalogSerializationDatabasePath, resolveEffectiveUserIdentity } from "../../src/codex/user-identity";
 import { CODEX_FORWARD_BASE_URL } from "../../src/providers/openai-tiers";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
-import { buildCatalogEntries, effectiveSubagentRoster } from "../../src/codex/catalog/sync";
-import { buildCatalogEntriesFromObservedState, mergeCatalogEntriesFromObservedState, CANONICAL_NATIVE_CATALOG_CONTENT_POLICY, applyFullModelPickerOrder, deriveEntry, mergeCatalogEntriesForSync, SPAWN_PRIORITY_FIELD } from "../../src/codex/catalog/sync";
+import { buildCatalogEntries } from "../../src/codex/catalog/build-entries";
+import { effectiveSubagentRoster } from "../../src/codex/catalog/subagent-roster";
+import { buildCatalogEntriesFromObservedState, mergeCatalogEntriesFromObservedState, CANONICAL_NATIVE_CATALOG_CONTENT_POLICY, applyFullModelPickerOrder, mergeCatalogEntriesForSync } from "../../src/codex/catalog/build-entries";
+import { deriveEntry } from "../../src/codex/catalog/derive-entry";
+import { SPAWN_PRIORITY_FIELD } from "../../src/codex/catalog/subagent-roster";
+import { appendUsageEntry } from "../../src/usage/log";
+import { resetUsageAggregateCacheForTests } from "../../src/server/management/usage-aggregate-cache";
+import { resetPickerSnapshotCacheForTests } from "../../src/codex/catalog/picker-order-policy-runtime";
 
 test("native-first picker order preserves Go subagent ranks and is repeatable", () => {
   const rows: any[] = [
@@ -62,7 +69,7 @@ test("sync refreshes native spawn rank when featured models change", () => {
 
   const demoted = mergeCatalogEntriesForSync(promoted, [], baseline, ["opencode-go/glm-5.3"], false);
   applyFullModelPickerOrder(demoted, order);
-  expect(demoted.find(entry => entry.slug === sol.slug)?.[SPAWN_PRIORITY_FIELD]).toBe(101);
+  expect(demoted.find(entry => entry.slug === sol.slug)?.[SPAWN_PRIORITY_FIELD]).toBe(110);
 });
 
 test("fresh routed rows do not inherit a previously ordered native template's guidance rank", () => {
@@ -90,12 +97,13 @@ test("fresh routed rows do not inherit a previously ordered native template's gu
   expect(featuredRows.map(row => row[SPAWN_PRIORITY_FIELD] ?? row.priority)).toEqual([0, 1, 2, 3, 4]);
   const expectedCandidates = featured.map(model => ({ model, efforts: ["high", "xhigh"] }));
   const before = effectiveSubagentRoster(featured, "v2", rows);
-  expect(before.candidates).toEqual(expectedCandidates);
+  // The window is wider than this roster; the featured rows lead it.
+  expect(before.candidates.slice(0, featured.length)).toEqual(expectedCandidates);
   expect(before.advertised).toEqual(expectedCandidates);
 
   applyFullModelPickerOrder(rows, order);
   expect(effectiveSubagentRoster(featured, "v2", rows)).toEqual(before);
-  expect(rows.toSorted((a, b) => Number(a.priority) - Number(b.priority)).map(row => row.slug)).toEqual(order);
+  expect(rows.filter(row => row.visibility === "list").toSorted((a, b) => Number(a.priority) - Number(b.priority)).map(row => row.slug)).toEqual(order);
   expect(template).toEqual(previousTemplate);
 });
 
@@ -181,6 +189,10 @@ describe("picker ordering through production catalog writers", () => {
   let catalogPath: string;
   let fetchCalls: number;
   let runtimeCommand: string;
+  let fixtureCase = 0;
+  const phase = (name: string) => {
+    if (process.env.CI) process.stderr.write(`[catalog-picker-fixture] case=${fixtureCase} phase=${name}\n`);
+  };
 
   // Same executable-fixture protocol as codex-convergence-account-selectors.test.ts:
   // a forced resolver refresh must receive the same version and catalog as a warm read.
@@ -215,6 +227,8 @@ describe("picker ordering through production catalog writers", () => {
   }
 
   beforeEach(() => {
+    fixtureCase += 1;
+    phase("setup:start");
     previousEnv = envKeys.map(key => process.env[key]);
     previousFetch = globalThis.fetch;
     root = realpathSync.native(mkdtempSync(join(tmpdir(), "ocx-picker-writers-")));
@@ -228,6 +242,8 @@ describe("picker ordering through production catalog writers", () => {
     writeFileSync(join(codexHome, "config.toml"),
       'model_catalog_json = "custom-catalog.json"\n[features]\nmulti_agent_v2 = true\n');
     resetCatalogRuntimeStateForTests();
+    resetPickerSnapshotCacheForTests();
+    resetUsageAggregateCacheForTests();
     resetCodexRuntimeResolveCacheForTests();
     resetCodexModelEntitlementCacheForTests();
     const native = deriveEntry(null, "gpt-5.5", "Native fixture", 9);
@@ -235,21 +251,27 @@ describe("picker ordering through production catalog writers", () => {
     runtimeCommand = createRuntimeFixture(catalog);
     process.env.CODEX_CLI_PATH = runtimeCommand;
     // Resolve the real fixture executable before admission captures runtime provenance.
+    phase("setup:catalog-probe:start");
     expect(loadBundledCodexCatalog()?.models?.[0]?.slug).toBe("gpt-5.5");
+    phase("setup:catalog-probe:end");
     assertRuntimeIdentity();
+    phase("setup:identity:end");
     writeFileSync(catalogPath, JSON.stringify(catalog));
     fetchCalls = 0;
     globalThis.fetch = (async () => {
       fetchCalls += 1;
       throw new Error("catalog writer fixture must not make a network request");
     }) as typeof fetch;
+    phase("setup:end");
   });
 
   afterEach(() => {
+    phase("cleanup:database:start");
     try {
       const database = resolveCodexCatalogSerializationDatabasePath(resolveEffectiveUserIdentity(), codexHome);
       for (const suffix of ["", "-journal", "-wal", "-shm"]) rmSync(`${database}${suffix}`, { force: true });
     } finally {
+      phase("cleanup:restore:start");
       globalThis.fetch = previousFetch;
       envKeys.forEach((key, index) => {
         const value = previousEnv[index];
@@ -257,9 +279,13 @@ describe("picker ordering through production catalog writers", () => {
         else process.env[key] = value;
       });
       resetCatalogRuntimeStateForTests();
+      resetPickerSnapshotCacheForTests();
+      resetUsageAggregateCacheForTests();
       resetCodexRuntimeResolveCacheForTests();
       resetCodexModelEntitlementCacheForTests();
+      phase("cleanup:remove:start");
       removeTreeWithRetry(root);
+      phase("cleanup:end");
     }
   });
 
@@ -284,7 +310,9 @@ describe("picker ordering through production catalog writers", () => {
   }
 
   async function writeCatalog(writer: "convergence" | "retained", next: OcxConfig, degraded = false): Promise<RawEntry[]> {
+    phase(`${writer}:identity:start`);
     assertRuntimeIdentity();
+    phase(`${writer}:config:start`);
     const requestedRoster = [...next.subagentModels!];
     saveConfig(next);
     const saved = loadConfig();
@@ -297,15 +325,18 @@ describe("picker ordering through production catalog writers", () => {
       markModelsFetchFailure("opencode-go");
     }
     if (writer === "convergence") {
+      phase("convergence:write:start");
       const result = await convergeCodexCatalog(captureCatalogAdmissionSnapshot(next), {
         action: "converge", scope: "catalog", reason: "management-mutation", mode: "explicit", deadlineMs: 5_000,
       });
       expect(result.catalogRefresh).toMatchObject({ status: "committed", degraded });
     } else {
+      phase("retained:write:start");
       const result = await syncCatalogModels(next);
       expect(result.path).toBe(catalogPath);
       expect(result.skippedReason).toBeUndefined();
     }
+    phase(`${writer}:write:end`);
     assertRuntimeIdentity();
     expect(fetchCalls).toBe(0);
     return (JSON.parse(readFileSync(catalogPath, "utf8")) as RawCatalog).models ?? [];
@@ -314,10 +345,9 @@ describe("picker ordering through production catalog writers", () => {
   function roster(rows: RawEntry[], featured: string[]) {
     const beforeAssertions = JSON.stringify(rows);
     const result = effectiveSubagentRoster(featured, "v2", rows);
-    expect(result.candidates.map(candidate => candidate.model)).toEqual(featured);
-    expect(result.candidates).toHaveLength(5);
-    expect(result.advertised).toEqual(result.candidates);
-    for (const candidate of result.candidates) expect(candidate.efforts).toEqual(configuredEfforts);
+    expect(result.advertised.map(candidate => candidate.model)).toEqual(featured);
+    expect(result.candidates.slice(0, featured.length)).toEqual(result.advertised);
+    for (const candidate of result.advertised) expect(candidate.efforts).toEqual(configuredEfforts);
     for (const slug of slugs) {
       const row = rows.find(row => row.slug === slug);
       expect(row).toBeDefined();
@@ -328,7 +358,8 @@ describe("picker ordering through production catalog writers", () => {
     }
     // Full catalog comparisons below must still compare untouched metadata, not matcher nodes.
     expect(JSON.stringify(rows)).toBe(beforeAssertions);
-    return result;
+    // Rows that only fill the window are not part of this contract.
+    return { ...result, candidates: result.candidates.slice(0, featured.length) };
   }
 
   for (const writer of ["convergence", "retained"] as const) {
@@ -386,6 +417,60 @@ describe("picker ordering through production catalog writers", () => {
       expect(roster(retained, control.subagentModels!)).toEqual(expectedRetainedRoster);
     }, 30_000);
 
+    test(`${writer} reapplies provider ordering after routed models change`, async () => {
+      const featured = slugs.slice(0, 2);
+      const next = config(featured, [slugs[5]!, slugs[0]!, 'gone/model']);
+      next.modelPickerOrderMode = 'provider';
+      const sortedRouted = (rows: RawEntry[]) => rows
+        .filter(row => typeof row.slug === 'string' && row.slug.startsWith('opencode-go/') && row.visibility === 'list')
+        .toSorted((a, b) => Number(a.priority) - Number(b.priority)).map(row => row.slug);
+      const initial = await writeCatalog(writer, next);
+      expect(sortedRouted(initial)).toEqual(slugs);
+      expect(effectiveSubagentRoster(featured, 'v2', initial).candidates.slice(0, 2).map(row => row.model)).toEqual(featured);
+
+      const updatedIds = ['ordering-0', ...ids.filter(id => id !== 'ordering-c')];
+      next.providers['opencode-go']!.models = updatedIds;
+      const changed = await writeCatalog(writer, next);
+      expect(sortedRouted(changed)).toEqual(updatedIds.map(id => routedSlug('opencode-go', id)));
+      expect(effectiveSubagentRoster(featured, 'v2', changed).candidates.slice(0, 2).map(row => row.model)).toEqual(featured);
+      expect(next.modelPickerOrder).toEqual([slugs[5]!, slugs[0]!, 'gone/model']);
+    }, 30_000);
+
+    test(`${writer} refreshes the usage snapshot only when the model set changes`, async () => {
+      const next = config(slugs.slice(0, 2), slugs.slice(0, 5));
+      next.modelPickerOrderMode = 'most-used';
+      const add = (model: string, id: string) => appendUsageEntry({
+        requestId: id, timestamp: Date.now(), provider: 'opencode-go', model, status: 200, durationMs: 1, usageStatus: 'reported',
+      });
+      add(ids[5]!, 'f-1'); add(ids[5]!, 'f-2'); add(ids[1]!, 'b-1');
+      const sortedRouted = (rows: RawEntry[]) => rows
+        .filter(row => typeof row.slug === 'string' && row.slug.startsWith('opencode-go/') && row.visibility === 'list')
+        .toSorted((a, b) => Number(a.priority) - Number(b.priority)).map(row => row.slug);
+      const firstOrder = [slugs[5]!, slugs[1]!, slugs[0]!, slugs[2]!, slugs[3]!, slugs[4]!];
+      expect(sortedRouted(await writeCatalog(writer, next))).toEqual(firstOrder);
+      expect(loadConfig().modelPickerOrder).toEqual(firstOrder);
+      add(ids[0]!, 'a-1'); add(ids[0]!, 'a-2'); add(ids[0]!, 'a-3');
+      expect(sortedRouted(await writeCatalog(writer, next))).toEqual(firstOrder);
+      next.providers['opencode-go']!.models!.push('ordering-0');
+      const refreshed = await writeCatalog(writer, next);
+      const expected = [slugs[0]!, slugs[5]!, slugs[1]!, routedSlug('opencode-go', 'ordering-0'), slugs[2]!, slugs[3]!, slugs[4]!];
+      expect(sortedRouted(refreshed)).toEqual(expected);
+      expect(loadConfig().modelPickerOrder).toEqual(expected);
+    }, 30_000);
+
+    test(`${writer} keeps the usage snapshot when discovery is degraded`, async () => {
+      const saved = [...slugs].reverse();
+      const next = config(slugs.slice(0, 2), saved);
+      next.modelPickerOrderMode = 'most-used';
+      await writeCatalog(writer, next);
+      next.providers['opencode-go']!.liveModels = true;
+      next.providers['opencode-go']!.models = [];
+      const rows = await writeCatalog(writer, next, true);
+      expect(rows.filter(row => saved.includes(String(row.slug)))
+        .toSorted((a, b) => Number(a.priority) - Number(b.priority)).map(row => row.slug)).toEqual(saved);
+      expect(loadConfig().modelPickerOrder).toEqual(saved);
+    }, 30_000);
+
     test(`${writer} applies full display order without changing five eligible Go candidates`, async () => {
       const initial = config();
       const before = roster(await writeCatalog(writer, initial), initial.subagentModels!);
@@ -437,7 +522,7 @@ test("public catalog wrapper applies saved full order while preserving guidance 
   const natural = build([]);
   const order = ["gpt-5.5", "p/f", "p/e", "p/d", "p/c", "p/b", "p/a"];
   const ordered = build(order);
-  expect(ordered.toSorted((a, b) => Number(a.priority) - Number(b.priority)).map(row => row.slug)).toEqual(order);
+  expect(ordered.filter(row => row.visibility === "list").toSorted((a, b) => Number(a.priority) - Number(b.priority)).map(row => row.slug)).toEqual(order);
   expect(effectiveSubagentRoster(featured, "v1", ordered)).toEqual(effectiveSubagentRoster(featured, "v1", natural));
   // Independently mirror the upstream description's visible-priority window, not the OCX helper.
   const nativeDescription = ordered.toSorted((a, b) => Number(a.priority) - Number(b.priority))

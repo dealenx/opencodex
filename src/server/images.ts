@@ -1,17 +1,9 @@
-/**
- * /v1/images/{generations,edits} relay (issue #83).
- *
- * codex-rs's standalone image_gen extension executes CLIENT-SIDE: it POSTs
- * `{base_url}/images/generations` (edits when reference images are attached) with the same
- * ChatGPT bearer auth it uses for chat. Under Design B injection base_url IS this proxy, so
- * without a route the tool died on the /v1/* JSON-404 guard. Only an OpenAI-family upstream
- * can serve these endpoints — routed providers (Cursor, Kiro, Gemini, …) have no image
- * generation surface — so the handler relays the body verbatim to the ChatGPT forward
- * provider, an OpenAI API-key provider, or an explicitly selected compatible custom provider and
- * passes the response through untouched:
- * codex's images client parses `{created, data:[{b64_json}]}` strictly and Debug-prints
- * error bodies into the model-visible failure, so upstream errors must stay legible.
- */
+import { noteArrivedRejection } from "../codex/refresh-grant-state";
+import { providerCapabilityRefusal } from "./provider-capability-refusal";
+import { CodexInstallationIdUnavailableError } from "../codex/installation-id";
+import { isolateCodexPoolClientMetadata, mergeCodexSelectedHeaders } from "../codex/forward-transport-headers";
+import { resolveProviderHeaders } from "../providers/provider-header-resolve";
+/** /v1/images/{generations,edits} relay. */
 import { formatErrorResponse } from "../bridge";
 import {
   CodexAccountCooldownError,
@@ -19,6 +11,7 @@ import {
   cooldownErrorResponse,
   CodexAuthContextError,
   CodexMainProfileDrainingError,
+  CodexModelAvailabilityError,
   CodexPoolAuthenticationError,
   CodexThreadAffinityExpiredError,
 } from "../codex/auth-context";
@@ -26,30 +19,55 @@ import { formatCodexProviderForLog } from "../codex/routing";
 import { signalWithTimeout } from "../lib/abort";
 import { readBoundedResponseBytes, type BoundedBytesResult } from "../lib/bounded-body";
 import { sidecarEnter } from "../lib/sidecar-tracker";
-import type { OcxConfig } from "../types";
+import { isNonReplayableResponse } from "../lib/upstream-retry";
+import type { OcxConfig, OcxUsage } from "../types";
+import { totalOnlyTokensFromResponsesPayload, usageFromResponsesPayload } from "./request-log-payload";
+import { MAX_RESPONSE_LOG_INSPECTION_BYTES } from "./response-log-body";
 import { resolveFirstUsableOpenAiSidecar, selectImagesProvider } from "../providers/openai-sidecar";
-import { getProviderRegistryEntry } from "../providers/registry";
+import { isProviderApiKeyPaused, ProviderApiKeyPausedError } from "../providers/api-key-pause";
+import { resolveCurrentProviderApiKeyTransport } from "../providers/api-key-selection";
+import { recordDistributedKeyFailure, selectProactiveApiKeyTransport } from "../providers/key-failover";
+import { requestPacingOverloadResponse } from "./responses/pacing-overload";
+import { getProviderRegistryEntry, providerCapabilityError, ProviderCapabilityError } from "../providers/registry";
 import { readJsonRequestBody, resolveInboundBodyLimitBytes } from "./request-decompress";
 import { ForwardAdmissionCredentialError, validateForwardAdmissionCredential } from "./auth-cors";
+import type { DataPlaneAdmission } from "./auth-cors";
+import { admissionScopeDenial } from "./admission-model-scope";
 import type { RequestLogContext } from "./request-log";
 import { codexLogAccountId, decodeRequestErrorResponse } from "./responses";
-import { getValidAccessToken, getOAuthCredentialProjectId } from "../oauth/index";
+import { getValidAccessToken, getOAuthCredentialProjectId, OAuthAccountPausedError } from "../oauth/index";
 import { safeAntigravityHttpErrorMessage } from "../adapters/google-errors";
 import { sanitizeUpstreamErrorText } from "../adapters/upstream-http-error";
 import { ANTIGRAVITY_REQUEST_UA } from "../adapters/google-antigravity-wire";
 import {
   decodeValidatedImageBase64,
   fetchPublicHttpsImage,
+  MAX_DECODED_BYTES_PER_IMAGE,
   MAX_ENCODED_BYTES_PER_IMAGE,
   sniffImageExtension,
   type PinnedDownloadFn,
 } from "../images/artifacts";
-import { findXaiProvider, resolveXaiImageAuthToken } from "../images/plan";
-import { callXaiImages } from "../images/xai-client";
+import {
+  findXaiProvider,
+  resolveStandaloneXaiImageBridgeTarget,
+  resolveXaiImageAuthToken,
+  STRICT_IMAGE_MODEL_HEADER,
+  STRICT_IMAGE_MODEL_RESPONSE_HEADER,
+} from "../images/plan";
+import { callXaiImages, XAI_DEFAULT_IMAGE_MODEL, XAI_MAX_EDIT_IMAGES } from "../images/xai-client";
 import type { AdmissionLease } from "../lib/admission";
 import { codexAccountSelectionForTurn } from "./lifecycle";
+import { codexModelAvailabilityErrorResponse, codexSidecarPoolErrorResponse } from "./responses/codex-auth-error";
 
-export type ImagesEndpoint = "generations" | "edits";
+type ImagesEndpoint = "generations" | "edits";
+
+function assertImagesUpstreamAuthorization(headers: Headers, config: OcxConfig): void {
+  const authorization = headers.get("authorization")?.trim() ?? "";
+  if (!/^Bearer[\t ]+[^\s,]+$/i.test(authorization)) {
+    throw new TypeError("invalid image upstream authorization");
+  }
+  validateForwardAdmissionCredential(headers, config);
+}
 
 /** Image generation is slow (tens of seconds); bound a hung upstream, not a working one. */
 const IMAGES_UPSTREAM_TIMEOUT_MS = 300_000;
@@ -61,6 +79,8 @@ const IMAGES_UPSTREAM_TIMEOUT_MS = 300_000;
  * combined decoded-byte and base64-encoded output budget across the whole batch.
  */
 export const IMAGES_RESPONSE_MAX_BYTES = 100 * 1024 * 1024;
+
+const XAI_EDIT_MAX_REQUEST_BYTES = 100 * 1024 * 1024;
 
 interface ImageResponseBytesOptions {
   signal?: AbortSignal;
@@ -78,12 +98,6 @@ function cancelUnlockedResponseBody(response: Response | undefined, reason?: unk
   }
 }
 
-/**
- * Read one image relay response as exact raw bytes under the same cap used by
- * the public handler. A trustworthy Content-Length can reject obvious excess
- * before attaching a reader; the streaming reader remains authoritative when
- * the header is absent or understated.
- */
 export async function readImageResponseBytes(
   response: Response,
   options: ImageResponseBytesOptions = {},
@@ -111,7 +125,141 @@ export async function readImageResponseBytes(
   return readBoundedResponseBytes(response, { maxBytes, signal });
 }
 
-const CCA_IMAGE_MODEL = "gemini-3.1-flash-image";
+/**
+ * Usage extraction from a successful image response shares the response-log metadata
+ * inspection bound. Larger bodies (typically multi-megabyte base64 images) are left
+ * undecoded; their request stays unreported instead of risking a second full-body parse.
+ */
+export const IMAGES_USAGE_MAX_JSON_BYTES = MAX_RESPONSE_LOG_INSPECTION_BYTES;
+
+type ImageResponseUsageObservation =
+  | { usage: OcxUsage }
+  | { totalTokens: number };
+
+/** Best-effort usage from complete JSON bytes; malformed or unsupported bodies yield undefined. */
+export function imageResponseUsageObservationFromBytes(
+  bytes: Uint8Array,
+  maxBytes = IMAGES_USAGE_MAX_JSON_BYTES,
+): ImageResponseUsageObservation | undefined {
+  if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) return undefined;
+  try {
+    const text = new TextDecoder().decode(bytes);
+    const payload: unknown = JSON.parse(text);
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+    const usageField = (payload as { usage?: unknown }).usage;
+    const usage = usageFromResponsesPayload(usageField);
+    if (usage) return { usage };
+    const totalTokens = totalOnlyTokensFromResponsesPayload(usageField);
+    return totalTokens !== undefined ? { totalTokens } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Detailed pair usage only; total-only observations stay on the observation seam. */
+export function imageResponseUsageFromBytes(
+  bytes: Uint8Array,
+  maxBytes = IMAGES_USAGE_MAX_JSON_BYTES,
+): OcxUsage | undefined {
+  const observation = imageResponseUsageObservationFromBytes(bytes, maxBytes);
+  return observation && "usage" in observation ? observation.usage : undefined;
+}
+
+export const CCA_IMAGE_MODEL = "gemini-3.1-flash-image";
+
+function strictImageModelMismatchError(requested: string | undefined, effective: string): Response {
+  return formatErrorResponse(
+    400,
+    "invalid_request_error",
+    `Strict image model enforcement refused substitution: requested "${requested ?? ""}" but route uses "${effective}".`,
+  );
+}
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/** An edit source xAI can fetch: an https URL without credentials, or a canonical image data URL. */
+function isXaiEditSourceUrl(value: string, start: number): boolean {
+  if (start > 0) {
+    if (value.length === start || (value.length - start) % 4 !== 0) return false;
+    const nonAlphabet = /[^A-Za-z0-9+/]/g;
+    nonAlphabet.lastIndex = start;
+    const firstNonAlphabet = nonAlphabet.exec(value)?.index;
+    if (firstNonAlphabet === undefined) return true;
+    const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
+    if (firstNonAlphabet !== value.length - padding) return false;
+    // Canonical padding leaves four unused bits before "==" or two before "=".
+    const lastSextet = BASE64_ALPHABET.indexOf(value[firstNonAlphabet - 1]!);
+    return (lastSextet & (padding === 2 ? 0x0f : 0x03)) === 0;
+  }
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.hostname !== "" && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+function collectXaiEditSources(
+  obj: Record<string, unknown>,
+  limits: { maxDecodedBytesPerImage: number; maxAggregateEncodedBytes: number } = {
+    maxDecodedBytesPerImage: MAX_DECODED_BYTES_PER_IMAGE,
+    maxAggregateEncodedBytes: XAI_EDIT_MAX_REQUEST_BYTES,
+  },
+): { sources: string[]; unusable: boolean; oversized: boolean } {
+  const sources = new Set<string>();
+  let unusable = false;
+  let oversized = false;
+  let aggregateEncodedBytes = 0;
+  const add = (value: unknown) => {
+    const url = typeof value === "string" ? value.trim() : "";
+    const headerLength = /^data:image\/(?:png|jpeg|jpg|webp);base64,/i.exec(url)?.[0].length ?? 0;
+    const encodedBytes = headerLength ? url.length - headerLength : 0;
+    if (encodedBytes > 4 * Math.ceil(limits.maxDecodedBytesPerImage / 3)) { oversized = true; return; }
+    if (sources.has(url)) return;
+    if (!isXaiEditSourceUrl(url, headerLength)) { unusable = true; return; }
+    if (headerLength) {
+      const padding = url.endsWith("==") ? 2 : url.endsWith("=") ? 1 : 0;
+      if (encodedBytes / 4 * 3 - padding > limits.maxDecodedBytesPerImage) { oversized = true; return; }
+    }
+    if (encodedBytes > limits.maxAggregateEncodedBytes - aggregateEncodedBytes) {
+      oversized = true;
+      return;
+    }
+    // One extra source records overflow. Later entries are still inspected so none are dropped.
+    if (sources.size <= XAI_MAX_EDIT_IMAGES) {
+      sources.add(url);
+      aggregateEncodedBytes += encodedBytes;
+    }
+  };
+  if (obj.image !== undefined) add(obj.image);
+  if (obj.image_url !== undefined) add(obj.image_url);
+  if (obj.images !== undefined) {
+    if (!Array.isArray(obj.images)) unusable = true;
+    else for (const entry of obj.images) {
+      if (typeof entry === "string") { add(entry); continue; }
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) { unusable = true; continue; }
+      const rec = entry as Record<string, unknown>;
+      if (rec.image_url === undefined && rec.url === undefined) { unusable = true; continue; }
+      if (rec.image_url !== undefined) {
+        const nested = rec.image_url;
+        if (nested && typeof nested === "object" && !Array.isArray(nested)) add((nested as Record<string, unknown>).url);
+        else add(nested);
+      }
+      if (rec.url !== undefined) add(rec.url);
+    }
+  }
+  return { sources: [...sources], unusable, oversized };
+}
+
+/**
+ * The model this request names, or undefined when it names none.
+ *
+ * An absent `model` is relayed as an absent `model`: the upstream picks, so
+ * there is no destination to echo and none a model list can allow.
+ */
+function requestedImageSelector(body: unknown): string | undefined {
+  const model = (body as { model?: unknown } | null)?.model;
+  return typeof model === "string" && model.trim() ? model : undefined;
+}
 
 /**
  * Google Gemini finishReasons that indicate a permanent content/safety block.
@@ -178,12 +326,6 @@ export function setXaiResultPinnedDownloadForTests(fn: PinnedDownloadFn | undefi
   xaiResultPinnedDownload = fn;
 }
 
-/**
- * Race a promise against an abort signal. If the signal aborts first, reject
- * immediately — our code stops awaiting the underlying operation even though
- * the HTTP request behind it may still complete. Used to make the non-cancellable
- * OAuth refresh chain responsive to client cancellation and deadline expiry.
- */
 function abortableRace<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
     return Promise.reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
@@ -204,10 +346,30 @@ async function tryCcaImageGeneration(
   logCtx: RequestLogContext,
   signal: AbortSignal,
   endpoint: ImagesEndpoint,
+  admission: DataPlaneAdmission | undefined,
+  strictModel: boolean,
 ): Promise<Response | undefined> {
   if (endpoint !== "generations") return undefined;
   const provider = config.providers?.["google-antigravity"];
   if (!provider || provider.disabled) return undefined;
+  const unsupported = providerCapabilityError("google-antigravity", provider);
+  if (unsupported) return providerCapabilityRefusal(unsupported);
+
+  if (strictModel) {
+    const requested = requestedImageSelector(body);
+    if (!requested || requested !== CCA_IMAGE_MODEL) {
+      return strictImageModelMismatchError(requested, CCA_IMAGE_MODEL);
+    }
+  }
+
+  // The destination is decided here, not by the caller: this branch always
+  // bills Antigravity for CCA_IMAGE_MODEL whatever the body named. That is the
+  // pair a scoped key is held to.
+  const denial = admissionScopeDenial(config, admission, requestedImageSelector(body), {
+    providerName: "google-antigravity",
+    modelId: CCA_IMAGE_MODEL,
+  });
+  if (denial) return denial;
 
   const prompt = (body as { prompt?: unknown })?.prompt;
   if (typeof prompt !== "string" || !prompt.trim()) {
@@ -230,7 +392,7 @@ async function tryCcaImageGeneration(
   try {
     // Race the OAuth refresh against the deadline signal. getValidAccessToken
     // chains through 4 layers (resolveAccessSnapshotForAccount →
-    // refreshAndPersistAccessToken → refreshGenericAccountWithLock →
+    // refreshStoredAccount → exchangeCredential →
     // def.refresh()) that do HTTP calls without accepting a signal. Rather than
     // threading signal through the entire chain, race the whole call against
     // linkedSignal: when the signal aborts we stop awaiting and surface the
@@ -238,15 +400,14 @@ async function tryCcaImageGeneration(
     token = await abortableRace(getValidAccessToken("google-antigravity"), linkedSignal.signal);
   } catch (err) {
     linkedSignal.cleanup();
-    // abortableRace rejects immediately when the signal fires, so client
-    // cancellation and deadline expiry surface here. Parent abort propagates
-    // into the linked signal, so check parent first (499) before the linked
-    // signal (504).
     if (signal.aborted) {
       return formatErrorResponse(499, "client_closed_request", "CCA image request canceled by client");
     }
     if (linkedSignal.signal.aborted) {
       return formatErrorResponse(504, "upstream_error", "CCA image generation timed out during authentication");
+    }
+    if (err instanceof OAuthAccountPausedError) {
+      return formatErrorResponse(403, "permission_error", err.message);
     }
     // Missing/revoked credential → 401 (re-login required); transient refresh/network → 502.
     const errName = err instanceof Error ? err.name : "";
@@ -426,7 +587,10 @@ async function tryCcaImageGeneration(
     // fetch above and never copied onto this Response.
     return new Response(JSON.stringify({ created: Math.floor(Date.now() / 1000), data: images }), {
       status: 200,
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        ...(strictModel ? { [STRICT_IMAGE_MODEL_RESPONSE_HEADER]: CCA_IMAGE_MODEL } : {}),
+      },
     });
   } finally {
     linkedSignal.cleanup();
@@ -437,16 +601,31 @@ async function tryCcaImageGeneration(
  * Codex's client-side image_gen POSTs here. When the Grok Imagine bridge is
  * opted in, send that request to api.x.ai instead of ChatGPT.
  */
-async function tryXaiImageRelay(
+async function handleXaiImageRelay(
   body: unknown,
   config: OcxConfig,
+  found: NonNullable<ReturnType<typeof findXaiProvider>>,
   logCtx: RequestLogContext,
   signal: AbortSignal | undefined,
   endpoint: ImagesEndpoint,
-): Promise<Response | undefined> {
-  if (config.images?.bridgeEnabled !== true) return undefined;
-  const found = findXaiProvider(config);
-  if (!found) return undefined;
+  admission: DataPlaneAdmission | undefined,
+  strictModel: boolean,
+): Promise<Response> {
+  const bridgeModel = config.images?.bridgeModel ?? XAI_DEFAULT_IMAGE_MODEL;
+  if (strictModel) {
+    const requested = requestedImageSelector(body);
+    if (!requested || requested !== bridgeModel) {
+      return strictImageModelMismatchError(requested, bridgeModel);
+    }
+  }
+  // The bridge sends this request to the configured xAI provider and the bridge
+  // model regardless of the selector in the body, so that is what the key is
+  // checked against.
+  const denial = admissionScopeDenial(config, admission, requestedImageSelector(body), {
+    providerName: found.name,
+    modelId: bridgeModel,
+  });
+  if (denial) return denial;
   const obj = body && typeof body === "object" && !Array.isArray(body)
     ? body as Record<string, unknown>
     : {};
@@ -461,20 +640,18 @@ async function tryXaiImageRelay(
   const quality = typeof obj.quality === "string" ? obj.quality : undefined;
   const aspectRatio = typeof obj.aspect_ratio === "string" ? obj.aspect_ratio : undefined;
   let imageUrl: string | undefined;
+  let imageUrls: string[] | undefined;
   if (endpoint === "edits") {
-    const images = obj.images;
-    const first = Array.isArray(images) ? images[0] : undefined;
-    if (typeof obj.image === "string") imageUrl = obj.image;
-    else if (typeof obj.image_url === "string") imageUrl = obj.image_url;
-    else if (first && typeof first === "object" && first !== null) {
-      const rec = first as Record<string, unknown>;
-      if (typeof rec.image_url === "string") imageUrl = rec.image_url;
-      else if (typeof rec.url === "string") imageUrl = rec.url;
-    }
-    if (!imageUrl?.trim()) {
-      return formatErrorResponse(400, "invalid_request_error", "image edits require an image URL");
-    }
-    imageUrl = imageUrl.trim();
+    // Every supplied source must be a usable URL: silently dropping one would buy an edit
+    // missing an image the caller sent. xAI takes a public https URL or a base64 image data URL;
+    // an explicit null counts as supplied.
+    const collected = collectXaiEditSources(obj);
+    if (collected.unusable) return formatErrorResponse(400, "invalid_request_error", "xAI image edits need every image as a URL");
+    if (collected.oversized) return formatErrorResponse(400, "invalid_request_error", "xAI image edit inline data exceeds the size limit");
+    // Same rule as callXaiImages: duplicates collapse first, then the five-source limit applies.
+    if (collected.sources.length > XAI_MAX_EDIT_IMAGES) return formatErrorResponse(400, "invalid_request_error", "xAI image edits accept at most 5 images");
+    [imageUrl, ...imageUrls] = collected.sources;
+    if (!imageUrl) return formatErrorResponse(400, "invalid_request_error", "image edits require an image URL");
   }
   const timeoutMs = config.images?.timeoutMs ?? IMAGES_UPSTREAM_TIMEOUT_MS;
   const linkedSignal = signalWithTimeout(timeoutMs, signal);
@@ -493,16 +670,17 @@ async function tryXaiImageRelay(
     }
     if (!token) return xaiImageAuthMissing();
     logCtx.provider = "xai";
-    logCtx.model = config.images?.bridgeModel ?? "grok-imagine-image-quality";
+    logCtx.model = bridgeModel;
     const result = await callXaiImages(
       {
         prompt,
-        model: logCtx.model,
+        model: bridgeModel,
         n,
         size,
         quality,
         aspectRatio,
         imageUrl,
+        imageUrls,
       },
       { baseUrl: "https://api.x.ai/v1", token },
       linkedSignal.signal,
@@ -566,7 +744,10 @@ async function tryXaiImageRelay(
     }
     return new Response(JSON.stringify({ created: Math.floor(Date.now() / 1000), data }), {
       status: 200,
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        ...(strictModel ? { [STRICT_IMAGE_MODEL_RESPONSE_HEADER]: bridgeModel } : {}),
+      },
     });
   } catch (err) {
     if (signal?.aborted) {
@@ -599,47 +780,87 @@ export async function handleImages(
   endpoint: ImagesEndpoint,
   logCtx: RequestLogContext,
   turnAdmissionLease?: AdmissionLease,
+  admission?: DataPlaneAdmission,
 ): Promise<Response> {
+  const rawStrictHeader = req.headers.get(STRICT_IMAGE_MODEL_HEADER);
+  if (rawStrictHeader !== null && rawStrictHeader.trim() !== "1") {
+    return formatErrorResponse(400, "invalid_request_error", `Invalid ${STRICT_IMAGE_MODEL_HEADER} header.`);
+  }
+  const strictModel = rawStrictHeader !== null;
+  // The standalone bridge destination is selected by configuration before reading the body.
+  // An explicit provider owns its route, including its own validation errors.
+  let xai;
+  try { xai = resolveStandaloneXaiImageBridgeTarget(config)?.provider; }
+  catch (error) {
+    if (error instanceof ProviderCapabilityError) return providerCapabilityRefusal(error);
+    throw error;
+  }
+  const configuredLimit = resolveInboundBodyLimitBytes(config.maxInboundBodyBytes);
+  const fixedEditLimit = !!xai && endpoint === "edits" && configuredLimit >= XAI_EDIT_MAX_REQUEST_BYTES;
+  const bodyLimit = fixedEditLimit ? XAI_EDIT_MAX_REQUEST_BYTES : configuredLimit;
   let body: unknown;
   try {
-    body = await readJsonRequestBody(req, undefined, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes));
+    body = await readJsonRequestBody(req, undefined, bodyLimit);
   } catch (err) {
-    return decodeRequestErrorResponse(err, "images");
+    return decodeRequestErrorResponse(err, "images", fixedEditLimit ? "xai-edit" : undefined);
   }
   const model = (body as { model?: unknown } | null)?.model;
   if (typeof model === "string" && model) logCtx.model = model;
-
-  const candidates = selectImagesProvider(config);
-  // Explicit images.provider owns the route, including its validation errors.
-  // Do not divert that selection to the xAI Imagine relay.
-  if (config.images?.provider === undefined) {
-    const xaiRelay = await tryXaiImageRelay(body, config, logCtx, req.signal, endpoint);
-    if (xaiRelay) return xaiRelay;
+  const relaySelector = requestedImageSelector(body);
+  if (strictModel && !relaySelector) {
+    return formatErrorResponse(
+      400,
+      "invalid_request_error",
+      "Strict image model enforcement requires an explicit model ID.",
+    );
   }
-  if (candidates.error) {
-    return formatErrorResponse(400, "invalid_request_error", candidates.error);
+
+  if (xai) return handleXaiImageRelay(body, config, xai, logCtx, req.signal, endpoint, admission, strictModel);
+  const candidates = selectImagesProvider(config);
+  if (candidates.unsupported && !candidates.forwardCandidates.length) return providerCapabilityRefusal(candidates.unsupported);
+  if (candidates.error && (config.images?.provider !== undefined || !candidates.paused)) {
+    return formatErrorResponse(candidates.paused ? 403 : 400, candidates.paused ? "permission_error" : "invalid_request_error", candidates.error);
   }
   const explicitKeyedProvider = config.images?.provider !== undefined && candidates.keyed !== undefined;
   // Admission bearer is valid proxy auth (requireApiAuth already passed) but must never be
-  // forwarded as OpenAI ChatGPT credentials. When the caller sent it, skip OpenAI forward
-  // and allow CCA / keyed paths instead of rejecting the whole request.
-  let skipOpenAiForwardForAdmissionBearer = false;
+  // forwarded as OpenAI ChatGPT credentials. Pool replaces it with a stored credential;
+  // Direct would consume the caller bearer, so only Direct becomes ineligible.
+  let callerBearerMayBeForwarded = true;
   if (!explicitKeyedProvider) {
     try { validateForwardAdmissionCredential(req.headers, config); }
     catch (err) {
       if (err instanceof ForwardAdmissionCredentialError) {
-        skipOpenAiForwardForAdmissionBearer = true;
+        callerBearerMayBeForwarded = false;
       } else {
         throw err;
       }
     }
   }
 
-  const canUseOpenAiForward = !skipOpenAiForwardForAdmissionBearer && candidates.forwardCandidates.length > 0;
+  // Both relay branches copy the body upstream, so the destination is the
+  // provider chosen in that branch and the model the caller named. A scoped key
+  // is checked against each forward destination BEFORE any stored credential is
+  // resolved, refreshed or leased, so a forbidden destination spends nothing.
+  let forwardScopeDenial: Response | undefined;
+  const eligibleForwardCandidates = candidates.forwardCandidates.filter(candidate => {
+    if (!callerBearerMayBeForwarded && candidate.accountMode === "direct") return false;
+    const denial = admissionScopeDenial(config, admission, relaySelector, {
+      providerName: candidate.providerName,
+      modelId: relaySelector,
+    });
+    if (denial) forwardScopeDenial ??= denial;
+    return denial === undefined;
+  });
+  const canUseOpenAiForward = eligibleForwardCandidates.length > 0;
 
   if (!canUseOpenAiForward && !candidates.keyed) {
-    const ccaResponse = await tryCcaImageGeneration(body, config, logCtx, req.signal, endpoint);
+    if (candidates.unsupported) return providerCapabilityRefusal(candidates.unsupported);
+    const ccaResponse = await tryCcaImageGeneration(body, config, logCtx, req.signal, endpoint, admission, strictModel);
     if (ccaResponse) return ccaResponse;
+    if (forwardScopeDenial) return forwardScopeDenial;
+    if (candidates.paused) {
+      return formatErrorResponse(403, "permission_error", candidates.error ?? new ProviderApiKeyPausedError().message);
+    }
     // 400, not 5xx: codex retries every 5xx up to 5 total attempts, and this is a permanent
     // configuration state that must surface on the first attempt.
     return formatErrorResponse(
@@ -658,61 +879,154 @@ export async function handleImages(
   let forwardAuthError: Response | undefined;
   if (canUseOpenAiForward) {
     try {
-      forward = await resolveFirstUsableOpenAiSidecar(candidates.forwardCandidates, req.headers, config, {
+      forward = await resolveFirstUsableOpenAiSidecar(eligibleForwardCandidates, req.headers, config, {
         beginCodexAccountSelection: codexAccountSelectionForTurn(turnAdmissionLease),
       });
       if (forward) logCtx.provider = formatCodexProviderForLog(forward.providerName, codexLogAccountId(forward.authContext), config);
     } catch (err) {
-      if (err instanceof CodexAccountCooldownError) {
+      if (err instanceof CodexInstallationIdUnavailableError) {
+        forwardAuthError = formatErrorResponse(503, "server_busy", err.message);
+      } else if (err instanceof CodexAccountCooldownError) {
         forwardAuthError = cooldownErrorResponse(err);
       } else if (err instanceof CodexMainProfileDrainingError) {
         forwardAuthError = codexMainProfileDrainingResponse();
       } else if (err instanceof CodexThreadAffinityExpiredError) {
         forwardAuthError = formatErrorResponse(409, "invalid_request_error", "Codex thread account affinity expired; start a new session");
       } else if (err instanceof CodexAuthContextError) {
-        const safeAccountLabel = formatCodexProviderForLog("openai", err.accountId, config);
-        console.error(`[images] Pool account ${safeAccountLabel} token failed; reauthentication required`);
+        console.error("[images] Pool credential failed; reauthentication required");
         forwardAuthError = formatErrorResponse(401, "authentication_error", "Selected Codex account needs reauthentication");
+      } else if (err instanceof CodexModelAvailabilityError) {
+        forwardAuthError = codexModelAvailabilityErrorResponse(err);
       } else if (err instanceof CodexPoolAuthenticationError) {
-        forwardAuthError = formatErrorResponse(401, "authentication_error", err.message);
+        forwardAuthError = codexSidecarPoolErrorResponse(err);
+      } else if (err instanceof TypeError) {
+        // The sidecar releases any acquired probe lease if credential materialization fails.
+        return formatErrorResponse(500, "internal_error", "image generation request failed forward credential validation");
       } else {
         throw err;
       }
     }
   }
 
-  const headers: Record<string, string> = { "content-type": "application/json" };
+  let headers = new Headers({ "content-type": "application/json" });
+  const releaseForwardProbe = (): void => {
+    try { forward?.releaseProbeLease?.(); }
+    catch { console.error("[images] Failed to release probe lease"); }
+  };
   let url: string;
+  let recordKeyFailure = (_status: 401 | 429, _retryAfter: string | null) => {};
   if (forward) {
+    const denial = admissionScopeDenial(config, admission, relaySelector, {
+      providerName: forward.providerName,
+      modelId: relaySelector,
+    });
+    if (denial) {
+      releaseForwardProbe();
+      return denial;
+    }
     const { provider } = forward;
-    if (provider.headers) Object.assign(headers, provider.headers);
-    for (const [name, value] of forward.headers) headers[name] = value;
+    try {
+      headers = mergeCodexSelectedHeaders({ "content-type": "application/json", ...resolveProviderHeaders(provider.headers) }, forward.headers);
+      const routing = req.headers.get("x-openai-account-routing-override");
+      const callerAuth = req.headers.get("authorization");
+      if (forward.authContext.kind === "main" && callerAuth && headers.get("authorization") === callerAuth && routing) {
+        headers.set("x-openai-account-routing-override", routing);
+      }
+      assertImagesUpstreamAuthorization(headers, config);
+    } catch {
+      releaseForwardProbe();
+      return formatErrorResponse(500, "internal_error", "image generation request failed forward credential validation");
+    }
     // The ChatGPT codex backend takes bare paths (matches the adapter's `${baseUrl}/responses`).
     url = `${provider.baseUrl}/images/${endpoint}`;
   } else if (forwardAuthError) {
+    if (candidates.unsupported) return providerCapabilityRefusal(candidates.unsupported);
     // Before surfacing the OpenAI auth failure, try CCA — the user may have a
     // valid Google Antigravity login even though their OpenAI pool is broken.
-    const ccaResponse = await tryCcaImageGeneration(body, config, logCtx, req.signal, endpoint);
+    const ccaResponse = await tryCcaImageGeneration(body, config, logCtx, req.signal, endpoint, admission, strictModel);
     if (ccaResponse) return ccaResponse;
     // No CCA either: a configured OpenAI pool mode owns its authentication failure.
     // Do not hide a broken/expired pool behind separately billed API-key image generation.
     return forwardAuthError;
   } else if (candidates.keyed) {
-    const { provider, apiKey, providerName } = candidates.keyed;
-    if (provider.headers) Object.assign(headers, provider.headers);
-    headers["authorization"] = `Bearer ${apiKey}`;
+    const { providerName } = candidates.keyed;
+    const denial = admissionScopeDenial(config, admission, relaySelector, {
+      providerName,
+      modelId: relaySelector,
+    });
+    if (denial) return denial;
+    // The keyed image path builds its own URL and Authorization header and never enters
+    // handleResponses, so the pre-dispatch key pick happens here.
+    let warmKeyProvider;
+    let currentKeyProvider;
+    try {
+      warmKeyProvider = selectProactiveApiKeyTransport(config, providerName, candidates.keyed.provider);
+      currentKeyProvider = warmKeyProvider ?? resolveCurrentProviderApiKeyTransport(
+        config,
+        providerName,
+        { ...candidates.keyed.provider, _apiKeyAttempt: undefined },
+      );
+      if (isProviderApiKeyPaused(currentKeyProvider ?? config.providers[providerName])) {
+        throw new ProviderApiKeyPausedError();
+      }
+    } catch (error) {
+      if (error instanceof ProviderApiKeyPausedError) {
+        if (config.images?.provider === undefined) {
+          const ccaResponse = await tryCcaImageGeneration(body, config, logCtx, req.signal, endpoint, admission, strictModel);
+          if (ccaResponse) return ccaResponse;
+        }
+        return formatErrorResponse(403, "permission_error", error.message);
+      }
+      if (error instanceof OAuthAccountPausedError) {
+        return formatErrorResponse(403, "permission_error", error.message);
+      }
+      const refusal = requestPacingOverloadResponse(error);
+      if (refusal) return refusal;
+      throw error;
+    }
+    const provider = currentKeyProvider;
+    if (!provider || !provider.apiKey?.trim()) {
+      return formatErrorResponse(
+        500,
+        "configuration_error",
+        `image generation selected an API key for "${providerName}" that cannot be resolved`,
+      );
+    }
+    recordKeyFailure = (status, retryAfter) => { recordDistributedKeyFailure(config, providerName, provider._apiKeyAttempt, status, Date.now(), retryAfter); };
+    // No fall back to the earlier snapshot once a pick has happened. The picker COMMITS its
+    // choice before returning, so if the chosen reference will not resolve -- revoked keychain
+    // entry, unset env var -- sending the previous key would authenticate a non-idempotent
+    // POST with a credential the config no longer considers active, and the previous key is
+    // the one that was cooling. Fail loudly instead.
+    const apiKey = provider.apiKey;
+    try {
+      for (const [name, value] of Object.entries(resolveProviderHeaders(provider.headers))) headers.set(name, value);
+      headers.set("authorization", `Bearer ${apiKey}`);
+      assertImagesUpstreamAuthorization(headers, config);
+    } catch {
+      return formatErrorResponse(500, "internal_error", "image generation request failed forward credential validation");
+    }
     logCtx.provider = providerName;
     // Keyed providers tolerate baseUrl with or without /v1 (mirrors openai-responses.ts).
     url = `${provider.baseUrl.replace(/\/v1\/?$/, "")}/v1/images/${endpoint}`;
   } else {
+    if (candidates.unsupported) return providerCapabilityRefusal(candidates.unsupported);
     // No usable OpenAI credential — try CCA before giving up.
-    const ccaResponse = await tryCcaImageGeneration(body, config, logCtx, req.signal, endpoint);
+    const ccaResponse = await tryCcaImageGeneration(body, config, logCtx, req.signal, endpoint, admission, strictModel);
     if (ccaResponse) return ccaResponse;
+    if (candidates.paused) {
+      return formatErrorResponse(403, "permission_error", candidates.error ?? new ProviderApiKeyPausedError().message);
+    }
     return formatErrorResponse(
       401,
       "authentication_error",
       "image generation relay needs ChatGPT auth (Authorization header) or an OpenAI API-key provider",
     );
+  }
+
+  if (req.signal.aborted) {
+    releaseForwardProbe();
+    return formatErrorResponse(499, "client_closed_request", `image ${endpoint} request canceled by client`);
   }
 
   const timeoutMs = config.images?.timeoutMs ?? IMAGES_UPSTREAM_TIMEOUT_MS;
@@ -725,7 +1039,9 @@ export async function handleImages(
     upstreamResponse = await fetch(url, {
       method: "POST",
       headers,
-      body: JSON.stringify(body),
+      body: JSON.stringify(isolateCodexPoolClientMetadata(
+        body, forward?.authContext.kind === "pool" ? forward.authContext.chatgptAccountId : undefined,
+      )),
       signal: linkedSignal.signal,
       // Do not follow a cross-origin 3xx while carrying Codex credentials. Bun strips
       // `Authorization` across origins but forwards nonstandard headers, so
@@ -734,6 +1050,10 @@ export async function handleImages(
       // compact already set this; the credential-bearing sidecars did not.
       redirect: "manual",
     });
+    if ((upstreamResponse.status === 401 || upstreamResponse.status === 429) && !isNonReplayableResponse(upstreamResponse)) {
+      recordKeyFailure(upstreamResponse.status, upstreamResponse.headers.get("retry-after"));
+    }
+    noteArrivedRejection(forward?.authContext, upstreamResponse.status);
     const observed = await readImageResponseBytes(upstreamResponse, {
       maxBytes: IMAGES_RESPONSE_MAX_BYTES,
       signal: linkedSignal.signal,
@@ -749,6 +1069,27 @@ export async function handleImages(
     const relayHeaders: Record<string, string> = {};
     const contentType = upstreamResponse.headers.get("content-type");
     if (contentType) relayHeaders["content-type"] = contentType;
+    const imageRequestId = upstreamResponse.headers.get("x-codex-imagegen-request-id");
+    if (imageRequestId && /^[A-Za-z0-9._~:+/=-]{1,256}$/.test(imageRequestId)) relayHeaders["x-codex-imagegen-request-id"] = imageRequestId;
+    if (strictModel && relaySelector && upstreamResponse.ok) {
+      relayHeaders[STRICT_IMAGE_MODEL_RESPONSE_HEADER] = relaySelector;
+    }
+    // Usage is captured from the already bounded bytes only for complete successful JSON.
+    // The response below still relays those bytes untouched; extraction is best-effort and
+    // must never turn a successful generation into an error.
+    if (/^(?:application\/json|[^/\s]+\/[^/\s]+\+json)$/i.test(contentType?.split(";")[0]?.trim() ?? "")
+      && upstreamResponse.status >= 200 && upstreamResponse.status < 300
+      && upstreamResponse.body !== null && !req.signal.aborted && !linkedSignal.signal.aborted) {
+      const observation = imageResponseUsageObservationFromBytes(observed.bytes);
+      if (observation) {
+        if ("usage" in observation) {
+          logCtx.usage = observation.usage;
+          logCtx.usageWireParsed = true;
+        } else {
+          logCtx.usageTotalOnlyTokens = observation.totalTokens;
+        }
+      }
+    }
     // Fetch represents 204/205/304 responses with a null body. Preserve that
     // invariant: constructing those statuses with even an empty Uint8Array throws.
     const relayBody = upstreamResponse.body === null ? null : observed.bytes;
@@ -762,7 +1103,14 @@ export async function handleImages(
     // Client cancel first: it aborts the linked signal too, and must not be logged as an
     // upstream failure (499 maps to client_closed_request in the request log).
     if (req.signal.aborted) {
+      // No upstream outcome is recorded for a client cancel, so a recovery probe
+      // lease taken by the selected Pool account must be returned explicitly.
+      releaseForwardProbe();
       return formatErrorResponse(499, "client_closed_request", `image ${endpoint} request canceled by client`);
+    }
+    if (err instanceof CodexInstallationIdUnavailableError) {
+      releaseForwardProbe();
+      return formatErrorResponse(503, "server_busy", err.message);
     }
     if (linkedSignal.signal.aborted || (err instanceof Error && err.name === "TimeoutError")) {
       forward?.recordOutcome?.("timeout");

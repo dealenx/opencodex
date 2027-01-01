@@ -13,6 +13,7 @@ import {
   submitManualLoginCode,
 } from "../../src/oauth";
 import { parseCallbackInput } from "../../src/oauth/callback-server";
+import { loginState, waitForManualLoginCode } from "../../src/oauth/login-flow-state";
 import { saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
 import { findAvailablePort } from "../../src/server/ports";
@@ -36,6 +37,36 @@ function fakeAccessToken(): string {
   const header = b64url(JSON.stringify({ alg: "none" }));
   const payload = b64url(JSON.stringify({ sub: "user-1", email: "manual@example.com", exp: Math.floor(Date.now() / 1000) + 3600 }));
   return `${header}.${payload}.sig`;
+}
+
+/** Mock the xAI discovery + token endpoints; records the last token request body. */
+function installXaiFetchMock(): { getTokenBody: () => URLSearchParams | null; restore: () => void } {
+  const originalFetch = globalThis.fetch;
+  let tokenRequestBody: URLSearchParams | null = null;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes("openid-configuration")) {
+      return new Response(
+        JSON.stringify({
+          authorization_endpoint: "https://auth.x.ai/authorize",
+          token_endpoint: "https://auth.x.ai/oauth/token",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("oauth/token")) {
+      tokenRequestBody = new URLSearchParams(String(init?.body ?? ""));
+      return new Response(
+        JSON.stringify({ access_token: fakeAccessToken(), refresh_token: "refresh-1", expires_in: 3600 }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+  return {
+    getTokenBody: () => tokenRequestBody,
+    restore: () => { globalThis.fetch = originalFetch; },
+  };
 }
 
 describe("parseCallbackInput kinds", () => {
@@ -75,9 +106,6 @@ describe("parseCallbackInput kinds", () => {
   });
 
   test("a redirect URL carrying code/state in the FRAGMENT is read, not rejected", () => {
-    // Defensive: no provider configured here returns a fragment response. A full
-    // URL with hash parameters is nonetheless a valid URL with no query code,
-    // and used to come back as "no authorization code found in input".
     expect(parseCallbackInput("http://127.0.0.1:56121/callback#code=abc&state=xyz")).toEqual({
       kind: "url", code: "abc", state: "xyz",
     });
@@ -92,14 +120,6 @@ describe("parseCallbackInput kinds", () => {
   });
 
   test("code and state are never mixed across the query and the fragment", () => {
-    // `?state=<expected>#code=<other>` used to parse as one response assembled
-    // from two collections: a state the user's own login supplied, paired with
-    // a code from somewhere else. PKCE limits what that buys an attacker, but
-    // pairing them at all defeats the check state exists to perform.
-    //
-    // The query wins as a WHOLE or not at all. Here it carries no code, so the
-    // fragment is the response — and it brought no state, which
-    // submitManualLoginCode then rejects.
     expect(parseCallbackInput("http://127.0.0.1:56121/callback?state=expected#code=other")).toEqual({
       kind: "url", code: "other", state: undefined,
     });
@@ -160,6 +180,26 @@ describe("OAuth manual login code fallback", () => {
     expect(submitManualLoginCode("xai", "   ")).toEqual({ ok: false, error: "empty code" });
   });
 
+  test("Command Code callback JSON keeps hashes inside provider fields opaque", async () => {
+    loginState.set("command-code", { done: false });
+    const controller = new AbortController();
+    const pending = waitForManualLoginCode("command-code", controller.signal, "expected-state");
+    const callback = JSON.stringify({
+      apiKey: "key#segment",
+      state: "expected-state",
+      userId: "user-1",
+      userName: "alice#1",
+      keyName: "cli",
+    });
+    try {
+      expect(submitManualLoginCode("command-code", callback)).toEqual({ ok: true });
+      expect(await pending).toBe(callback);
+    } finally {
+      controller.abort("test complete");
+      clearLoginState("command-code");
+    }
+  });
+
   test("OAuth pending code rejects 4097 UTF-8 bytes in the owner", async () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -185,29 +225,7 @@ describe("OAuth manual login code fallback", () => {
   });
 
   test("manual paste completes the login using the ORIGINAL flow PKCE verifier", async () => {
-    const originalFetch = globalThis.fetch;
-    let tokenRequestBody: URLSearchParams | null = null;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.includes("openid-configuration")) {
-        return new Response(
-          JSON.stringify({
-            authorization_endpoint: "https://auth.x.ai/authorize",
-            token_endpoint: "https://auth.x.ai/oauth/token",
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      if (url.includes("oauth/token")) {
-        tokenRequestBody = new URLSearchParams(String(init?.body ?? ""));
-        return new Response(
-          JSON.stringify({ access_token: fakeAccessToken(), refresh_token: "refresh-1", expires_in: 3600 }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      return originalFetch(input, init);
-    }) as typeof fetch;
-
+    const mock = installXaiFetchMock();
     try {
       const started = await Promise.race([
         startLoginFlow("xai", { forceLogin: true }),
@@ -247,8 +265,15 @@ describe("OAuth manual login code fallback", () => {
       expect(fragmentNoState.ok).toBe(false);
       if (!fragmentNoState.ok) expect(fragmentNoState.error).toContain("missing the state");
 
+      // A raw code#state paste is state-bearing too: a mismatched suffix is
+      // rejected rather than bypassing validation.
+      const rawMismatch = submitManualLoginCode("xai", "evil-code#WRONG");
+      expect(rawMismatch.ok).toBe(false);
+      if (!rawMismatch.ok) expect(rawMismatch.error).toContain("state mismatch");
+
       // Correct paste: matching state completes the login via the original verifier.
-      const goodSubmit = submitManualLoginCode("xai", `${redirectUri}?code=pasted-auth-code&state=${state}`);
+      // The raw code#state form exercises the same gate for a state-bearing raw paste.
+      const goodSubmit = submitManualLoginCode("xai", `pasted-auth-code#${state}`);
       expect(goodSubmit).toEqual({ ok: true });
 
       // Background runLogin finishes: poll status until done.
@@ -262,8 +287,8 @@ describe("OAuth manual login code fallback", () => {
       expect(status.loggedIn).toBe(true);
 
       // Token exchange used the pasted code + the ORIGINAL PKCE verifier + redirect URI.
-      expect(tokenRequestBody).not.toBeNull();
-      const body = tokenRequestBody!;
+      const body = mock.getTokenBody()!;
+      expect(body).not.toBeNull();
       expect(body.get("grant_type")).toBe("authorization_code");
       expect(body.get("code")).toBe("pasted-auth-code");
       expect(body.get("redirect_uri")).toBe(redirectUri);
@@ -276,7 +301,47 @@ describe("OAuth manual login code fallback", () => {
       expect(existsSync(authFile)).toBe(true);
       expect(readFileSync(authFile, "utf8")).toContain("refresh-1");
     } finally {
-      globalThis.fetch = originalFetch;
+      mock.restore();
+      cancelLoginFlow("xai");
+      clearLoginState("xai");
+    }
+  });
+
+  test("manual paste of the full redirect URL completes the login", async () => {
+    const mock = installXaiFetchMock();
+
+    try {
+      const started = await Promise.race([
+        startLoginFlow("xai", { forceLogin: true }),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("startLoginFlow timed out")), 10_000)),
+      ]);
+      const authUrl = new URL(started.url);
+      const state = authUrl.searchParams.get("state")!;
+      const challenge = authUrl.searchParams.get("code_challenge")!;
+      const redirectUri = authUrl.searchParams.get("redirect_uri")!;
+
+      // The full redirect URL is the other accepted success form: its state
+      // parameter must match the state this attempt issued.
+      const goodSubmit = submitManualLoginCode("xai", `${redirectUri}?code=pasted-url-code&state=${state}`);
+      expect(goodSubmit).toEqual({ ok: true });
+
+      const statusDeadline = Date.now() + 10_000;
+      while (!getLoginStatus("xai").done && Date.now() < statusDeadline) {
+        await new Promise(r => setTimeout(r, 50));
+      }
+      const status = getLoginStatus("xai");
+      expect(status.done).toBe(true);
+      expect(status.error).toBeUndefined();
+      expect(status.loggedIn).toBe(true);
+
+      const body = mock.getTokenBody();
+      expect(body).not.toBeNull();
+      expect(body!.get("code")).toBe("pasted-url-code");
+      expect(body!.get("redirect_uri")).toBe(redirectUri);
+      const verifier = body!.get("code_verifier")!;
+      expect(b64url(createHash("sha256").update(verifier).digest())).toBe(challenge);
+    } finally {
+      mock.restore();
       cancelLoginFlow("xai");
       clearLoginState("xai");
     }
@@ -383,6 +448,55 @@ describe("OAuth manual login code fallback", () => {
       await server.stop(true);
       if (previousDataToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
       else process.env.OPENCODEX_API_AUTH_TOKEN = previousDataToken;
+    }
+  });
+
+  test("aborting waitForManualLoginCode clears its waiter slot so later pastes reach the next waiter", async () => {
+    const flowKey = "xai:waiter-abort-regression";
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    loginState.set(flowKey, { provider: "xai", done: false });
+    try {
+      const firstWait = waitForManualLoginCode(flowKey, ac1.signal);
+      ac1.abort("first waiter cancelled");
+      await expect(firstWait).rejects.toThrow(/first waiter cancelled/);
+
+      // A paste arriving after the first waiter aborted must be stashed in
+      // pendingInput rather than swallowed by the dead waiter's closure.
+      expect(submitManualLoginCode("xai", "recovered-code")).toEqual({ ok: true });
+
+      const secondWait = waitForManualLoginCode(flowKey, ac2.signal);
+      const outcome = await Promise.race([
+        secondWait,
+        Bun.sleep(200).then(() => "TIMED_OUT"),
+      ]);
+      expect(outcome).toBe("recovered-code");
+    } finally {
+      ac2.abort();
+      clearLoginState("xai");
+    }
+  });
+
+  test("aborting a superseded waiter does not clear a newer waiter's slot", async () => {
+    const flowKey = "xai:waiter-supersede-regression";
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    loginState.set(flowKey, { provider: "xai", done: false });
+    try {
+      const firstWait = waitForManualLoginCode(flowKey, ac1.signal);
+      const secondWait = waitForManualLoginCode(flowKey, ac2.signal);
+      ac1.abort("superseded waiter cancelled");
+      await expect(firstWait).rejects.toThrow(/superseded waiter cancelled/);
+
+      expect(submitManualLoginCode("xai", "newer-waiter-code")).toEqual({ ok: true });
+      const outcome = await Promise.race([
+        secondWait,
+        Bun.sleep(200).then(() => "TIMED_OUT"),
+      ]);
+      expect(outcome).toBe("newer-waiter-code");
+    } finally {
+      ac2.abort();
+      clearLoginState("xai");
     }
   });
 });

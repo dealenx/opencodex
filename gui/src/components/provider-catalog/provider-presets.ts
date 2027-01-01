@@ -1,12 +1,6 @@
-/**
- * provider-catalog/provider-presets.ts
- *
- * Pure data owner for the add-provider catalog: the /api/provider-presets DTO
- * shape, tier classification (delegating to the provider-workspace catalog
- * predicates), search filtering, and deterministic sorting. No React, no fetch.
- */
-
 import { providerTier, type ProviderTier, type WorkspaceProvider, type WorkspaceItem } from "../../provider-workspace/catalog";
+import { isLocalProvider } from "../../provider-workspace/kind";
+import { isSubscriptionCliProvider } from "../../provider-workspace/subscription-cli";
 import type { ProviderPayload } from "../../provider-payload";
 
 /** Row shape returned by GET /api/provider-presets (mirrors DerivedProviderPreset). */
@@ -31,9 +25,6 @@ export interface CatalogPreset {
   /** Sponsor tier (SPONSORS.md). Sponsor rows are pinned to the top of their tab and chipped. */
   sponsor?: "main" | "standard";
   sponsorUrl?: string;
-  /**
-   * Endpoint picker (e.g. Qwen Cloud). Choice without `baseUrl` = Custom (show text field).
-   */
   baseUrlChoices?: Array<{ id: string; label: string; baseUrl?: string }>;
   codexAccountMode?: "direct" | "pool";
   provider?: ProviderPayload;
@@ -54,11 +45,7 @@ export function matchingWorkspacePreset(item: WorkspaceItem, presets: CatalogPre
     && endpoint(preset.baseUrl) === base);
 }
 
-/**
- * Adapt a preset row to the WorkspaceProvider shape the tier predicates expect
- * (preset `auth` ↔ config `authMode`; booleans normalized).
- */
-export function presetTierInput(preset: CatalogPreset): WorkspaceProvider {
+function presetTierInput(preset: CatalogPreset): WorkspaceProvider {
   return {
     adapter: preset.adapter,
     baseUrl: preset.baseUrl,
@@ -73,10 +60,27 @@ export function presetTier(preset: CatalogPreset): ProviderTier {
   return providerTier(preset.id, presetTierInput(preset));
 }
 
-/** Tab buckets for the catalog: accounts / free / paid, preserving input order per bucket. */
-export function bucketPresets(presets: CatalogPreset[]): Record<ProviderTier, CatalogPreset[]> {
-  const buckets: Record<ProviderTier, CatalogPreset[]> = { accounts: [], free: [], paid: [] };
-  for (const preset of presets) buckets[presetTier(preset)].push(preset);
+export type CatalogTier = "acp" | "accounts" | "free" | "paid" | "local";
+
+function isLocalCatalogPreset(preset: CatalogPreset): boolean {
+  return isLocalProvider(presetTierInput(preset));
+}
+
+export function bucketPresets(presets: CatalogPreset[]): Record<CatalogTier, CatalogPreset[]> {
+  const buckets: Record<CatalogTier, CatalogPreset[]> = { acp: [], accounts: [], free: [], paid: [], local: [] };
+  for (const preset of presets) {
+    if (isSubscriptionCliProvider(preset)) {
+      buckets.acp.push(preset);
+      continue;
+    }
+    const tier = presetTier(preset);
+    if (tier === "accounts" || preset.auth === "oauth") {
+      buckets.accounts.push(preset);
+      continue;
+    }
+    const bucket: CatalogTier = isLocalCatalogPreset(preset) ? "local" : tier;
+    buckets[bucket].push(preset);
+  }
   return buckets;
 }
 
@@ -87,13 +91,50 @@ export function filterPresets(presets: CatalogPreset[], query: string): CatalogP
   return presets.filter(p => p.label.toLowerCase().includes(q) || p.id.toLowerCase().includes(q));
 }
 
+/** Every nonempty note has a full-text route: rendered clipping depends on width,
+ * adapter chips and badges, so no character threshold can safely hide the control. */
+export function noteNeedsReveal(note: string | undefined): boolean {
+  return !!note?.trim();
+}
+
+const LOCAL_QUERY_ALIASES = new Set(["local", "localhost", "ollama", "vllm", "lmstudio", "lm studio", "self-hosted", "selfhosted"]);
+
+export function matchesCatalogQuery(preset: CatalogPreset, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  if (preset.label.toLowerCase().includes(q)) return true;
+  if (preset.id.toLowerCase().includes(q)) return true;
+  if (preset.adapter.toLowerCase() === q) return true;
+  return LOCAL_QUERY_ALIASES.has(q) && isLocalCatalogPreset(preset);
+}
+
+export function sortCatalogMatches(presets: CatalogPreset[], query: string): CatalogPreset[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return presets;
+  const rank = (p: CatalogPreset): number => {
+    const label = p.label.toLowerCase();
+    const id = p.id.toLowerCase();
+    if (id === q || label === q) return 0;
+    if (label.startsWith(q) || id.startsWith(q)) return 1;
+    return 2;
+  };
+  return presets
+    .map((preset, index) => ({ preset, index }))
+    .sort((a, b) => rank(a.preset) - rank(b.preset) || a.index - b.index)
+    .map(entry => entry.preset);
+}
+
+export function dropPresetsCoveredByAccounts(
+  presets: CatalogPreset[],
+  accountRows: readonly { id: string }[],
+): CatalogPreset[] {
+  if (accountRows.length === 0) return presets;
+  const covered = new Set(accountRows.map(row => row.id));
+  return presets.filter(preset => !covered.has(preset.id));
+}
+
 const SPONSOR_RANK: Record<NonNullable<CatalogPreset["sponsor"]>, number> = { main: 0, standard: 1 };
 
-/**
- * Sponsor rows first — Main before Standard, alphabetical by label within a tier — then the
- * caller's order untouched. Stable, so usage ranking still decides the non-sponsor tail.
- * Alphabetical among sponsors is deliberate: it is the one order no sponsor can buy.
- */
 export function pinSponsors(presets: CatalogPreset[]): CatalogPreset[] {
   const sponsors = presets.filter(p => p.sponsor);
   if (sponsors.length === 0) return presets;

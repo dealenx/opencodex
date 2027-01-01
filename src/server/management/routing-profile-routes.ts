@@ -1,13 +1,3 @@
-/**
- * Routing-profile management API (RI-04).
- *
- * - `GET    /api/routing-profiles` - normalized profiles with revisions
- * - `PUT    /api/routing-profiles` - create or replace one validated profile
- * - `DELETE /api/routing-profiles?id=<id>` - remove one profile
- * - `POST   /api/routing-profiles/dry-run` - deterministic dry-run evaluation
- *   (never dispatches an upstream request)
- */
-
 import {
   getRoutingProfile,
   listRoutingProfileIds,
@@ -20,9 +10,10 @@ import { assemblePolicyCandidateEvidence } from "../../routing/compatibility/ass
 import { activateLab, labActivationRequired } from "../../lib/lab-activation";
 import { quotaEvidenceForCandidate } from "../../routing/quota";
 import { routedProviderConfig } from "../../router";
-import { deleteConfigTopLevelKey, saveConfigPreservingClaudeCode, getConfigDir } from "../../config";
+import { saveConfigPreservingClaudeCode, getConfigDir } from "../../config";
+import { deleteConfigObjectChildKey } from "../../config/rebase-provenance";
 import { reconcileLiveStateStores } from "../../lib/state-store-registrations";
-import { isPlainRecord } from "./shared";
+import { isPlainRecord } from "./request-input";
 import { readManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
 import { jsonResponse } from "../auth-cors";
 import type { ManagementContext } from "./context";
@@ -63,7 +54,7 @@ function parseEvidence(raw: unknown): { evidence: PolicyRequestEvidence; ok: boo
   return { evidence, ok: true };
 }
 
-function parseCandidateEvidence(raw: unknown): PolicyCandidateEvidence[] | null {
+function parseCandidateEvidence(raw: unknown, config: OcxConfig): PolicyCandidateEvidence[] | null {
   if (!Array.isArray(raw)) return null;
   const out: PolicyCandidateEvidence[] = [];
   for (const item of raw) {
@@ -87,10 +78,10 @@ function parseCandidateEvidence(raw: unknown): PolicyCandidateEvidence[] | null 
       // caller does not supply an explicit quota object, so a dry-run following
       // the documented shape reports the same cached account quota as routing.
       ...(item.quota === undefined && typeof item.codexAccountId === "string"
-        ? { quota: quotaEvidenceForCandidate({ provider, model, codexAccountId: item.codexAccountId }) }
+        ? { quota: quotaEvidenceForCandidate({ provider, model, codexAccountId: item.codexAccountId }, config) }
         : {}),
       ...(item.quota === undefined && typeof item.accountRef === "string" && typeof item.codexAccountId !== "string"
-        ? { quota: quotaEvidenceForCandidate({ provider, model, accountRef: item.accountRef }) }
+        ? { quota: quotaEvidenceForCandidate({ provider, model, accountRef: item.accountRef }, config) }
         : {}),
     });
   }
@@ -206,6 +197,15 @@ function migrateProfileModelReferences(
           migrateAgentReference(model),
         ]),
       );
+    }
+    if (claudeCode.intercept?.modelMap) {
+      // First-party picker bindings: keys are Anthropic picker ids, only the route follows the rename.
+      claudeCode.intercept = {
+        ...claudeCode.intercept,
+        modelMap: Object.fromEntries(
+          Object.entries(claudeCode.intercept.modelMap).map(([pickerId, route]) => [pickerId, migrateAgentReference(route)]),
+        ),
+      };
     }
     config.claudeCode = claudeCode;
   }
@@ -341,10 +341,8 @@ export async function handleRoutingProfileRoutes(ctx: ManagementContext): Promis
       return jsonResponse({ error: "unknown routing profile" }, 404, req, config);
     }
 
-    const nextProfiles = { ...(config.routingProfiles ?? {}) };
-    delete nextProfiles[id];
-    if (Object.keys(nextProfiles).length > 0) config.routingProfiles = nextProfiles;
-    else deleteConfigTopLevelKey(config, "routingProfiles");
+    config.routingProfiles = { ...config.routingProfiles };
+    deleteConfigObjectChildKey(config, "routingProfiles", id);
     const saveConfigPreservingClaudeCodeSafe = deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode;
     saveConfigPreservingClaudeCodeSafe(config);
     reconcileLiveStateStores();
@@ -374,8 +372,6 @@ export async function handleRoutingProfileRoutes(ctx: ManagementContext): Promis
     if (!ok) {
       return jsonResponse({ error: { code: "invalid_evidence", message: "evidence must be an object" } }, 400, req, config);
     }
-    // One clock read for both assembly and evaluation keeps freshness, health,
-    // and trace timestamps mutually consistent with the production router.
     const now = Date.now();
     // R3-1: dry-run assembles candidate evidence independently of the startup gate, so an
     // operator preview on a process started without profiles would silently omit
@@ -383,7 +379,7 @@ export async function handleRoutingProfileRoutes(ctx: ManagementContext): Promis
     if (labActivationRequired(config, getConfigDir())) activateLab(config, getConfigDir());
     const candidateEvidence = body.candidates === undefined
       ? assembleCandidateEvidence(config, resolvedProfile, now)
-      : parseCandidateEvidence(body.candidates);
+      : parseCandidateEvidence(body.candidates, config);
     if (candidateEvidence === null) {
       return jsonResponse({ error: { code: "invalid_candidates", message: "candidates must be an array of evidence objects" } }, 400, req, config);
     }

@@ -1,0 +1,155 @@
+{
+  "version": 2,
+  "sizeBudgetLines": 600,
+  "generatedPaths": [
+    "gui/dist",
+    "native/native-set.json",
+    "native/ocx_core.wasm"
+  ],
+  "absentPaths": [
+    {
+      "path": "docs/",
+      "reason": "the root docs/ folder is retired; ops/docs-and-release.md documents where its material went and that no docs/ tree is tracked"
+    },
+    {
+      "path": "go/",
+      "reason": "the Go native-runtime experiment is retired; ops/docs-and-release.md documents that no go/ tree is tracked"
+    }
+  ],
+  "tiers": [
+    {
+      "id": 1,
+      "name": "Foundation",
+      "purpose": "What opencodex is, what it owns on disk, and the invariants nothing may break."
+    },
+    {
+      "id": 2,
+      "name": "Configuration and catalog",
+      "purpose": "Persisted config, the Codex home it writes into, and the model catalog it publishes."
+    },
+    {
+      "id": 3,
+      "name": "Data planes and transports",
+      "purpose": "The wire surfaces a client actually talks to."
+    },
+    {
+      "id": 4,
+      "name": "Providers and adapters",
+      "purpose": "Per-vendor contracts and the adapter authority that constructs them."
+    },
+    {
+      "id": 5,
+      "name": "Surfaces and clients",
+      "purpose": "The dashboard, the management API, and third-party client config ownership."
+    },
+    {
+      "id": 6,
+      "name": "Operations and process",
+      "purpose": "Background service, docs, release, and design discipline."
+    }
+  ],
+  "docFiles": [
+    "manifest/foundation.json",
+    "manifest/configuration-and-catalog.json",
+    "manifest/data-planes-and-transports.json",
+    "manifest/providers-and-adapters.json",
+    "manifest/surfaces-and-clients.json",
+    "manifest/operations-and-process.json"
+  ],
+  "contracts": {
+    "version": 1,
+    "entries": [
+      {
+        "id": "reasoning-effort-diagnostic-limits",
+        "owner": {
+          "document": "transports/responses-combo-boundaries.md",
+          "anchor": "reasoning-effort-diagnostics"
+        },
+        "dependents": [
+          "providers-and-adapters.md"
+        ]
+      },
+      {
+        "id": "paginated-history-writer",
+        "owner": {
+          "document": "codex-home.md",
+          "anchor": "paginated-history-writer-boundary"
+        },
+        "dependents": [
+          "catalog.md",
+          "config.md",
+          "dashboard-and-usage.md",
+          "ops/docs-and-release.md",
+          "providers/openai-accounts.md",
+          "runtime.md",
+          "subagents.md"
+        ]
+      },
+      {
+        "id": "request-copy-accounting",
+        "owner": {
+          "document": "transports/byte-accounting.md",
+          "anchor": "request-copy-accounting"
+        },
+        "dependents": [
+          "adapters/registry.md",
+          "catalog.md",
+          "clients/claude-desktop.md",
+          "clients/integrations.md",
+          "data-planes/images.md",
+          "data-planes/inbound-compat.md",
+          "ops/docs-and-release.md",
+          "ops/service-and-sidecars.md",
+          "overview.md",
+          "providers/chat-compat.md",
+          "providers/cursor.md",
+          "providers/xai-grok.md",
+          "runtime.md",
+          "subagents.md",
+          "transports/inventory.md",
+          "transports/streaming-health.md"
+        ]
+      },
+      {
+        "id": "stream-buffer-accounting",
+        "owner": {
+          "document": "transports/byte-accounting.md",
+          "anchor": "stream-buffer-accounting"
+        },
+        "dependents": [
+          "adapters/registry.md",
+          "catalog.md",
+          "clients/claude-desktop.md",
+          "clients/integrations.md",
+          "data-planes/images.md",
+          "data-planes/inbound-compat.md",
+          "ops/docs-and-release.md",
+          "ops/service-and-sidecars.md",
+          "overview.md",
+          "providers/chat-compat.md",
+          "providers/cursor.md",
+          "providers/xai-grok.md",
+          "runtime.md",
+          "subagents.md",
+          "transports/inventory.md",
+          "transports/streaming-health.md"
+        ]
+      }
+    ]
+  },
+  "grace": {
+    "undocumentedSourceAreas": [],
+    "unboundInvariants": [
+      {
+        "id": "INV-HOME-01",
+        "reason": "no test asserts CODEX_HOME precedence over ~/.codex directly; the closest coverage is WSL home discovery"
+      },
+      {
+        "id": "INV-SLUG-01",
+        "reason": "no test constrains routed slug shape; the ten files that mention provider/model consume slugs rather than enforcing the form"
+      }
+    ],
+    "oversizeDocs": [],
+    "staleRefs": []
+  }
+}

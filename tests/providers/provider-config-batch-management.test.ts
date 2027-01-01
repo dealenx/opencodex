@@ -1,14 +1,17 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as configModule from "../../src/config";
-import { getConfigPath, loadConfig, saveConfig } from "../../src/config";
+import { armClaudeCodeBaseline, getConfigPath, loadConfig, saveConfig, saveConfigPreservingClaudeCode } from "../../src/config";
 import * as destinationPolicy from "../../src/lib/destination-policy";
-import { safeConfigDTO } from "../../src/server/auth-cors";
+import { PROVIDER_CONFIG_DTO_DERIVED_FIELDS, withoutProviderConfigDtoDerivedFields } from "../../src/lib/provider-editor-dto-fields";
+import { providerEditorConfigDTO, safeConfigDTO } from "../../src/server/auth-cors";
 import { handleManagementAPI } from "../../src/server/management-api";
 import type { OcxConfig } from "../../src/types";
 import { catalogConvergenceFactory } from "../helpers/catalog-convergence";
+import { clearKeyCooldowns, forgetApiKeyRotationCursor, rotateKeyOn429, selectProactiveApiKey } from "../../src/providers/key-failover";
+import { setActiveProviderApiKey } from "../../src/providers/api-keys";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { ManagementRequest as Request } from "../helpers/management-auth";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -226,6 +229,47 @@ describe("atomic provider editor batch", () => {
     expect(catalogRefreshes).toBe(1);
   });
 
+  test("a block another build made unreadable survives the edit and the next unrelated save", async () => {
+    const seeded = seededConfig();
+    seeded.providers.beta!.requestPacing = { enabled: true, minIntervalMs: 5 };
+    saveConfig(seeded);
+    const liveConfig = loadConfig();
+    armClaudeCodeBaseline(liveConfig);
+    const outside = JSON.parse(readFileSync(getConfigPath(), "utf8")) as OcxConfig;
+    (outside.providers.beta!.requestPacing as Record<string, unknown>).futureField = 1;
+    writeFileSync(getConfigPath(), JSON.stringify(outside));
+    const baseline = providerEditorConfigDTO(loadConfig()) as unknown as EditorConfig;
+    const next = structuredClone(baseline);
+    next.providers.alpha!.defaultModel = "alpha-new";
+    expect((await putBatch(liveConfig, { baseline, next }))?.status).toBe(200);
+    liveConfig.connectTimeoutMs = 1234;
+    saveConfigPreservingClaudeCode(liveConfig);
+    const saved = JSON.parse(readFileSync(getConfigPath(), "utf8")) as OcxConfig;
+    expect(saved).toMatchObject({ connectTimeoutMs: 1234, providers: { alpha: { defaultModel: "alpha-new" } } });
+    expect(saved.providers.beta!.requestPacing).toEqual(outside.providers.beta!.requestPacing);
+  });
+
+  test("a list someone adds to the file after the edit is adopted, also when the file had none before", async () => {
+    saveConfig({ ...seededConfig(), disabledModels: ["alpha/a"] });
+    const liveConfig = loadConfig();
+    armClaudeCodeBaseline(liveConfig);
+    const file = (change: (config: OcxConfig) => void): void => {
+      const config = JSON.parse(readFileSync(getConfigPath(), "utf8")) as OcxConfig;
+      change(config);
+      writeFileSync(getConfigPath(), JSON.stringify(config));
+    };
+    file(config => { delete config.disabledModels; });
+    const baseline = providerEditorConfigDTO(loadConfig()) as unknown as EditorConfig;
+    const next = structuredClone(baseline);
+    next.providers.alpha!.defaultModel = "alpha-new";
+    expect((await putBatch(liveConfig, { baseline, next }))?.status).toBe(200);
+    file(config => { config.disabledModels = ["alpha/b"]; });
+    liveConfig.connectTimeoutMs = 1234;
+    saveConfigPreservingClaudeCode(liveConfig);
+    expect(loadConfig()).toMatchObject({ connectTimeoutMs: 1234, disabledModels: ["alpha/b"] });
+    expect(liveConfig.disabledModels).toEqual(["alpha/b"]);
+  });
+
   test("rejects one invalid row with zero persisted or live change", async () => {
     const liveConfig = seededConfig();
     saveConfig(liveConfig);
@@ -267,6 +311,78 @@ describe("atomic provider editor batch", () => {
       expect(readFileSync(getConfigPath(), "utf8")).toBe(beforeBytes);
       expect(loadConfig().providers.alpha).not.toHaveProperty(field);
     }
+  });
+
+  test("the shared display-only field list covers every /api/config decoration and round-trips through PUT", async () => {
+    const liveConfig: OcxConfig = {
+      ...seededConfig(),
+      providers: {
+        ...seededConfig().providers,
+        openai: {
+          adapter: "openai-responses",
+          baseUrl: "https://chatgpt.com/backend-api/codex",
+          authMode: "forward",
+          codexAccountMode: "pool",
+        },
+        anthropic: { adapter: "anthropic", baseUrl: "https://api.anthropic.com", authMode: "oauth" },
+      },
+    };
+    saveConfig(liveConfig);
+    const beforeBytes = readFileSync(getConfigPath(), "utf8");
+    const dto = safeConfigDTO(liveConfig) as EditorConfig;
+    const editor = providerEditorConfigDTO(liveConfig);
+    for (const [name, row] of Object.entries(dto.providers)) {
+      const decorations = Object.keys(row).filter(field => !Object.hasOwn(editor.providers[name]!, field));
+      for (const field of decorations) expect(PROVIDER_CONFIG_DTO_DERIVED_FIELDS as readonly string[]).toContain(field);
+    }
+    expect(dto.providers.openai).toHaveProperty("canonicalOpenAiForward", true);
+    expect(dto.providers.anthropic).toHaveProperty("knownSubscriptionOAuth");
+
+    const projected: EditorConfig = {
+      defaultProvider: dto.defaultProvider,
+      providers: Object.fromEntries(Object.entries(dto.providers)
+        .map(([name, row]) => [name, withoutProviderConfigDtoDerivedFields(row)])),
+    };
+    const response = await putBatch(liveConfig, { baseline: projected, next: projected });
+
+    expect(response?.status).toBe(200);
+    expect(readFileSync(getConfigPath(), "utf8")).toBe(beforeBytes);
+  });
+
+  test("every safeConfigDTO decoration branch emits only, and all of, the shared list", () => {
+    // One row per producing branch, so a decoration added to any of them, or a list entry that no
+    // longer has a producer, fails here rather than in an editor save.
+    const config: OcxConfig = {
+      ...seededConfig(),
+      providers: {
+        // hasApiKey, hasHeaders, and a stored first-selection record.
+        alpha: {
+          ...seededConfig().providers.alpha!,
+          initialModelSelection: { version: 1, registrationId: "1b4e28ba-2fa1-4d2c-8f7e-0d1c2b3a4f5e", status: "ready" },
+        },
+        openai: {
+          adapter: "openai-responses",
+          baseUrl: "https://chatgpt.com/backend-api/codex",
+          authMode: "forward",
+        },
+        anthropic: { adapter: "anthropic", baseUrl: "https://api.anthropic.com", authMode: "oauth" },
+        // A marker credential is always checked against the local ADC store, so the proof is reported.
+        vertex: {
+          adapter: "google",
+          baseUrl: "https://aiplatform.googleapis.com",
+          googleMode: "vertex",
+          apiKey: "gcp-sa:test-project/abc123",
+        },
+        xai: { adapter: "openai-responses", baseUrl: "https://api.x.ai/v1", apiKey: "xai-test-key" },
+      },
+    };
+    const dto = safeConfigDTO(config) as EditorConfig;
+    const editor = providerEditorConfigDTO(config);
+    const emitted = new Set<string>();
+    for (const [name, row] of Object.entries(dto.providers)) {
+      for (const field of Object.keys(row)) if (!Object.hasOwn(editor.providers[name]!, field)) emitted.add(field);
+    }
+    expect([...emitted].sort()).toEqual([...PROVIDER_CONFIG_DTO_DERIVED_FIELDS].sort());
   });
 
   test("rejects runtime-derived provider metadata as editor write authority", async () => {
@@ -359,5 +475,52 @@ describe("atomic provider editor batch", () => {
     expect(await response?.json()).toEqual({
       error: "Full config PUT is disabled. Use /api/providers POST for provider changes.",
     });
+  });
+
+  test("a batch PUT forgets the rotation cursor along with the cooldowns", async () => {
+    const liveConfig = seededConfig();
+    liveConfig.providers.alpha!.apiKeyPoolStrategy = "round-robin";
+    liveConfig.providers.alpha!.apiKeyPool = [
+      { id: "one", key: "sk-alpha-one" },
+      { id: "two", key: "sk-alpha-two" },
+      { id: "three", key: "sk-alpha-three" },
+    ];
+    liveConfig.providers.alpha!.apiKey = "sk-alpha-one";
+    saveConfig(liveConfig);
+    clearKeyCooldowns();
+    forgetApiKeyRotationCursor();
+
+    // Establish a cursor the honest way: cool the committed key, point the stored selection
+    // back at it -- which is the state a restart or a config reload leaves -- and let the pool
+    // advance. Cooling alone is not enough, because rotateKeyOn429 already commits the next
+    // key and the picker refuses to second-guess a healthy committed one.
+    const t0 = Date.now();
+    rotateKeyOn429(loadConfig(), "alpha", null, t0, "sk-alpha-one");
+    setActiveProviderApiKey(loadConfig(), "alpha", "one");
+    const first = selectProactiveApiKey(loadConfig(), "alpha", t0);
+    expect(first?.apiKey).toBe("sk-alpha-two");
+
+    const baseline = editorBaseline(loadConfig());
+    // apiKeyPoolStrategy is a public editor field, so it has to appear in the baseline or the
+    // deep-equal staleness check rejects the PUT.
+    baseline.providers.alpha!.apiKeyPoolStrategy = "round-robin";
+    const next = structuredClone(baseline);
+    next.providers.alpha!.defaultModel = "alpha-new";
+    // Same seam the other successful-PUT cases use: the destination check would otherwise do a
+    // real DNS lookup for alpha.example.test on the commit path.
+    const destinationSpy = spyOn(destinationPolicy, "providerDestinationResolvedError").mockResolvedValue(null);
+    try {
+      const response = await putBatch(loadConfig(), { baseline, next });
+      expect(response?.status).toBe(200);
+    } finally {
+      destinationSpy.mockRestore();
+    }
+
+    // The PUT cleared the cooldowns, so key one is eligible again. Cool only the committed key
+    // and point the selection back at it, the same way as above.
+    rotateKeyOn429(loadConfig(), "alpha", null, t0, "sk-alpha-two");
+    setActiveProviderApiKey(loadConfig(), "alpha", "two");
+    const second = selectProactiveApiKey(loadConfig(), "alpha", t0);
+    expect(second?.apiKey).toBe("sk-alpha-one");
   });
 });

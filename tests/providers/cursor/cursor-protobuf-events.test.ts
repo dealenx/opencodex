@@ -1,5 +1,5 @@
 import { create } from "@bufbuild/protobuf";
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   AgentServerMessageSchema,
   ConversationStateStructureSchema,
@@ -21,6 +21,12 @@ import {
   mapCursorProtobufServerMessage,
   mapSyntheticMcpExecToToolEvents,
 } from "../../../src/adapters/cursor/protobuf-events";
+import {
+  inferCursorContextWindow,
+  resetObservedCursorContextWindowsForTests,
+} from "../../../src/adapters/cursor/discovery";
+import { MAX_PENDING_TEXT_TOOLCALL_BYTES } from "../../../src/adapters/cursor/text-toolcall";
+import { resetDebugSettingsForTests } from "../../../src/lib/debug-settings";
 import { createTranslatorBudget } from "../../../src/lib/translator-budget";
 import { observeEmptyCompletion } from "../../../src/server/responses/empty-completion-guard";
 import type { AdapterEvent } from "../../../src/types";
@@ -55,12 +61,15 @@ function mcpToolCall(toolName: string, args: Record<string, string>) {
   });
 }
 
-function checkpointUpdate(usedTokens: number) {
+function checkpointUpdate(usedTokens: number, maxTokens?: number) {
   return create(AgentServerMessageSchema, {
     message: {
       case: "conversationCheckpointUpdate",
       value: create(ConversationStateStructureSchema, {
-        tokenDetails: create(ConversationTokenDetailsSchema, { usedTokens }),
+        tokenDetails: create(ConversationTokenDetailsSchema, {
+          usedTokens,
+          ...(maxTokens !== undefined ? { maxTokens } : {}),
+        }),
       }),
     },
   });
@@ -91,7 +100,6 @@ describe("Cursor protobuf tool-call events", () => {
       value: create(PartialToolCallUpdateSchema, { callId: "call_1", modelCallId: "model_1", toolCall, argsTextDelta: "{\"path\":\"a.txt\"}" }),
     }), state)).toEqual([]);
 
-    // Completion emits the deferred start, the full args once, then end (one atomic unit).
     expect(mapCursorProtobufServerMessage(interaction({
       case: "toolCallCompleted",
       value: create(ToolCallCompletedUpdateSchema, { callId: "call_1", modelCallId: "model_1", toolCall }),
@@ -158,7 +166,7 @@ describe("Cursor protobuf tool-call events", () => {
         callId: "call_bad_freeform", modelCallId: "model_bad_freeform", toolCall,
       }),
     }), state)).toEqual([
-      { type: "error", message: "script call had invalid freeform arguments; expected {input:string}" },
+      { type: "error", message: "script call had invalid freeform arguments; expected {input:string} (received keys [+1 other])" },
     ]);
     expect(state.openToolCalls.has("call_bad_freeform")).toBe(false);
     expect(state.completedToolCalls.has("call_bad_freeform")).toBe(true);
@@ -222,13 +230,11 @@ describe("Cursor protobuf tool-call events", () => {
     const state = createCursorProtobufEventState();
     const toolCall = mcpToolCall("mcp__fs__read_file", { path: "a.txt" });
 
-    // First partial: opens the call, buffers args, emits nothing (start deferred).
     expect(mapCursorProtobufServerMessage(interaction({
       case: "partialToolCall",
       value: create(PartialToolCallUpdateSchema, { callId: "call_1", modelCallId: "model_1", toolCall, argsTextDelta: "{\"path\"" }),
     }), state)).toEqual([]);
 
-    // Second partial: more cumulative text buffered, still no delta.
     expect(mapCursorProtobufServerMessage(interaction({
       case: "partialToolCall",
       value: create(PartialToolCallUpdateSchema, { callId: "call_1", modelCallId: "model_1", toolCall, argsTextDelta: "{\"path\":\"a.txt\"}" }),
@@ -287,7 +293,6 @@ describe("Cursor protobuf tool-call events", () => {
     const read = mcpToolCall("mcp__fs__read_file", { path: "a.txt" });
     const write = mcpToolCall("mcp__fs__write_file", { path: "b.txt" });
 
-    // call_1 starts (recorded, no emit).
     expect(mapCursorProtobufServerMessage(interaction({
       case: "toolCallStarted",
       value: create(ToolCallStartedUpdateSchema, { callId: "call_1", modelCallId: "model_1", toolCall: read }),
@@ -347,13 +352,11 @@ describe("Cursor protobuf tool-call events", () => {
       value: create(ToolCallStartedUpdateSchema, { callId: "call_1", modelCallId: "model_1", toolCall }),
     }), state)).toEqual([]);
 
-    // Partial buffered silently (no delta).
     expect(mapCursorProtobufServerMessage(interaction({
       case: "partialToolCall",
       value: create(PartialToolCallUpdateSchema, { callId: "call_1", modelCallId: "model_1", toolCall, argsTextDelta: "{\"path\": \"a.txt\"}" }),
     }), state)).toEqual([]);
 
-    // Completion carries the canonical map; emit deferred start + canonical args once + end.
     expect(mapCursorProtobufServerMessage(interaction({
       case: "toolCallCompleted",
       value: create(ToolCallCompletedUpdateSchema, { callId: "call_1", modelCallId: "model_1", toolCall }),
@@ -384,7 +387,6 @@ describe("Cursor protobuf tool-call events", () => {
       case: "toolCallCompleted",
       value: create(ToolCallCompletedUpdateSchema, { callId: "call_1", modelCallId: "model_1", toolCall }),
     }), state);
-    // No error is emitted, and the call ends.
     expect(completedEvents.find(e => e.type === "error")).toBeUndefined();
     expect(completedEvents.at(-1)).toEqual({ type: "tool_call_end", id: "call_1" });
     // The single emitted delta parses to the authoritative args from the completed map.
@@ -504,7 +506,6 @@ describe("Cursor protobuf tool-call events", () => {
         callId: "call_empty_freeform", modelCallId: "model_1", toolCall,
       }),
     }), state)).toEqual([]);
-    // Cursor may compact a completion to callId only; the later native frame owns the arguments.
     expect(mapCursorProtobufServerMessage(interaction({
       case: "toolCallCompleted",
       value: create(ToolCallCompletedUpdateSchema, {
@@ -743,7 +744,6 @@ describe("Cursor protobuf tool-call events", () => {
       case: "toolCallStarted",
       value: create(ToolCallStartedUpdateSchema, { callId: "call_2", modelCallId: "model_2", toolCall: mcpToolCall("mcp__fs__write_file", {}) }),
     }), state)).toEqual([]);
-    // Both calls remain open and recorded, ready to be committed atomically on completion.
     expect(state.openToolCalls.has("call_1")).toBe(true);
     expect(state.openToolCalls.has("call_2")).toBe(true);
   });
@@ -923,9 +923,6 @@ describe("Cursor protobuf tool-call events", () => {
   });
 
   test("checkpoint usedTokens becomes absolute totalTokens, not additive output (no double-count)", () => {
-    // Regression for the 10000-then-10300-shows-as-20300 bug. Cursor's checkpoint usedTokens is the
-    // ABSOLUTE conversation context size; tokenDelta is additive per-turn output. They must land in
-    // separate fields: totalTokens (absolute) vs outputTokens (additive), mirroring the Kiro SOT fix.
     const state = createCursorProtobufEventState();
 
     const checkpoint = (usedTokens: number) => create(AgentServerMessageSchema, {
@@ -1076,7 +1073,6 @@ describe("Cursor MCP display-name alias", () => {
     const state = createCursorProtobufEventState({ clientToolNames: ["exec_command"] });
     const toolCall = mcpToolCall("mcp_opencodex-responses_exec_command", { cmd: "echo ok" });
 
-    // The prefixed display name must NOT be rejected as an unknown Responses tool.
     expect(mapCursorProtobufServerMessage(interaction({
       case: "toolCallStarted",
       value: create(ToolCallStartedUpdateSchema, { callId: "call_a1", modelCallId: "m1", toolCall }),
@@ -1127,8 +1123,6 @@ describe("Cursor MCP display-name alias", () => {
   });
 });
 
-// --- #373: a restart clears the checkpoint tracker, so a turn with no checkpoint
-// must not report inputTokens=0 and make Codex see an almost-empty context. -------
 describe("request-local input estimate (#373)", () => {
   test("restart without checkpoint reports the prepared estimate", () => {
     // A fresh tracker stands in for the post-restart state: no carry-forward exists.
@@ -1169,7 +1163,6 @@ describe("request-local input estimate (#373)", () => {
     const usage = done?.type === "done" ? done.usage : undefined;
 
     expect(usage?.totalTokens).toBe(18_000);
-    // Only real checkpoints seed the tracker; an estimate must never be promoted.
     expect(tracker.controlsForConversation("conv-373").carryForwardTokens).toBeUndefined();
   });
 
@@ -1184,18 +1177,25 @@ describe("request-local input estimate (#373)", () => {
   });
 });
 
-describe("textual pseudo tool-call marker normalization (#2305)", () => {
+describe("textual pseudo tool-call marker quarantine", () => {
   function textDelta(text: string) {
     return interaction({ case: "textDelta", value: create(TextDeltaUpdateSchema, { text }) });
   }
 
-  test("display alias inside [TOOL_CALL]...[ARGS] markers folds to the wire name", () => {
-    const state = createCursorProtobufEventState();
-    const events = mapCursorProtobufServerMessage(
-      textDelta('[TOOL_CALL]mcp_opencodex-responses_grep[ARGS]{"pattern":"OpenCodex"}'),
+  test("display-alias marker is stripped from text and promoted as a real tool call", () => {
+    const state = createCursorProtobufEventState({ clientToolNames: ["grep"] });
+    const textEvents = mapCursorProtobufServerMessage(
+      textDelta('before [TOOL_CALL]mcp_opencodex-responses_grep[ARGS]{"pattern":"OpenCodex"} after'),
       state,
     );
-    expect(events).toEqual([{ type: "text", text: '[TOOL_CALL]grep[ARGS]{"pattern":"OpenCodex"}' }]);
+    const finalEvents = finalizeTurnEvents(state);
+    expect(textEvents.filter(event => event.type === "text")).toEqual([
+      { type: "text", text: "before  after" },
+    ]);
+    expect(finalEvents.some(event => event.type === "tool_call_start" && event.name === "grep")).toBe(true);
+    expect(finalEvents.some(event => event.type === "tool_call_delta" && event.arguments === '{"pattern":"OpenCodex"}')).toBe(true);
+    expect(finalEvents.some(event => event.type === "tool_call_end")).toBe(true);
+    expect(JSON.stringify([...textEvents, ...finalEvents])).not.toContain("[TOOL_CALL]");
   });
 
   test("prose mentioning the display alias without markers stays untouched", () => {
@@ -1205,44 +1205,184 @@ describe("textual pseudo tool-call marker normalization (#2305)", () => {
     expect(events).toEqual([{ type: "text", text: prose }]);
   });
 
-  test("markers with a non-opencodex provider prefix are not rewritten", () => {
-    const state = createCursorProtobufEventState();
-    const other = "[TOOL_CALL]mcp_other-provider_grep[ARGS]{}";
-    const events = mapCursorProtobufServerMessage(textDelta(other), state);
-    expect(events).toEqual([{ type: "text", text: other }]);
+  test("unadvertised marker is stripped and not promoted", () => {
+    const state = createCursorProtobufEventState({ clientToolNames: ["grep"] });
+    const events = mapCursorProtobufServerMessage(
+      textDelta('[TOOL_CALL]mcp_other-provider_grep[ARGS]{"pattern":"x"}'),
+      state,
+    );
+    expect(events).toEqual([]);
+    expect(state.openToolCalls.size).toBe(0);
   });
 
-  test("already-short names inside markers pass through unchanged", () => {
+  test("short advertised name is stripped and promoted", () => {
+    const state = createCursorProtobufEventState({ clientToolNames: ["grep"] });
+    const events = mapCursorProtobufServerMessage(
+      textDelta("[TOOL_CALL]grep[ARGS]{}"),
+      state,
+    );
+    expect(events.filter(event => event.type === "text")).toEqual([]);
+    const finalEvents = finalizeTurnEvents(state);
+    expect(finalEvents.some(event => event.type === "tool_call_start" && event.name === "grep")).toBe(true);
+  });
+
+  test("marker split across two text deltas is held then promoted", () => {
+    const state = createCursorProtobufEventState({ clientToolNames: ["grep"] });
+    const first = mapCursorProtobufServerMessage(textDelta("[TOOL_CALL]grep[ARGS]"), state);
+    expect(first).toEqual([]);
+    expect(state.pendingTextToolCall).toBe("[TOOL_CALL]grep[ARGS]");
+    const second = mapCursorProtobufServerMessage(textDelta('{"pattern":"x"}'), state);
+    expect(state.pendingTextToolCall).toBeUndefined();
+    expect(second).toEqual([]);
+    const finalEvents = finalizeTurnEvents(state);
+    expect(finalEvents.some(event => event.type === "tool_call_start" && event.name === "grep")).toBe(true);
+    expect(finalEvents.some(event => event.type === "tool_call_delta" && event.arguments === '{"pattern":"x"}')).toBe(true);
+    expect(JSON.stringify(finalEvents)).not.toContain("[TOOL_CALL]");
+  });
+
+  test("a real frame wins over a textual echo in the same turn", () => {
+    const budget = createTranslatorBudget();
+    const state = createCursorProtobufEventState({ clientToolNames: ["grep"], translatorBudget: budget });
+    expect(mapCursorProtobufServerMessage(
+      textDelta('[TOOL_CALL]grep[ARGS]{"pattern":"echo"}'),
+      state,
+    )).toEqual([]);
+    const toolCall = mcpToolCall("grep", { pattern: "real" });
+    const realEvents = mapCursorProtobufServerMessage(interaction({
+      case: "toolCallCompleted",
+      value: create(ToolCallCompletedUpdateSchema, { callId: "call_1", modelCallId: "model_1", toolCall }),
+    }), state);
+    const events = [...realEvents, ...finalizeTurnEvents(state)];
+    expect(events.filter(event => event.type === "tool_call_start")).toEqual([
+      { type: "tool_call_start", id: "call_1", name: "grep" },
+    ]);
+    expect(events.some(event => event.type === "tool_call_delta" && event.arguments.includes("echo"))).toBe(false);
+    expect(budget.snapshot().currentBytes).toBe(0);
+    budget.dispose();
+  });
+
+  test("complete textual fallbacks are budgeted before they are retained", () => {
+    const budget = createTranslatorBudget({ maxCallArgumentBytes: 32, maxTurnBytes: 40 });
+    const state = createCursorProtobufEventState({ clientToolNames: ["grep"], translatorBudget: budget });
+    try {
+      expect(() => mapCursorProtobufServerMessage(
+        textDelta(`[TOOL_CALL]grep[ARGS]{"pattern":"${"x".repeat(40)}"}`),
+        state,
+      )).toThrow("translator tool_args buffer exceeded 32 bytes");
+      expect(state.bufferedTextToolCalls).toBeUndefined();
+      expect(budget.snapshot().currentBytes).toBe(0);
+
+      mapCursorProtobufServerMessage(textDelta('[TOOL_CALL]grep[ARGS]{"pattern":"12345678"}'), state);
+      expect(budget.snapshot().currentBytes).toBeGreaterThan(0);
+      expect(() => mapCursorProtobufServerMessage(
+        textDelta('[TOOL_CALL]grep[ARGS]{"pattern":"abcdefgh"}'),
+        state,
+      )).toThrow("translator tool_args buffer exceeded 40 bytes");
+      expect(state.bufferedTextToolCalls).toHaveLength(1);
+    } finally {
+      budget.dispose();
+    }
+  });
+
+  test("a split marker is dropped when an incomplete real frame appears", () => {
+    const state = createCursorProtobufEventState({ clientToolNames: ["grep"] });
+    expect(mapCursorProtobufServerMessage(textDelta("[TOOL_CALL]grep[ARGS]"), state)).toEqual([]);
+    expect(mapCursorProtobufServerMessage(textDelta('{"pattern":"fallback"}'), state)).toEqual([]);
+    const toolCall = mcpToolCall("grep", { pattern: "real" });
+    expect(mapCursorProtobufServerMessage(interaction({
+      case: "toolCallStarted",
+      value: create(ToolCallStartedUpdateSchema, { callId: "call_1", modelCallId: "model_1", toolCall }),
+    }), state)).toEqual([]);
+    const events = finalizeTurnEvents(state);
+    expect(events).toEqual([{
+      type: "error",
+      message: "Cursor stream ended with incomplete tool call(s): call_1. Arguments may be truncated; the call was not committed.",
+    }]);
+    expect(JSON.stringify(events)).not.toContain("textcall_");
+  });
+
+  test("malformed arguments are diagnosed without promotion, text leakage, or argument logging", () => {
+    const previousDebug = process.env.OCX_DEBUG;
+    process.env.OCX_DEBUG = "1";
+    resetDebugSettingsForTests();
+    const error = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const state = createCursorProtobufEventState({ clientToolNames: ["grep"] });
+      const events = mapCursorProtobufServerMessage(
+        textDelta('[TOOL_CALL]grep[ARGS]{"secret-argument":}'),
+        state,
+      );
+      expect(events).toEqual([]);
+      expect(finalizeTurnEvents(state).some(event => event.type.startsWith("tool_call"))).toBe(false);
+      expect(error).toHaveBeenCalledTimes(1);
+      const diagnostic = String(error.mock.calls[0]?.[0] ?? "");
+      expect(diagnostic).toContain("[ocx:cursor:text-toolcall-invalid-arguments]");
+      expect(diagnostic).not.toContain("secret-argument");
+    } finally {
+      error.mockRestore();
+      if (previousDebug === undefined) delete process.env.OCX_DEBUG;
+      else process.env.OCX_DEBUG = previousDebug;
+      resetDebugSettingsForTests();
+    }
+  });
+
+  test("an over-cap marker stays suppressed until its JSON object closes", () => {
+    const state = createCursorProtobufEventState({ clientToolNames: ["grep"] });
+    const oversized = "한".repeat(Math.ceil(MAX_PENDING_TEXT_TOOLCALL_BYTES / 3));
+    const first = mapCursorProtobufServerMessage(
+      textDelta(`[TOOL_CALL]grep[ARGS]{"payload":"${oversized}`),
+      state,
+    );
+    expect(first).toEqual([]);
+    expect(state.pendingTextToolCall).toBeUndefined();
+    expect(state.suppressedTextToolCall).toBeDefined();
+    const second = mapCursorProtobufServerMessage(textDelta('"} visible'), state);
+    expect(second).toEqual([{ type: "text", text: " visible" }]);
+    expect(state.suppressedTextToolCall).toBeUndefined();
+    expect(JSON.stringify(second)).not.toContain(oversized.slice(0, 32));
+  });
+
+  test("a non-JSON marker payload leaks no text", () => {
+    const state = createCursorProtobufEventState({ clientToolNames: ["grep"] });
+    const events = mapCursorProtobufServerMessage(
+      textDelta("[TOOL_CALL]foo[ARGS]not-json"),
+      state,
+    );
+    expect(events).toEqual([]);
+    expect(finalizeTurnEvents(state).some(event => event.type.startsWith("tool_call"))).toBe(false);
+  });
+
+  test("a marker without an advertised tool set is stripped but never promoted", () => {
     const state = createCursorProtobufEventState();
-    const short = "[TOOL_CALL]grep[ARGS]{}";
-    const events = mapCursorProtobufServerMessage(textDelta(short), state);
-    expect(events).toEqual([{ type: "text", text: short }]);
+    expect(mapCursorProtobufServerMessage(
+      textDelta('[TOOL_CALL]grep[ARGS]{"pattern":"x"}'),
+      state,
+    )).toEqual([]);
+    const events = finalizeTurnEvents(state);
+    expect(events.some(event => event.type.startsWith("tool_call"))).toBe(false);
+  });
+
+  test("finalize drops an incomplete held marker instead of leaking it", () => {
+    const state = createCursorProtobufEventState({ clientToolNames: ["grep"] });
+    mapCursorProtobufServerMessage(textDelta("[TOOL_CALL]grep[ARGS]"), state);
+    const events = finalizeTurnEvents(state);
+    expect(state.pendingTextToolCall).toBeUndefined();
+    expect(JSON.stringify(events)).not.toContain("[TOOL_CALL]");
+    expect(events[0]?.type).toBe("done");
   });
 });
 
 describe("#2472 the Cursor producer path for a silent empty turn", () => {
-  /**
-   * A turnEnded with no text and no committed tool call finalizes to a bare `done`. That is a
-   * successful terminal carrying no content — the exact shape the client records as a
-   * completed turn that said nothing, which is the reported symptom.
-   *
-   * This pins the producer so the shape stays visible. The observer added in #2597 is what
-   * makes it recorded rather than silent; this proves the stream really can reach that state
-   * from a real adapter rather than only in the observer's own fixtures.
-   */
   test("turnEnded with no output finalizes to a content-free done", () => {
     const state = createCursorProtobufEventState();
     const events = mapCursorProtobufServerMessage(turnEndedFrame(), state);
     expect(events).toHaveLength(1);
     expect(events[0]!.type).toBe("done");
-    // No text_delta and no tool_call_* were emitted at any point in this turn.
     expect(events.some(event => event.type === "text_delta")).toBe(false);
     expect(events.some(event => event.type.startsWith("tool_call"))).toBe(false);
   });
 
   test("an incomplete tool call is a stated error, not a silent empty turn", () => {
-    // The distinction matters: this path already tells the client something went wrong, so it
-    // is NOT the failure mode #2472 describes and must not be conflated with it.
     const state = createCursorProtobufEventState();
     state.openToolCalls.set("call-1", { name: "shell", args: "" } as never);
     const events = finalizeTurnEvents(state);
@@ -1262,6 +1402,32 @@ describe("#2472 the Cursor producer path for a silent empty turn", () => {
 });
 
 
+describe("observed checkpoint maxTokens ceiling", () => {
+  afterEach(() => {
+    resetObservedCursorContextWindowsForTests();
+  });
+
+  test("a positive maxTokens records a process-local window for that wire model", () => {
+    const state = createCursorProtobufEventState({ wireModelId: "claude-4.6-sonnet" });
+    expect(inferCursorContextWindow("claude-4.6-sonnet")).toBe(200_000);
+    expect(mapCursorProtobufServerMessage(checkpointUpdate(1_200, 32_000), state)).toEqual([]);
+    expect(inferCursorContextWindow("claude-4.6-sonnet")).toBe(32_000);
+  });
+
+  test("zero or missing maxTokens leaves the heuristic in place", () => {
+    const state = createCursorProtobufEventState({ wireModelId: "claude-4.6-sonnet" });
+    expect(mapCursorProtobufServerMessage(checkpointUpdate(1_200, 0), state)).toEqual([]);
+    expect(mapCursorProtobufServerMessage(checkpointUpdate(1_200), state)).toEqual([]);
+    expect(inferCursorContextWindow("claude-4.6-sonnet")).toBe(200_000);
+  });
+
+  test("a checkpoint without wireModelId does not record a window", () => {
+    const state = createCursorProtobufEventState();
+    expect(mapCursorProtobufServerMessage(checkpointUpdate(1_200, 32_000), state)).toEqual([]);
+    expect(inferCursorContextWindow("claude-4.6-sonnet")).toBe(200_000);
+  });
+});
+
 describe("#2472 end to end: the real producer output reaches the observer", () => {
   /**
    * The two halves were verified separately — the Cursor adapter can finalize a turn to a
@@ -1278,7 +1444,6 @@ describe("#2472 end to end: the real producer output reaches the observer", () =
     for await (const event of observeEmptyCompletion(stream, () => { flagged += 1; })) seen.push(event);
 
     expect(flagged).toBe(1);
-    // Passthrough: the adapter's own events are delivered unchanged.
     expect(seen).toEqual(produced);
   });
 });

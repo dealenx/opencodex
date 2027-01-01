@@ -1,14 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExportModel } from "../../src/clients/config-export";
 import { AsideProfileError, type AsideProfilesInput } from "../../src/integrations/aside-profile-context";
-import { getAsideProfileState, listAsideProfileStates, mutateAsideProfiles, refreshAsideProfiles } from "../../src/integrations/aside-profiles";
+import { getAsideProfileState, listAsideProfileStates, mutateAsideProfiles, recoverAsideProfile, refreshAsideProfiles } from "../../src/integrations/aside-profiles";
 import { asideOperationMatchesCurrent, deleteAsideOperation, findAsideOperation, listAsideOperations, restoreAsideProfile } from "../../src/integrations/aside-profile-journal";
 import { createIntegrationStateStore, type IntegrationStateStore } from "../../src/integrations/store";
 import { applyIntegration } from "../../src/integrations/writer";
 import type { OcxConfig } from "../../src/types";
+import { interruptLatestChange } from "../helpers/interrupted-integration";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 describe("Aside profile desired state, ownership and history", () => {
@@ -64,6 +65,20 @@ describe("Aside profile desired state, ownership and history", () => {
   });
   afterEach(() => removeTreeWithRetry(root));
 
+  test("repeated oversized profile writes discard only their unused store snapshots", async () => {
+    const seed = `{"pad":"${"x".repeat(4 * 1024 * 1024 - 256)}"}\n`;
+    writeFileSync(path(0), seed);
+    config.asideProfileSync = { allProfiles: false, legacyProfileId: 0 };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await mutateAsideProfiles(input(), { profileId: 0, enabled: true });
+      expect(result.ok).toBe(false);
+      expect(result.result).toMatchObject({ ok: false, reason: "write_failed" });
+      expect(readFileSync(path(0), "utf8")).toBe(seed);
+      expect(store.listOperations("aside")).toEqual([]);
+    }
+    expect(store.countSnapshots("aside")).toBe(0);
+  });
+
   test.each([false, true])("implicit sync stays quiet for unconfigured or disabled Aside (legacy=%s)", async legacy => {
     if (legacy) {
       seedLegacy();
@@ -112,6 +127,75 @@ describe("Aside profile desired state, ownership and history", () => {
     expect(saves).toBe(0);
   });
 
+  test("a pending root-store operation remains recovering after its legacy profile is removed", async () => {
+    seedLegacy(0);
+    manifest(1, [1, 2]);
+    interruptLatestChange(store, "aside", readFileSync(path(0), "utf8"));
+
+    const list = await listAsideProfileStates(input());
+    expect(list.profiles.map(profile => profile.profileId)).toEqual([1, 2]);
+    expect(list.unifiedState).toBe("recovering");
+    expect(list.unlistedPending).toBe(true);
+  });
+
+  test("a profile store that cannot be used hides no interrupted change of another one", async () => {
+    expect((await mutateAsideProfiles(input(), { profileId: 2, enabled: true })).ok).toBe(true);
+    reload();
+    const children = join(store.root, "aside-profiles");
+    interruptLatestChange(createIntegrationStateStore(join(children, "2")), "aside", readFileSync(path(2), "utf8"));
+    manifest(1, [1]);
+    expect(await listAsideProfileStates(input())).toMatchObject({ unifiedState: "recovering", unlistedPending: true });
+    symlinkSync(join(root, "gone"), join(children, "1"), process.platform === "win32" ? "junction" : "dir");
+    expect(await listAsideProfileStates(input())).toMatchObject({ unifiedState: "recovering", unlistedPending: true, unavailableEvidence: true });
+  });
+
+  test("ownership records nobody can read are evidence, also of a profile Aside does not list", async () => {
+    manifest(1, [1]);
+    expect((await listAsideProfileStates(input())).unavailableEvidence).toBeUndefined();
+    const child = join(store.root, "aside-profiles", "2");
+    mkdirSync(child, { recursive: true });
+    writeFileSync(join(child, "records.json"), "{ broken");
+    expect(await listAsideProfileStates(input())).toMatchObject({ unifiedState: "unavailable", unavailableEvidence: true });
+  });
+
+  test("an interrupted change in a store its listed profile does not use is not that profile's", async () => {
+    expect((await mutateAsideProfiles(input(), { profileId: 1, enabled: true })).ok).toBe(true);
+    reload();
+    const child = createIntegrationStateStore(join(store.root, "aside-profiles", "1"));
+    interruptLatestChange(child, "aside", readFileSync(path(1), "utf8"));
+    expect((await listAsideProfileStates(input())).unlistedPending).toBeUndefined();
+    config.asideProfileSync = { allProfiles: false, legacyProfileId: 1 };
+    writeFileSync(path(1), original);
+    const list = await listAsideProfileStates(input());
+    expect(list.profiles.find(profile => profile.profileId === 1)?.unifiedState).toBe("off");
+    expect(list).toMatchObject({ unifiedState: "recovering", unlistedPending: true });
+  });
+
+  test("an interrupted change stays visible when its listed profile can only report something else", async () => {
+    expect((await mutateAsideProfiles(input(), { profileId: 1, enabled: true })).ok).toBe(true);
+    reload();
+    interruptLatestChange(createIntegrationStateStore(join(store.root, "aside-profiles", "1")), "aside", readFileSync(path(1), "utf8"));
+    rmSync(path(1));
+    symlinkSync(path(2), path(1));
+    const list = await listAsideProfileStates(input());
+    expect(list.profiles.find(profile => profile.profileId === 1)?.unifiedState).toBe("unavailable");
+    expect(list).toMatchObject({ unifiedState: "recovering", unlistedPending: true });
+  });
+
+  test("an interrupted first apply in the root store belongs to its profile before anything pinned it", async () => {
+    seedLegacy(1);
+    const before = readFileSync(path(1), "utf8");
+    interruptLatestChange(store, "aside", before);
+    expect({ record: store.readRecords().aside, policy: config.asideProfileSync }).toEqual({ record: undefined, policy: undefined });
+    const row = async () => (await listAsideProfileStates(input())).profiles.find(profile => profile.profileId === 1);
+    expect((await row())?.unifiedState).toBe("recovering");
+    expect((await listAsideProfileStates(input())).unlistedPending).toBeUndefined();
+    expect(await recoverAsideProfile(input(), 1)).toMatchObject({ ok: true, changed: true, profileId: 1 });
+    expect({ pending: store.listPendingOperations(), owned: store.readRecords().aside?.configPath, saves }).toEqual({ pending: [], owned: path(1), saves: 0 });
+    expect((await row())?.unifiedState).toBe("on");
+    expect(readFileSync(path(1), "utf8")).toBe(before);
+  });
+
   test("disabling legacy profile 0 pins its root and preserves sibling intent after reload", async () => {
     seedLegacy();
     expect((await mutateAsideProfiles(input(), { profileId: 0, enabled: false })).ok).toBe(true);
@@ -134,6 +218,19 @@ describe("Aside profile desired state, ownership and history", () => {
     expect(bytes()[0]).toBe(original);
     expect(bytes()[2]).toBe(original);
     expect((await listAsideProfileStates(input())).enabledCount).toBe(1);
+  });
+
+  test("unselected profiles without a block leave the aggregate current (#8355)", async () => {
+    expect((await mutateAsideProfiles(input(), { profileId: 0, enabled: true })).ok).toBe(true);
+    reload();
+    const list = await listAsideProfileStates(input());
+    expect(list.profiles.map(row => [row.profileId, row.enabled, row.state]))
+      .toEqual([[0, true, "current"], [1, false, "absent"], [2, false, "absent"]]);
+    expect(list).toMatchObject({ state: "current", enabledCount: 1, appliedCount: 1, total: 3 });
+    expect((await mutateAsideProfiles(input(), { profileId: 1, enabled: true })).ok).toBe(true);
+    reload();
+    writeFileSync(path(1), original);
+    expect((await listAsideProfileStates(input())).state).toBe("stale");
   });
 
   test("a disconnected implicit refresh loads no catalog and creates no ownership store", async () => {
@@ -210,6 +307,17 @@ describe("Aside profile desired state, ownership and history", () => {
     expect(saved?.asideProfileSync?.allProfiles).toBe(true);
   });
 
+  test("a catalog saved right before it is replaced is kept", async () => {
+    const io = store.io();
+    const edited = original.replace("{", '{"mine":true,');
+    const result = await mutateAsideProfiles(input({ io: { ...io, writeText: (target, text, expected) => {
+      if (target === path(1)) writeFileSync(target, edited);
+      io.writeText(target, text, expected);
+    } } }), { enabled: true });
+    expect(result.results.map(row => [row.profileId, row.ok])).toEqual([[0, true], [1, false], [2, true]]);
+    expect(readFileSync(path(1), "utf8")).toBe(edited);
+  });
+
   test("missing account directories and aliased child stores are not created or adopted", async () => {
     removeTreeWithRetry(join(home, ".aside", "u", "2"));
     const children = join(store.root, "aside-profiles");
@@ -245,6 +353,92 @@ describe("Aside profile desired state, ownership and history", () => {
     expect(await refreshAsideProfiles(input())).toEqual([]);
     expect(readFileSync(path(1), "utf8")).toBe(original);
     expect((await getAsideProfileState(input(), 1)).enabled).toBe(false);
+  });
+
+  test("a captured stored copy survives lookup-only divergence without bypassing source guards", async () => {
+    // Pin profile 0 to the legacy root: profile 1 must stay on its own child store even after
+    // its historical row is copied into the root journal.
+    config.asideProfileSync = { allProfiles: false, legacyProfileId: 0 };
+    const original = readFileSync(path(1), "utf8");
+    const enabled = await mutateAsideProfiles(input(), { profileId: 1, enabled: true });
+    const applied = enabled.results[0]!;
+    if (!applied.ok || !applied.opId) throw new Error("fixture enable failed");
+    const opId = applied.opId;
+    const profileStore = createIntegrationStateStore(join(store.root, "aside-profiles", "1"));
+    const entry = profileStore.findOperation(opId);
+    if (!entry) throw new Error("fixture operation missing from profile store");
+    const snapshot = profileStore.readSnapshot(entry);
+    if (snapshot.kind !== "stored") throw new Error("fixture snapshot is not stored");
+    expect(snapshot.text).toBe(original);
+    expect(store.findOperation(opId)).toBeNull();
+    store.captureSnapshot("aside", opId, snapshot.text);
+    store.appendJournal(structuredClone(entry));
+    rmSync(snapshot.path);
+    expect(profileStore.readSnapshot(entry).kind).toBe("expired");
+
+    let hideRootCopy = false;
+    const lookupStore: IntegrationStateStore = {
+      ...store,
+      // Only enumeration diverges. Source revalidation and snapshot reads remain real.
+      listOperations(clientId, limit) {
+        const rows = store.listOperations(clientId, Number.MAX_SAFE_INTEGER);
+        return rows.filter(row => !hideRootCopy || row.opId !== opId).slice(0, limit ?? 50);
+      },
+    };
+    const fixture = input({ store: lookupStore });
+    const captured = findAsideOperation(fixture, opId, 1);
+    if (!captured) throw new Error("fixture capture failed");
+    expect(captured.profileId).toBe(1);
+    expect(captured.store.root).toBe(store.root);
+    expect(captured.store.readSnapshot(captured.entry)).toMatchObject({ kind: "stored", text: original });
+
+    const treeBytes = (dir: string): string => !existsSync(dir) ? "" : readdirSync(dir, { recursive: true })
+      .map(String).sort().map(name => {
+        const full = join(dir, name);
+        return statSync(full).isDirectory() ? name + "/" : name + ":" + readFileSync(full, "utf8");
+      }).join("\u0000");
+    const siblingDir = join(store.root, "aside-profiles", "2");
+    createIntegrationStateStore(siblingDir).captureSnapshot("aside", "sibling-witness", "untouched");
+    const siblingBefore = treeBytes(siblingDir);
+    const siblingDocuments = [0, 2].map(id => readFileSync(path(id), "utf8"));
+    const sourceWitness = () => ["journal.jsonl", "records.json", "maintenance.json", join("snapshots", "aside", opId)]
+      .map(name => existsSync(join(store.root, name)) ? readFileSync(join(store.root, name), "utf8") : null);
+    const sourceBefore = sourceWitness();
+    const profileBefore = treeBytes(profileStore.root);
+    const appliedBytes = readFileSync(path(1), "utf8");
+    const savesBefore = saves;
+
+    hideRootCopy = true;
+    const fresh = findAsideOperation(fixture, opId, 1);
+    if (!fresh) throw new Error("fixture fresh lookup failed");
+    expect(fresh.store.root).toBe(profileStore.root);
+    expect(fresh.store.readSnapshot(fresh.entry).kind).toBe("expired");
+    expect(captured.store.findOperation(opId)).toEqual(captured.entry);
+    expect(captured.store.readSnapshot(captured.entry)).toMatchObject({ kind: "stored", text: original });
+    // Counterfactual through the real public entry point: re-resolution refuses before any write.
+    expect(await restoreAsideProfile(fixture, { opId, profileId: 1 })).toMatchObject({
+      ok: false, clientId: "aside", profileId: 1, reason: "snapshot_expired",
+    });
+    expect(saves).toBe(savesBefore);
+    expect(treeBytes(profileStore.root)).toBe(profileBefore);
+    expect(readFileSync(path(1), "utf8")).toBe(appliedBytes);
+    expect(sourceWitness()).toEqual(sourceBefore);
+
+    const restored = await restoreAsideProfile(fixture, { opId, profileId: 1, selectedOperation: captured });
+    expect(restored).toMatchObject({ ok: true, changed: true, clientId: "aside", profileId: 1 });
+    if (!restored.ok || !restored.opId) throw new Error("captured restore did not commit");
+    expect(readFileSync(path(1), "utf8")).toBe(original);
+    const finalRows = profileStore.listOperations("aside");
+    expect(finalRows.map(row => ({ kind: row.kind, opId: row.opId }))).toEqual([
+      { kind: "restore", opId: restored.opId }, { kind: "apply", opId },
+    ]);
+    expect(finalRows[0]!.configPath).toBe(path(1));
+    expect(profileStore.readSnapshot(finalRows[0]!)).toMatchObject({ kind: "stored", text: appliedBytes });
+    expect(profileStore.readSnapshot(entry)).toMatchObject({ kind: "stored", text: original });
+    expect(sourceWitness()).toEqual(sourceBefore);
+    expect(captured.store.findOperation(opId)).toEqual(captured.entry);
+    expect([0, 2].map(id => readFileSync(path(id), "utf8"))).toEqual(siblingDocuments);
+    expect(treeBytes(siblingDir)).toBe(siblingBefore);
   });
 
   test("disable then Undo restores target intent without changing sibling overrides", async () => {

@@ -1,3 +1,4 @@
+// Holds INV-OPENAI-01 from structure/overview.md; keep the id here if this file is split or renamed.
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { repoPath } from "../../helpers/repo-root";
@@ -84,7 +85,6 @@ describe("OpenAI single-provider option foundation", () => {
       baseUrl: "https://api.openai.com/v1",
       responsesPath: "/other",
     })).toBe(false);
-    // The conventional defaults still classify: no `responsesPath` resolves to `/v1/responses`.
     expect(isOpenAiOperatedResponsesDestination({
       ...responsesProvider,
       baseUrl: "https://api.openai.com",

@@ -1,15 +1,31 @@
+import { isAnthropicOAuthInstance } from "../providers/anthropic-instance";
 import { loadConfig } from "../config";
+import { anthropicProviderIdentityError, cmdAnthropicAccountThreshold } from "./account-anthropic-threshold";
+import { isReservedCodexAccountWord, reportCodexAccountTargetError, resolveCodexAccountTarget } from "./account-target";
 import { hasPassiveAccountQuota } from "../providers/quota";
-import { closeSync, openSync, readSync } from "node:fs";
+import { isWeeklyAllowancePercent } from "../providers/quota-types";
+import { remainingPercentFromUsed } from "../providers/quota-unified/types";
+import { accountUsage, reportAccountSelectorError } from "./account-usage";
+import { readSecretLine, terminalSafeText } from "./runtime-api";
+import {
+  ANTIGRAVITY_RISK_ACK_FIELD,
+  ANTIGRAVITY_RISK_CLI_FLAG,
+  ANTIGRAVITY_RISK_REFUSAL_CODE,
+  antigravityRiskDecisionMessage,
+  resolveAntigravityRiskAcknowledgement,
+} from "../oauth/antigravity-risk";
+import { isAgentDriven } from "./agent-driven";
+import { closeSync, openSync, readSync, readFileSync, statSync } from "node:fs";
 import {
   MAX_ACCOUNT_PRIORITY,
   MIN_ACCOUNT_PRIORITY,
   normalizeAccountPriority,
   parseAccountPriority,
-} from "../codex/pool-rotation";
+} from "../oauth/pool-kernel";
 import {
   apiError,
   apiJson,
+  accountClassificationConfig,
   classifyAccount,
   fetchCodexRows,
   fetchProviderQuotaReport,
@@ -19,10 +35,7 @@ import {
   type AccountDeps, type AccountStdin, type FamilyRows,
   type ProviderQuotaDto, type ProviderQuotaReportDto,
 } from "./account-api";
-import {
-  codexCatalogRefreshPending,
-  warnIfCodexCatalogRefreshPending,
-} from "./account-catalog-refresh";
+import { codexCatalogRefreshPending, warnIfCodexCatalogRefreshPending } from "./account-catalog-refresh";
 import {
   ACCOUNT_IMPORT_DEADLINE_MS,
   ACCOUNT_IMPORT_FORMAT,
@@ -39,15 +52,15 @@ const AUTO_NOTE = "auto (no pin — lowest-usage account is selected per request
 const EXTENDED_USAGE = `Usage:
   ocx account refresh <provider> [--json]
   ocx account auto-switch <provider> <on|off|status|threshold <0-100>> [--json]
-  ocx account alias <provider> <id|main> <display-name|-> [--json]
-  ocx account priority <provider> <id|main> [<-100..100|first|earlier|normal|later|last|reset>] [--json]
-  ocx account pause <provider> <id|main> [--json]
-  ocx account resume <provider> <id|main> [--json]
+  ocx account auto-switch <anthropic|anthropic2> <on|off|status|inherit|threshold <0-100>> --account <id> [--json]
+  ocx account alias <provider> <id|alias|main> <display-name|-> [--json]
+  ocx account priority <provider> <id|alias|main> [<-100..100|first|earlier|normal|later|last|reset>] [--json]
+  ocx account pause <provider> <id|alias|main> [--json]
+  ocx account resume <provider> <id|alias|main> [--if-healthy] [--json]
   ocx account pause-exhausted <provider> [--json]
-  ocx account strategy <provider> [<quota|round-robin|fill-first>] [--json]
-  ocx account sticky <provider> [<1-100>] [--json]
-  ocx account remove <provider> <id|main> --yes [--json]
-  ocx account clear-cooldown <provider> <id|main> [--json]
+  ocx account routes <anthropic|anthropic2> [--file <json-file>|--clear] [--json]
+  ocx account remove <provider> <id|alias|main> --yes [--json]
+  ocx account clear-cooldown <provider> <id|alias|main> [--json]
   ocx account add-key <provider> [--label <label>] [--json]
   ocx account import <provider> --format <format> (--file <path>|--stdin) [--json]`;
 const PIPE_GUIDANCE = `Pipe the API key on stdin, for example:
@@ -227,12 +240,6 @@ function safeImportResult(json: unknown): AccountImportResult | null {
   };
 }
 
-function usage(message?: string): number {
-  if (message) console.error(message);
-  console.error(EXTENDED_USAGE);
-  return 1;
-}
-
 function configAndType(deps: AccountDeps, name: string) {
   return classifyAccount(deps.loadConfigImpl?.() ?? loadConfig(), name);
 }
@@ -255,7 +262,7 @@ function resetIso(value: number | undefined): string | null {
 
 function refreshLine(row: FamilyRows["rows"][number]): string {
   const parts = [row.id === MAIN_ID ? "main" : row.id, row.email, row.plan];
-  if (row.paused) parts.push("paused");
+  if (row.paused) parts.push(row.pauseDetails ? `paused(${row.pauseDetails.reason})` : "paused");
   // Was a second quota dialect: it gated the whole block on weekly/monthly, so an account
   // reporting only a 5h window printed `quota: unknown` while `quotaParts` five lines below
   // rendered the same data correctly for the provider path (#2703). Two halves of one file
@@ -270,16 +277,29 @@ function refreshLine(row: FamilyRows["rows"][number]): string {
 
 function quotaParts(quota: ProviderQuotaDto): string[] {
   const parts: string[] = [];
-  const add = (label: string, percent: number | undefined, resetAt?: number) => {
-    if (percent === undefined) return;
-    parts.push(`${label} ${percent}%`);
+  const add = (label: string, percent: number | undefined, resetAt?: number, note?: string) => {
+    const left = remainingPercentFromUsed(percent);
+    if (left === null) return;
+    parts.push(`${label} ${left}% left${note ? ` (${note})` : ""}`);
     const reset = resetIso(resetAt);
     if (reset) parts.push(`resets ${reset}`);
   };
-  add("5h", quota.fiveHourPercent, quota.fiveHourResetAt);
+  add("5h", quota.fiveHourPercent ?? quota.shortPercent, quota.fiveHourResetAt ?? quota.shortResetAt);
   add("weekly", quota.weeklyPercent, quota.weeklyResetAt);
   add("monthly", quota.monthlyPercent, quota.monthlyResetAt);
-  for (const window of quota.customWindows ?? []) add(window.label, window.percent, window.resetAt);
+  for (const window of quota.customWindows ?? []) add(terminalSafeText(window.displayLabel ?? window.label), window.percent, window.resetAt);
+  // Same rule as the dashboard: a routed row with the same label wins over a display-only one.
+  const routed = new Set((quota.customWindows ?? []).map(window => window.label));
+  for (const window of quota.displayWindows ?? []) {
+    if (routed.has(window.label) || (window.label === "5h" && quota.fiveHourPercent !== undefined)) continue;
+    const share = isWeeklyAllowancePercent(window.weeklyAllowancePercent) ? `up to ${window.weeklyAllowancePercent}% of weekly; ` : "";
+    add(terminalSafeText(window.label), window.percent, window.resetAt, `${share}not in effect`);
+  }
+  for (const window of quota.unknownBudgetWindows ?? []) {
+    parts.push(`${terminalSafeText(window.label)} unknown`);
+    const reset = resetIso(window.resetAt);
+    if (reset) parts.push(`resets ${reset}`);
+  }
   return parts;
 }
 
@@ -320,6 +340,7 @@ export async function readStdinLine(deps: AccountDeps): Promise<string> {
 }
 
 export async function cmdRefresh(args: string[], deps: AccountDeps): Promise<number> {
+  const usage = accountUsage("refresh", args, EXTENDED_USAGE);
   const wantsJson = flag(args, "--json");
   const name = args.shift();
   if (!name || args.length) return usage();
@@ -349,71 +370,14 @@ export async function cmdRefresh(args: string[], deps: AccountDeps): Promise<num
 }
 
 export async function cmdAutoSwitch(args: string[], deps: AccountDeps): Promise<number> {
+  const provider = args.find(arg => arg !== "--json");
+  if (!isAnthropicOAuthInstance(provider)) return (await import("./account-policy")).cmdPoolThreshold("auto-switch", args, deps);
+  const usage = accountUsage("auto-switch", args, EXTENDED_USAGE);
   const wantsJson = flag(args, "--json");
   const name = args.shift();
   const action = args.shift();
-  if (!name || !action) return usage();
-  const classified = configAndType(deps, name);
-  // Anthropic keeps its threshold on its own pool contract; generic OAuth providers (#695)
-  // and the Codex pool are accepted here.
-  if ("error" in classified || classified.type === "api-key" || name === "anthropic") {
-    return usage("Error: auto-switch only applies to the openai Codex account pool or a generic OAuth provider pool");
-  }
-  const genericPool = classified.type === "oauth";
-  let threshold: number | undefined;
-  if (action === "on" && args.length === 0) threshold = 80;
-  else if (action === "off" && args.length === 0) threshold = 0;
-  else if (action === "threshold" && args.length === 1 && /^\d+$/.test(args[0]!)) threshold = Number(args[0]);
-  else if (action !== "status" || args.length !== 0) return usage();
-  if (threshold !== undefined && (!Number.isInteger(threshold) || threshold < 0 || threshold > 100)) {
-    return usage("Error: threshold must be an integer 0-100");
-  }
-  let settings: Record<string, unknown> = {};
-  const baseUrl = await resolveBaseUrl(deps);
-  if (!baseUrl) return proxyUnreachable();
-  if (action === "status") {
-    const response = await apiJson(
-      deps, baseUrl, "GET",
-      genericPool ? `/api/oauth/accounts/pool?provider=${encodeURIComponent(name)}` : "/api/codex-auth/active",
-    );
-    if (response.status === 0) return proxyUnreachable(response.transportError);
-    if (response.status !== 200 || (!genericPool && typeof response.json.autoSwitchThreshold !== "number")) {
-      return apiError(response.json, "failed to read auto-switch status", response.status);
-    }
-    settings = genericPool && (!response.json || typeof response.json !== "object" || Array.isArray(response.json))
-      ? {} : response.json;
-    threshold = typeof settings.autoSwitchThreshold === "number" ? settings.autoSwitchThreshold : 0;
-  } else {
-    const response = genericPool
-      ? await apiJson(deps, baseUrl, "PUT", "/api/oauth/accounts/pool", { provider: name, autoSwitchThreshold: threshold })
-      : await apiJson(deps, baseUrl, "PUT", "/api/codex-auth/auto-switch", { threshold });
-    if (response.status === 0) return proxyUnreachable(response.transportError);
-    if (response.status !== 200) return apiError(response.json, "failed to update auto-switch", response.status);
-    settings = genericPool && (!response.json || typeof response.json !== "object" || Array.isArray(response.json))
-      ? {} : response.json;
-  }
-  if (genericPool) {
-    // Generic thresholds are stored independently of the enabled override. The
-    // latter may inherit global preference and never disables reactive rotation.
-    const stored = settings.autoSwitchThreshold;
-    const storedThreshold = typeof stored === "number" && Number.isInteger(stored) && stored >= 0 && stored <= 100
-      ? stored : null;
-    const poolEnabled = typeof settings.enabled === "boolean" ? settings.enabled : null;
-    const inert = settings.inert === true ? true : null;
-    // This CLI understands only the current inert generic threshold contract.
-    const enabled = false;
-    if (wantsJson) {
-      console.log(JSON.stringify({ provider: name, autoSwitchThreshold: storedThreshold, enabled, poolEnabled, inert }, null, 2));
-    } else {
-      const value = storedThreshold === null ? "unset" : `${storedThreshold}%`;
-      console.log(`auto-switch: ${inert === true ? "inactive" : "unavailable"} (stored threshold ${value}; ${inert === true ? "not applied by this pool" : "threshold support is unknown"})`);
-    }
-    return 0;
-  }
-  const enabled = threshold! > 0;
-  if (wantsJson) console.log(JSON.stringify({ provider: name, autoSwitchThreshold: threshold, enabled }, null, 2));
-  else console.log(enabled ? `auto-switch: on (threshold ${threshold}%)` : "auto-switch: off");
-  return 0;
+  if (!isAnthropicOAuthInstance(name) || !action) return usage();
+  return cmdAnthropicAccountThreshold(args, action, wantsJson, deps, name);
 }
 
 function deletePath(type: "codex" | "oauth" | "api-key", name: string, id: string): string {
@@ -423,37 +387,43 @@ function deletePath(type: "codex" | "oauth" | "api-key", name: string, id: strin
 }
 
 export async function cmdRemove(args: string[], deps: AccountDeps): Promise<number> {
+  const usage = accountUsage("remove", args, EXTENDED_USAGE);
   const wantsJson = flag(args, "--json");
-  const fail = (message: string): number => {
+  const fail = (message: string, status = 0): number => {
     if (wantsJson) console.error(JSON.stringify({ error: message }));
     else console.error(`Error: ${message}`);
-    return 1;
+    return status === 404 ? 4 : status === 409 ? 5 : 1;
   };
   const confirmed = flag(args, "--yes");
   const name = args.shift();
   const requestedId = args.shift();
-  if (!name || !requestedId || args.length) return wantsJson ? fail("provider and account id are required") : usage();
-  if (!confirmed) {
-    const message = `Confirmation required. Re-run: ocx account remove ${name} ${requestedId} --yes`;
-    return wantsJson ? fail(message) : usage(message);
-  }
+  if (!name || !requestedId || args.length) return usage(wantsJson ? "provider and account id are required" : undefined);
+  if (!confirmed) return usage(`Confirmation required. Re-run: ocx account remove ${name} ${requestedId} --yes`);
   const classified = configAndType(deps, name);
-  if ("error" in classified) return wantsJson ? fail(classified.error) : usage(`Error: ${classified.error}`);
-  const id = classified.type === "codex" && requestedId === "main" ? MAIN_ID : requestedId;
-  if (classified.type === "codex" && id === MAIN_ID) return wantsJson
-    ? fail("the main Codex App login cannot be removed")
-    : usage("Error: the main Codex App login cannot be removed");
+  if ("error" in classified) return usage(`Error: ${classified.error}`);
+  if (classified.type === "codex" && (requestedId === "main" || requestedId === MAIN_ID)) return usage("Error: the main Codex App login cannot be removed");
   const baseUrl = await resolveBaseUrl(deps);
   if (!baseUrl) return fail("Proxy not reachable. Start it with 'ocx start' or 'ocx ensure'.");
+  let id = requestedId;
+  if (classified.type === "codex") {
+    const target = await resolveCodexAccountTarget(deps, baseUrl, requestedId);
+    if ("networkDown" in target) {
+      const reason = target.transportError ? ` reason: ${target.transportError}` : "";
+      return fail(`Proxy not reachable. Start it with 'ocx start' or 'ocx ensure'.${reason}`);
+    }
+    if ("error" in target) {
+      if (target.kind === "unavailable") return fail(target.error);
+      return reportAccountSelectorError(target.kind, target.kind === "not_found" ? `account or key "${requestedId}" was not found` : target.error, wantsJson);
+    }
+    id = target.id;
+  }
   const before = await fetchRows(deps, baseUrl, name, classified.type);
   if (before.networkDown) return fail("Proxy not reachable. Start it with 'ocx start' or 'ocx ensure'.");
-  if (before.errorJson) return fail(errorText(before.errorJson, `failed to verify ${name} before removal`));
-  if (!before.rows.some(row => row.id === id)) return wantsJson
-    ? fail(`account or key "${requestedId}" was not found`)
-    : usage(`Error: account or key "${requestedId}" was not found`);
+  if (before.errorJson) return fail(errorText(before.errorJson, `failed to verify ${name} before removal`), before.status);
+  if (!before.rows.some(row => row.id === id)) return reportAccountSelectorError("not_found", `account or key "${requestedId}" was not found`, wantsJson);
   const response = await apiJson(deps, baseUrl, "DELETE", deletePath(classified.type, name, id));
   if (response.status === 0) return fail("Proxy not reachable. Start it with 'ocx start' or 'ocx ensure'.");
-  if (response.status !== 200) return fail(errorText(response.json, `failed to remove ${requestedId}`));
+  if (response.status !== 200) return fail(errorText(response.json, `failed to remove ${requestedId}`), response.status);
   const catalogRefreshPending = classified.type === "codex"
     && codexCatalogRefreshPending(response.json);
   const after = await fetchRows(deps, baseUrl, name, classified.type);
@@ -480,6 +450,7 @@ export async function cmdRemove(args: string[], deps: AccountDeps): Promise<numb
 }
 
 export async function cmdAddKey(args: string[], deps: AccountDeps): Promise<number> {
+  const usage = accountUsage("add-key", args, EXTENDED_USAGE);
   const wantsJson = flag(args, "--json");
   const labelArg = flagValue(args, "--label");
   const name = args.shift();
@@ -514,10 +485,12 @@ export async function cmdAddKey(args: string[], deps: AccountDeps): Promise<numb
 }
 
 export async function cmdImport(args: string[], deps: AccountDeps): Promise<number> {
+  const usage = accountUsage("import", args, EXTENDED_USAGE);
   const wantsJson = flag(args, "--json");
   const formatArg = flagValue(args, "--format");
   const fileArg = flagValue(args, "--file");
   const fromStdin = flag(args, "--stdin");
+  const acceptRisk = flag(args, ANTIGRAVITY_RISK_CLI_FLAG);
   const provider = args.shift();
 
   // Admission happens before source I/O. In particular, an inline JSON positional argument is
@@ -528,12 +501,29 @@ export async function cmdImport(args: string[], deps: AccountDeps): Promise<numb
     || formatArg.found !== true
   ) {
     const code = provider === ACCOUNT_IMPORT_PROVIDER ? "unsupported_format" : "unsupported_provider";
-    console.error(`Error: ${code}`);
-    return 1;
+    return usage(`Error: ${code}`);
   }
   const hasFile = fileArg.found && typeof fileArg.value === "string" && fileArg.value.length > 0;
   if (args.length > 0 || hasFile === fromStdin || (fileArg.found && !hasFile)) {
     return usage("Error: choose exactly one bounded source: --file <path> or --stdin");
+  }
+
+  // Before reading the document: an imported Antigravity credential carries the same account
+  // risk as a fresh login. With --stdin the document owns stdin, so only the flag can accept.
+  const stdinInput: AccountStdin = deps.stdinImpl ?? process.stdin;
+  const decision = await resolveAntigravityRiskAcknowledgement({
+    flag: acceptRisk,
+    interactive: !fromStdin && stdinInput.isTTY === true
+      && (deps.antigravityRisk?.promptVisible ?? (() => process.stderr.isTTY === true))(),
+    agentDriven: (deps.antigravityRisk?.agentDriven ?? isAgentDriven)(),
+    warn: text => console.error(text),
+    ask: async question => {
+      process.stderr.write(question);
+      return await readSecretLine(deps, "confirmation");
+    },
+  });
+  if (decision !== "accepted") {
+    return usage(`Error: ${antigravityRiskDecisionMessage(decision)}`);
   }
 
   let source: string;
@@ -541,16 +531,14 @@ export async function cmdImport(args: string[], deps: AccountDeps): Promise<numb
     source = hasFile ? readBoundedImportFile(fileArg.value!) : await readBoundedImportStdin(deps);
   } catch (error) {
     const code = error instanceof Error ? error.message : "source_read_failed";
-    console.error(`Error: ${["invalid_document", "source_read_failed", "stdin_required", "stdin_timeout"].includes(code) ? code : "source_read_failed"}`);
-    return 1;
+    return usage(`Error: ${["invalid_document", "source_read_failed", "stdin_required", "stdin_timeout"].includes(code) ? code : "source_read_failed"}`);
   }
 
   let document: unknown;
   try {
     document = JSON.parse(source) as unknown;
   } catch {
-    console.error("Error: invalid_document");
-    return 1;
+    return usage("Error: invalid_document");
   }
 
   const baseUrl = await resolveBaseUrl(deps);
@@ -571,6 +559,7 @@ export async function cmdImport(args: string[], deps: AccountDeps): Promise<numb
       provider,
       format: formatArg.value,
       document,
+      [ANTIGRAVITY_RISK_ACK_FIELD]: true,
     }, { signal: controller.signal });
   } finally {
     clearTimeout(timer);
@@ -581,7 +570,9 @@ export async function cmdImport(args: string[], deps: AccountDeps): Promise<numb
     return 1;
   }
   if (response.status !== 200) {
-    if (IMPORT_CODES.has(response.json.code as AccountImportCode)) {
+    if (response.json.code === ANTIGRAVITY_RISK_REFUSAL_CODE) {
+      console.error(`Error: ${ANTIGRAVITY_RISK_REFUSAL_CODE}`);
+    } else if (IMPORT_CODES.has(response.json.code as AccountImportCode)) {
       console.error(`Error: ${response.json.code as AccountImportCode}`);
     } else {
       console.error(`Error: import_request_failed (status ${response.status})`);
@@ -605,30 +596,43 @@ export async function cmdImport(args: string[], deps: AccountDeps): Promise<numb
   return result.failedCount > 0 || result.unsupportedCount > 0 ? 1 : 0;
 }
 
-/**
- * Lift a quota cooldown on a Codex account.
- *
- * This is the user-facing escape from the lockout described in
- * `devlog/_plan/260726_cooldown_lockout_hardening`: injected routing makes the proxy the
- * only model path for Codex Desktop, so a stuck cooldown reads as "the whole app is dead".
- *
- * Codex accounts only. API-key pools already reset their own 429 cooldowns through key
- * management (`clearKeyCooldowns`), and OAuth providers have no equivalent state here.
- */
+/** Lift a process-local cooldown through the management route that owns that pool. */
 export async function cmdClearCooldown(args: string[], deps: AccountDeps): Promise<number> {
+  const usage = accountUsage("clear-cooldown", args, EXTENDED_USAGE);
   const wantsJson = flag(args, "--json");
   const name = args.shift();
   const requestedId = args.shift();
   if (!name || !requestedId || args.length) return usage();
   const classified = configAndType(deps, name);
   if ("error" in classified) return usage(`Error: ${classified.error}`);
-  if (classified.type !== "codex") {
-    return usage(`Error: ${name} is not a Codex account pool; cooldown clearing applies to Codex accounts only`);
+  if (classified.type !== "codex" && !(classified.type === "oauth" && isAnthropicOAuthInstance(name))) {
+    return usage(`Error: ${name} has no operator-clearable account cooldown`);
   }
-  const id = requestedId === "main" ? MAIN_ID : requestedId;
   const baseUrl = await resolveBaseUrl(deps);
   if (!baseUrl) return proxyUnreachable();
-  const response = await apiJson(deps, baseUrl, "POST", "/api/codex-auth/accounts/clear-cooldown", { id });
+  let id: string;
+  let response: Awaited<ReturnType<typeof apiJson>>;
+  if (classified.type === "codex") {
+    const target = await resolveCodexAccountTarget(deps, baseUrl, requestedId);
+    if ("networkDown" in target) return proxyUnreachable(target.transportError);
+    if ("error" in target) return reportCodexAccountTargetError(target, wantsJson);
+    id = target.id;
+    response = await apiJson(deps, baseUrl, "POST", "/api/codex-auth/accounts/clear-cooldown", { id });
+  } else {
+    const list = await apiJson(deps, baseUrl, "GET", `/api/oauth/accounts?provider=${encodeURIComponent(name)}`);
+    if (list.status === 0) return proxyUnreachable(list.transportError);
+    if (list.status !== 200) return apiError(list.json, `failed to list ${name} OAuth accounts`, list.status);
+    const target = resolveGenericOAuthAccountTarget(
+      Array.isArray(list.json.accounts) ? list.json.accounts : [],
+      requestedId,
+    );
+    if ("error" in target) return reportAccountSelectorError(target.kind, target.error, wantsJson);
+    id = target.id;
+    response = await apiJson(deps, baseUrl, "POST", "/api/oauth/accounts/clear-cooldown", {
+      provider: name,
+      accountId: id,
+    });
+  }
   if (response.status === 0) return proxyUnreachable(response.transportError);
   if (response.status !== 200) return apiError(response.json, `failed to clear cooldown for ${requestedId}`, response.status);
   const cleared = response.json?.cleared === true;
@@ -675,18 +679,24 @@ function parsePriorityArgument(raw: string): number | null | undefined {
 }
 
 export async function cmdPriority(args: string[], deps: AccountDeps): Promise<number> {
+  const usage = accountUsage("priority", args, EXTENDED_USAGE);
   const wantsJson = flag(args, "--json");
   const name = args.shift();
   const requestedId = args.shift();
   const requestedPriority = args.shift();
   if (!name || !requestedId || args.length) return usage();
-  const classified = configAndType(deps, name);
-  if ("error" in classified) return usage(`Error: ${classified.error}`);
-  if (classified.type !== "codex") {
-    return usage("Error: selection order only applies to the openai Codex account pool");
+  // On a Remote Link Child the pools live on the Home, so classify against its providers.
+  const classification = await accountClassificationConfig(deps, deps.loadConfigImpl?.() ?? loadConfig());
+  if ("error" in classification) {
+    console.error(`Error: ${classification.error}`);
+    return 1;
   }
-  const id = requestedId === "main" ? MAIN_ID : requestedId;
-
+  const classified = classifyAccount(classification.config, name);
+  if ("error" in classified) return usage(`Error: ${classified.error}`);
+  const anthropicPool = classified.type === "oauth" && isAnthropicOAuthInstance(name);
+  if (classified.type !== "codex" && !anthropicPool) {
+    return usage("Error: selection order only applies to the openai Codex and Anthropic OAuth account pools");
+  }
   // Validate before touching the network so a typo never reaches the proxy.
   let priority: number | null | undefined;
   if (requestedPriority !== undefined) {
@@ -698,6 +708,14 @@ export async function cmdPriority(args: string[], deps: AccountDeps): Promise<nu
 
   const baseUrl = await resolveBaseUrl(deps);
   if (!baseUrl) return proxyUnreachable();
+  if (anthropicPool) return anthropicPriority(deps, baseUrl, name, requestedId, priority, wantsJson);
+  const target = await resolveCodexAccountTarget(deps, baseUrl, requestedId);
+  if ("networkDown" in target) return proxyUnreachable(target.transportError);
+  if ("error" in target) {
+    if (target.kind === "not_found" && priority === undefined) return reportAccountSelectorError("not_found", `no ${name} account ${requestedId}`, wantsJson);
+    return reportCodexAccountTargetError(target, wantsJson);
+  }
+  const id = target.id;
 
   // No value means "show" — a read must not rewrite what it is reporting.
   if (priority === undefined) {
@@ -705,7 +723,7 @@ export async function cmdPriority(args: string[], deps: AccountDeps): Promise<nu
     const failed = familyFailure(result, `failed to read ${name} accounts`);
     if (failed !== null) return failed;
     const row = result.rows.find(candidate => candidate.id === id);
-    if (!row) return usage(`Error: no ${name} account ${requestedId}`);
+    if (!row) return reportAccountSelectorError("not_found", `no ${name} account ${requestedId}`, wantsJson);
     const current = normalizeAccountPriority(row.priority);
     if (wantsJson) {
       console.log(JSON.stringify(
@@ -744,33 +762,160 @@ export async function cmdPriority(args: string[], deps: AccountDeps): Promise<nu
 }
 
 /**
- * `ocx account pause|resume <provider> <id>` (#2702).
- *
- * The server routes have always existed; only the CLI caller was missing, so pausing an
- * account was dashboard-only. The issue reports these as POST; the code is PUT
- * (`auth-api.ts:1494`), and the route is shared by both directions with a `paused` boolean
- * rather than being two endpoints.
+ * The Anthropic OAuth pools keep the order on the account row, so both the read and the write go
+ * through the generic OAuth account routes. Same output shape as the Codex branch above.
  */
+async function anthropicPriority(
+  deps: AccountDeps, baseUrl: string, name: string, requested: string, priority: number | null | undefined, wantsJson: boolean,
+): Promise<number> {
+  const list = await apiJson(deps, baseUrl, "GET", `/api/oauth/accounts?provider=${name}`);
+  if (list.status === 0) return proxyUnreachable(list.transportError);
+  if (list.status !== 200) return apiError(list.json, `failed to read ${name} accounts`, list.status);
+  const rows: unknown[] = Array.isArray(list.json?.accounts) ? list.json.accounts : [];
+  const target = resolveGenericOAuthAccountTarget(rows, requested);
+  if ("error" in target) return reportAccountSelectorError(target.kind, target.error, wantsJson);
+  const row = rows.find(candidate => (candidate as { id?: unknown } | null)?.id === target.id) as { priority?: unknown };
+  if (typeof row.priority !== "number") {
+    return apiError({}, "proxy does not support Anthropic account selection order; upgrade and restart it", list.status);
+  }
+  const report = (value: number, verb: string) => {
+    if (wantsJson) console.log(JSON.stringify({ ok: true, provider: name, id: target.id, priority: value, preset: priorityPresetName(value) }, null, 2));
+    else console.log(`${name}: ${requested} selection order ${verb} ${formatPriority(value)}`);
+  };
+  if (priority === undefined) {
+    report(normalizeAccountPriority(row.priority), "is");
+    return 0;
+  }
+  const response = await apiJson(deps, baseUrl, "PUT", "/api/oauth/accounts/priority", { provider: name, accountId: target.id, priority });
+  if (response.status === 0) return proxyUnreachable(response.transportError);
+  if (response.status !== 200) return apiError(response.json, `failed to set selection order for ${requested}`, response.status);
+  const applied = parseAccountPriority(response.json.priority);
+  if (response.json.provider !== name || response.json.accountId !== target.id || applied === null) {
+    return apiError({}, "invalid account selection order response", response.status);
+  }
+  report(applied, "is now");
+  console.error("While the pool is enabled, takes effect from the next new session or recovery; sessions already bound to an account keep it.");
+  return 0;
+}
+
+function resolveGenericOAuthAccountTarget(accounts: unknown[], requested: string, kind: "OAuth" | "API key" = "OAuth"): { id: string } | { error: string; kind: "not_found" | "ambiguous" } {
+  const rows = accounts.filter((value): value is { id: string; alias?: unknown } =>
+    typeof value === "object" && value !== null && typeof (value as { id?: unknown }).id === "string",
+  );
+  if (rows.some(account => account.id === requested)) return { id: requested };
+  const exact = rows.filter(account => account.alias === requested);
+  const matches = exact.length > 0
+    ? exact
+    : rows.filter(account => typeof account.alias === "string" && account.alias.toLowerCase() === requested.toLowerCase());
+  if (matches.length === 1) return { id: matches[0]!.id };
+  if (matches.length > 1) return { error: `alias "${requested}" names ${matches.length} accounts; use the account id`, kind: "ambiguous" };
+  return { error: `Account not found: no ${kind} account has the id or alias "${requested}"`, kind: "not_found" };
+}
+
+/** Pause or resume a Codex, OAuth, or API-key pool account. */
 export async function cmdPause(args: string[], deps: AccountDeps, paused: boolean): Promise<number> {
+  const usage = accountUsage(paused ? "pause" : "resume", args, EXTENDED_USAGE);
   const wantsJson = flag(args, "--json");
+  // #8398: an explicit resume the server performs only after an account-bound health read.
+  const ifHealthy = flag(args, "--if-healthy");
   const name = args.shift();
   const requestedId = args.shift();
   const verb = paused ? "pause" : "resume";
   if (!name || !requestedId || args.length) return usage();
+  if (ifHealthy && paused) return usage("Error: --if-healthy applies only to resume");
   const classified = configAndType(deps, name);
   if ("error" in classified) return usage(`Error: ${classified.error}`);
-  if (classified.type !== "codex") {
-    return usage(`Error: ${verb} applies to the openai Codex account pool`);
-  }
-  const id = requestedId === "main" ? MAIN_ID : requestedId;
-
+  if (ifHealthy && classified.type === "api-key") return usage("Error: --if-healthy applies to the openai Codex account pool or an OAuth provider pool");
   const baseUrl = await resolveBaseUrl(deps);
   if (!baseUrl) return proxyUnreachable();
+  const healthGate = ifHealthy ? { ifHealthy: true } : {};
+  // A refused health-gated resume is an answer, not a failure: exit 3 lets a supervisor tell it apart.
+  const refusedResume = (json: Record<string, unknown>, id: string): number | undefined => {
+    if (!ifHealthy || json.code !== "resume_refused" || typeof json.reason !== "string") return undefined;
+    if (wantsJson) console.log(JSON.stringify({ ok: false, provider: name, id, resumed: false, reason: json.reason }, null, 2));
+    else console.log(`${name}: ${requestedId} not resumed: ${json.reason}`);
+    return 3;
+  };
 
-  const response = await apiJson(deps, baseUrl, "PUT", "/api/codex-auth/accounts/pause", { id, paused });
+  if (classified.type === "oauth") {
+    const list = await apiJson(deps, baseUrl, "GET", `/api/oauth/accounts?provider=${encodeURIComponent(name)}`);
+    if (list.status === 0) return proxyUnreachable(list.transportError);
+    if (list.status !== 200) return apiError(list.json, `failed to list ${name} OAuth accounts`, list.status);
+    const target = resolveGenericOAuthAccountTarget(Array.isArray(list.json.accounts) ? list.json.accounts : [], requestedId);
+    if ("error" in target) return reportAccountSelectorError(target.kind, target.error, wantsJson);
+
+    const response = await apiJson(deps, baseUrl, "PUT", "/api/oauth/accounts/pause", {
+      provider: name,
+      accountId: target.id,
+      paused,
+      ...healthGate,
+    });
+    if (response.status === 0) return proxyUnreachable(response.transportError);
+    if (response.status === 409) { const refused = refusedResume(response.json, target.id); if (refused !== undefined) return refused; }
+    if (response.status !== 200) return apiError(response.json, `failed to ${verb} ${requestedId}`, response.status);
+
+    if (wantsJson) {
+      console.log(JSON.stringify({ ok: true, provider: name, id: target.id, paused,
+        activeAccountId: response.json.activeAccountId }, null, 2));
+    } else {
+      console.log(`${name}: ${requestedId} ${paused ? "paused" : "resumed"}`);
+      if (response.json.activeAccountChanged === true) {
+        console.error(`Active account changed to ${String(response.json.activeAccountId)}.`);
+      }
+    }
+    return 0;
+  }
+
+  if (classified.type === "api-key") {
+    const rows = await fetchRows(deps, baseUrl, name, "api-key");
+    if (rows.status === 0) return proxyUnreachable(rows.transportError);
+    if (rows.status !== 200) return apiError(rows.errorJson ?? {}, "failed to list API key accounts", rows.status);
+    const target = resolveGenericOAuthAccountTarget(rows.rows.map(row => ({ id: row.id, alias: row.label })), requestedId, "API key");
+    if ("error" in target) return reportAccountSelectorError(target.kind, target.error, wantsJson);
+    const result = await apiJson(deps, baseUrl, "PUT", "/api/providers/keys/pause", { name, id: target.id, paused });
+    if (result.status === 0) return proxyUnreachable(result.transportError);
+    if (result.status !== 200) return apiError(result.json, `failed to ${verb} account`, result.status);
+    const idx = rows.rows.findIndex(row => row.id === target.id);
+    const ordered = idx >= 0 ? [...rows.rows.slice(idx + 1), ...rows.rows.slice(0, idx)] : rows.rows;
+    const beforeActiveId = rows.rows.find(row => row.active && !row.paused)?.id ?? null;
+    const inferredActiveId = paused
+      ? (beforeActiveId === target.id
+        ? (ordered.find(row => row.id !== target.id && !row.paused)?.id ?? null)
+        : beforeActiveId)
+      : (beforeActiveId ?? (rows.rows.some(row => row.paused) ? target.id : null));
+    const activeAccountId = result.json.activeAccountId !== undefined
+      ? result.json.activeAccountId
+      : result.json.activeId !== undefined
+        ? result.json.activeId
+        : inferredActiveId;
+    const activeAccountChanged = typeof result.json.activeAccountChanged === "boolean"
+      ? result.json.activeAccountChanged
+      : beforeActiveId !== activeAccountId;
+    if (wantsJson) {
+      console.log(JSON.stringify({ ok: true, provider: name, id: target.id, paused,
+        activeAccountId: activeAccountId ?? null,
+        activeAccountChanged }, null, 2));
+    } else {
+      console.log(`${name}: account ${paused ? "paused" : "resumed"}`);
+      if (activeAccountChanged) {
+        console.error(`Active account changed to ${String(activeAccountId ?? "none")}.`);
+      }
+    }
+    return 0;
+  }
+  if (classified.type !== "codex") {
+    return usage(`Error: ${verb} applies to the openai Codex account pool, a generic OAuth provider, or an API-key pool`);
+  }
+  const target = await resolveCodexAccountTarget(deps, baseUrl, requestedId);
+  if ("networkDown" in target) return proxyUnreachable(target.transportError);
+  if ("error" in target) return reportCodexAccountTargetError(target, wantsJson);
+  const id = target.id;
+
+  const response = await apiJson(deps, baseUrl, "PUT", "/api/codex-auth/accounts/pause", { id, paused, ...healthGate });
   // Transport sentinel first: status 0 means the proxy never answered, and comparing it to
   // 200 would report an unreachable proxy as a management error.
   if (response.status === 0) return proxyUnreachable(response.transportError);
+  if (response.status === 409) { const refused = refusedResume(response.json, id); if (refused !== undefined) return refused; }
   if (response.status !== 200) return apiError(response.json, `failed to ${verb} ${requestedId}`, response.status);
 
   if (wantsJson) {
@@ -794,6 +939,7 @@ export async function cmdPause(args: string[], deps: AccountDeps, paused: boolea
  * "checked some", and that distinction is reported rather than flattened into ok/not-ok.
  */
 export async function cmdPauseExhausted(args: string[], deps: AccountDeps): Promise<number> {
+  const usage = accountUsage("pause-exhausted", args, EXTENDED_USAGE);
   const wantsJson = flag(args, "--json");
   const name = args.shift();
   if (!name || args.length) return usage();
@@ -838,144 +984,8 @@ export async function cmdPauseExhausted(args: string[], deps: AccountDeps): Prom
   return ok ? 0 : 1;
 }
 
-/**
- * Two pools expose strategy and sticky, and they are NOT reached the same way:
- *
- * |  | Codex pool | Anthropic pool |
- * |---|---|---|
- * | read | `GET /api/codex-auth/active` | `GET /api/oauth/accounts/pool?provider=` |
- * | write | `PUT /api/codex-auth/pool-strategy` | `PUT /api/oauth/accounts/pool` |
- * | keys | `accountPoolStrategy`/`accountPoolStickyLimit` | `strategy`/`stickyLimit` |
- * | body | bare field | field **plus** a mandatory `provider` |
- *
- * Omitting `provider` from the Anthropic write body earns a 400
- * (`oauth-account-routes.ts:344`), so the asymmetry has to be encoded somewhere. Encoding it
- * here keeps ONE verb pair working on both pools. The alternative the plan left open -- a second
- * `provider-strategy`/`provider-sticky` pair -- would double the surface an operator must learn
- * to express one idea, and a CLI that can steer one pool and not the other is exactly the trap
- * this unit exists to remove.
- */
-interface PoolTransport {
-  readPath: string;
-  writePath: string;
-  /** Response key carrying the applied strategy. */
-  strategyKey: string;
-  /** Response key carrying the applied sticky limit. */
-  stickyKey: string;
-  writeBody: (field: "strategy" | "stickyLimit", value: unknown) => Record<string, unknown>;
-}
-
-const CODEX_POOL_TRANSPORT: PoolTransport = {
-  readPath: "/api/codex-auth/active",
-  writePath: "/api/codex-auth/pool-strategy",
-  strategyKey: "accountPoolStrategy",
-  stickyKey: "accountPoolStickyLimit",
-  writeBody: (field, value) => ({ [field]: value }),
-};
-
-function anthropicPoolTransport(provider: string): PoolTransport {
-  return {
-    readPath: `/api/oauth/accounts/pool?provider=${encodeURIComponent(provider)}`,
-    writePath: "/api/oauth/accounts/pool",
-    strategyKey: "strategy",
-    stickyKey: "stickyLimit",
-    writeBody: (field, value) => ({ provider, [field]: value }),
-  };
-}
-
-/**
- * Codex and Anthropic keep their own pool transports; every other OAuth provider speaks the
- * generic pool-settings contract on the same `/api/oauth/accounts/pool` route (#695).
- * API-key providers have no pool and are refused here without a round-trip.
- */
-function poolTransportFor(
-  classified: { type: "codex" | "oauth" | "api-key" },
-  name: string,
-): PoolTransport | string {
-  if (classified.type === "codex") return CODEX_POOL_TRANSPORT;
-  if (classified.type === "oauth") return anthropicPoolTransport(name);
-  return `pool settings apply to OAuth account pools, not the API-key provider "${name}"`;
-}
-
-/**
- * `ocx account strategy <provider> [<name>]` and `ocx account sticky <provider> [<n>]` (#2702).
- *
- * One implementation rather than two near-duplicates, because strategy and sticky are two
- * fields of one setting on every pool that has them.
- *
-* Values are NOT re-validated here. The server owns both contracts -- three strategy names,
-* a 1-100 sticky bound -- and a duplicated bound is a second thing to keep in sync. Its 400
-* is actionable now that the CLI prints `reason`.
-*/
-async function poolSetting(
-  args: string[],
-  deps: AccountDeps,
-  field: "strategy" | "stickyLimit",
-): Promise<number> {
-  const wantsJson = flag(args, "--json");
-  const name = args.shift();
-  const requested = args.shift();
-  const label = field === "strategy" ? "pool strategy" : "sticky limit";
-  if (!name || args.length) return usage();
-  const classified = configAndType(deps, name);
-  if ("error" in classified) return usage(`Error: ${classified.error}`);
-  const transport = poolTransportFor(classified, name);
-  if (typeof transport === "string") return usage(`Error: ${transport}`);
-
-  const baseUrl = await resolveBaseUrl(deps);
-  if (!baseUrl) return proxyUnreachable();
-
-  // No value means show. A read must not rewrite what it is reporting.
-  if (requested === undefined) {
-    const response = await apiJson(deps, baseUrl, "GET", transport.readPath);
-    if (response.status === 0) return proxyUnreachable(response.transportError);
-    if (response.status !== 200) return apiError(response.json, `failed to read ${label}`, response.status);
-    const strategy = response.json[transport.strategyKey];
-    const sticky = response.json[transport.stickyKey];
-    if (wantsJson) {
-      // Pool-neutral key names: the two routes spell the same two settings differently, and a
-      // `--json` consumer should not have to branch on which pool answered.
-      console.log(JSON.stringify({ ok: true, provider: name, strategy, stickyLimit: sticky }, null, 2));
-    } else {
-      console.log(`${name}: ${label} is ${String(field === "strategy" ? strategy : sticky)}`);
-    }
-    return 0;
-  }
-
-  // Sent as a number when it parses as one so the server sees the type it validates;
-  // a non-numeric string still goes through and earns the server's own 400.
-  const value = field === "strategy"
-    ? requested
-    : (Number.isNaN(Number(requested)) ? requested : Number(requested));
-  const response = await apiJson(deps, baseUrl, "PUT", transport.writePath, transport.writeBody(field, value));
-  if (response.status === 0) return proxyUnreachable(response.transportError);
-  if (response.status !== 200) return apiError(response.json, `failed to set ${label}`, response.status);
-
-  if (wantsJson) {
-    console.log(JSON.stringify({
-      ok: true,
-      provider: name,
-      strategy: response.json[transport.strategyKey],
-      stickyLimit: response.json[transport.stickyKey],
-    }, null, 2));
-  } else {
-    // Echo the APPLIED value from the response, not the requested one: the server normalizes,
-    // and printing the request would hide a normalization the operator should see.
-    const applied = field === "strategy" ? response.json[transport.strategyKey] : response.json[transport.stickyKey];
-    console.log(`${name}: ${label} is now ${String(applied)}`);
-  }
-  return 0;
-}
-
-export function cmdStrategy(args: string[], deps: AccountDeps): Promise<number> {
-  return poolSetting(args, deps, "strategy");
-}
-
-export function cmdSticky(args: string[], deps: AccountDeps): Promise<number> {
-  return poolSetting(args, deps, "stickyLimit");
-}
-
 export async function cmdAlias(args: string[], deps: AccountDeps): Promise<number> {
+  const usage = accountUsage("alias", args, EXTENDED_USAGE);
   const wantsJson = flag(args, "--json");
   const name = args.shift();
   const requestedId = args.shift();
@@ -983,12 +993,21 @@ export async function cmdAlias(args: string[], deps: AccountDeps): Promise<numbe
   if (!name || !requestedId || requestedAlias === undefined || args.length) return usage();
   const classified = configAndType(deps, name);
   if ("error" in classified) return usage(`Error: ${classified.error}`);
-  const id = classified.type === "codex" && requestedId === "main" ? MAIN_ID : requestedId;
-  if (id === MAIN_ID) return usage("Error: the main Codex App login cannot be renamed");
+  if (classified.type === "codex" && (requestedId === "main" || requestedId === MAIN_ID)) {
+    return usage("Error: the main Codex App login cannot be renamed");
+  }
   const alias = requestedAlias === "-" ? "" : requestedAlias.trim();
   if (alias.length > 80 || /[\x00-\x1f\x7f]/.test(alias)) return usage("Error: alias must be at most 80 printable characters");
+  if (classified.type === "codex" && isReservedCodexAccountWord(alias)) return usage(`Error: "${alias}" is reserved for \`ocx account use\` and cannot be an alias`);
   const baseUrl = await resolveBaseUrl(deps);
   if (!baseUrl) return proxyUnreachable();
+  let id = requestedId;
+  if (classified.type === "codex") {
+    const target = await resolveCodexAccountTarget(deps, baseUrl, requestedId);
+    if ("networkDown" in target) return proxyUnreachable(target.transportError);
+    if ("error" in target) return reportCodexAccountTargetError(target, wantsJson);
+    id = target.id;
+  }
   const path = classified.type === "codex"
     ? "/api/codex-auth/accounts/alias"
     : classified.type === "oauth"
@@ -1005,5 +1024,38 @@ export async function cmdAlias(args: string[], deps: AccountDeps): Promise<numbe
   const result = { ok: true, provider: name, id, alias: alias || null };
   if (wantsJson) console.log(JSON.stringify(result, null, 2));
   else console.log(alias ? `${name}: ${requestedId} is now “${alias}”` : `${name}: cleared alias for ${requestedId}`);
+  return 0;
+}
+
+/** Read or replace the ordered Anthropic model routes through the unified settings API. */
+export async function cmdRoutes(args: string[], deps: AccountDeps): Promise<number> {
+  const usage = accountUsage("routes", args, EXTENDED_USAGE);
+  const wantsJson = flag(args, "--json");
+  const file = flagValue(args, "--file");
+  const clear = flag(args, "--clear");
+  const provider = args.shift();
+  if (!isAnthropicOAuthInstance(provider) || args.length || (file.found && (!file.value || clear))) return usage();
+  let routes: unknown;
+  if (file.found) {
+    try {
+      const info = statSync(file.value!);
+      if (!info.isFile() || info.size > 64 * 1024) return usage("Error: route file must be a regular JSON file of at most 64 KiB");
+      routes = JSON.parse(readFileSync(file.value!, "utf8").replace(/^\uFEFF/, ""));
+    } catch {
+      return usage("Error: could not read a valid JSON route file");
+    }
+  }
+  const baseUrl = await resolveBaseUrl(deps);
+  if (!baseUrl) return proxyUnreachable();
+  const writing = file.found || clear;
+  const response = await apiJson(deps, baseUrl, writing ? "PUT" : "GET",
+    writing ? "/api/pool/settings" : `/api/pool/settings?provider=${provider}`,
+    writing ? { provider, routes: clear ? null : routes } : undefined);
+  if (response.status === 0) return proxyUnreachable(response.transportError);
+  if (response.status !== 200) return apiError(response.json, "failed to manage Anthropic routes", response.status);
+  const identityError = anthropicProviderIdentityError(response.json, provider, "Anthropic routes");
+  if (identityError !== undefined) return identityError;
+  if (wantsJson) console.log(JSON.stringify(response.json, null, 2));
+  else console.log(JSON.stringify(response.json.routes ?? [], null, 2));
   return 0;
 }

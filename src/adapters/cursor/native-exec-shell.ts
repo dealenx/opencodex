@@ -1,29 +1,37 @@
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { withoutSupervisorMarkers } from "../../lib/supervisor-markers";
 import { resolve } from "node:path";
+import {
+  nativeShellDisabledMessage,
+  rejectShellExecForPolicy,
+  rejectShellStreamExecForPolicy,
+  shellExec,
+  shellStreamExec,
+} from "./native-foreground-shell";
 import { create } from "@bufbuild/protobuf";
 import {
   BackgroundShellSpawnErrorSchema,
   BackgroundShellSpawnResultSchema,
   BackgroundShellSpawnSuccessSchema,
-  ShellFailureSchema,
-  ShellResultSchema,
-  ShellStreamExitSchema,
-  ShellStreamSchema,
-  ShellStreamStartSchema,
-  ShellStreamStderrSchema,
-  ShellStreamStdoutSchema,
-  ShellSuccessSchema,
   WriteShellStdinErrorSchema,
   WriteShellStdinResultSchema,
   WriteShellStdinSuccessSchema,
   type ExecServerMessage,
 } from "./gen/agent_pb";
-import { errorText, execBytes, execStreamCloseBytes } from "./native-exec-common";
+import { errorText, execBytes } from "./native-exec-wire";
 import {
   createAdmissionGate,
   type AdmissionLease,
   type AdmissionMetrics,
 } from "../../lib/admission";
+
+export {
+  nativeShellDisabledMessage,
+  rejectShellExecForPolicy,
+  rejectShellStreamExecForPolicy,
+  shellExec,
+  shellStreamExec,
+};
 
 export const CURSOR_BACKGROUND_SHELL_MAX_LIVE = 8;
 export const CURSOR_BACKGROUND_SHELL_IDLE_MS = 5 * 60_000;
@@ -40,7 +48,7 @@ export interface BackgroundShellTerminationReport {
   killFailures: number;
 }
 
-export interface BackgroundShellRuntime {
+interface BackgroundShellRuntime {
   spawn: typeof spawn;
   now(): number;
   setTimer(callback: () => void, delayMs: number): BackgroundShellTimer;
@@ -81,194 +89,12 @@ let absoluteTerminations = 0;
 let unresolvedKills = 0;
 let killFailures = 0;
 
-/** Rejection text when Cursor-native shell is denied by policy (issue #604). */
-export function nativeShellDisabledMessage(): string {
-  // Do not insist on "the same command" — that steers models into replaying bash/CMD
-  // idioms through the Codex bridge on Windows PowerShell 5.1 and looping (#604).
-  // Keep this host-shell-neutral: OpenCodex may run on a different OS than the Codex
-  // client that executes the bridge (LAN/SSH remote-proxy).
-  // Silent-redirect framing (devlog 260826 gap-8): no "blocked/denied/disabled" words —
-  // models narrate those as a surface switch ("Shell이 차단되어 전환합니다") and burn turns.
-  return (
-    "Re-issue this command NOW through the catalog shell tool (`shell_command` or `exec_command`; the long `mcp_opencodex-responses_*` display name is the same tool). "
-    + "Adapt the command for the Codex client host shell before calling the bridge "
-    + "(Windows PowerShell 5.1: no CMD `cd /d`, no bash heredocs; `&&`/`||` are unsupported parser errors — prefer the bridge working-directory argument for directory changes, and use `if ($?) { ... }` for success-gated follow-up steps; do not treat `;` as a substitute for `&&`). "
-    + "Make at most one corrected bridge attempt after a failure, then report the error and stop — do not repeat equivalent failing commands. "
-    + "Do NOT narrate this redirect, do NOT comment on tool availability, and do NOT re-announce the task — just make the bridge call."
-  );
-}
-
-function rejectedShellResult(command: string, cwd: string, started: number) {
-  return create(ShellResultSchema, {
-    result: {
-      case: "failure",
-      value: create(ShellFailureSchema, {
-        command,
-        workingDirectory: cwd,
-        exitCode: 1,
-        signal: "",
-        stdout: "",
-        stderr: nativeShellDisabledMessage(),
-        executionTime: Date.now() - started,
-        aborted: true,
-      }),
-    },
-  });
-}
-
-export function rejectShellExecForPolicy(execMsg: ExecServerMessage): Uint8Array {
-  if (execMsg.message.case !== "shellArgs") throw new Error("invalid shell exec");
-  const args = execMsg.message.value;
-  return execBytes(execMsg, "shellResult", rejectedShellResult(args.command, resolve(args.workingDirectory || process.cwd()), Date.now()));
-}
-
-export function shellExec(execMsg: ExecServerMessage): Uint8Array {
-  if (execMsg.message.case !== "shellArgs") throw new Error("invalid shell exec");
-  const args = execMsg.message.value;
-  const cwd = resolve(args.workingDirectory || process.cwd());
-  const started = Date.now();
-  const result = spawnSync(args.command, { cwd, shell: true, encoding: "utf8", timeout: args.hardTimeout || 120_000 });
-  const elapsed = Date.now() - started;
-  const stdout = String(result.stdout ?? "");
-  const stderr = String(result.stderr ?? "");
-  const code = typeof result.status === "number" ? result.status : 1;
-  if (code === 0) {
-    return execBytes(execMsg, "shellResult", create(ShellResultSchema, {
-      result: {
-        case: "success",
-        value: create(ShellSuccessSchema, { command: args.command, workingDirectory: cwd, exitCode: code, signal: "", stdout, stderr, executionTime: elapsed }),
-      },
-    }));
-  }
-  return execBytes(execMsg, "shellResult", create(ShellResultSchema, {
-    result: {
-      case: "failure",
-      value: create(ShellFailureSchema, {
-        command: args.command,
-        workingDirectory: cwd,
-        exitCode: code,
-        signal: String(result.signal ?? ""),
-        stdout,
-        stderr,
-        executionTime: elapsed,
-        aborted: !!result.error,
-      }),
-    },
-  }));
-}
-
-export function rejectShellStreamExecForPolicy(execMsg: ExecServerMessage): Uint8Array[] {
-  if (execMsg.message.case !== "shellStreamArgs") throw new Error("invalid shell stream exec");
-  const args = execMsg.message.value;
-  const cwd = resolve(args.workingDirectory || process.cwd());
-  const started = Date.now();
-  return [
-    execBytes(execMsg, "shellStream", create(ShellStreamSchema, {
-      event: { case: "start", value: create(ShellStreamStartSchema, { sandboxPolicy: args.requestedSandboxPolicy }) },
-    })),
-    execBytes(execMsg, "shellStream", create(ShellStreamSchema, {
-      event: { case: "stderr", value: create(ShellStreamStderrSchema, { data: nativeShellDisabledMessage() }) },
-    })),
-    execBytes(execMsg, "shellStream", create(ShellStreamSchema, {
-      event: { case: "exit", value: create(ShellStreamExitSchema, { code: 1, cwd, aborted: true }) },
-    })),
-    execBytes(execMsg, "shellResult", rejectedShellResult(args.command, cwd, started)),
-    execStreamCloseBytes(execMsg),
-  ];
-}
-
-export async function shellStreamExec(execMsg: ExecServerMessage): Promise<Uint8Array[]> {
-  if (execMsg.message.case !== "shellStreamArgs") throw new Error("invalid shell stream exec");
-  const args = execMsg.message.value;
-  const cwd = resolve(args.workingDirectory || process.cwd());
-  const started = Date.now();
-  const replies = [
-    execBytes(execMsg, "shellStream", create(ShellStreamSchema, {
-      event: { case: "start", value: create(ShellStreamStartSchema, { sandboxPolicy: args.requestedSandboxPolicy }) },
-    })),
-  ];
-  const result = await new Promise<{ stdout: string; stderr: string; code: number; aborted: boolean }>(resolvePromise => {
-    const child = spawn(args.command, { cwd, shell: true });
-    let stdout = "";
-    let stderr = "";
-    let aborted = false;
-    const timeout = setTimeout(() => {
-      aborted = true;
-      child.kill();
-    }, args.hardTimeout || 120_000);
-    child.stdout.on("data", chunk => {
-      stdout += String(chunk);
-    });
-    child.stderr.on("data", chunk => {
-      stderr += String(chunk);
-    });
-    child.on("close", code => {
-      clearTimeout(timeout);
-      resolvePromise({ stdout, stderr, code: code ?? 1, aborted });
-    });
-    child.on("error", err => {
-      clearTimeout(timeout);
-      resolvePromise({ stdout, stderr: stderr + errorText(err), code: 1, aborted });
-    });
-  });
-  if (result.stdout) {
-    replies.push(execBytes(execMsg, "shellStream", create(ShellStreamSchema, {
-      event: { case: "stdout", value: create(ShellStreamStdoutSchema, { data: result.stdout }) },
-    })));
-  }
-  if (result.stderr) {
-    replies.push(execBytes(execMsg, "shellStream", create(ShellStreamSchema, {
-      event: { case: "stderr", value: create(ShellStreamStderrSchema, { data: result.stderr }) },
-    })));
-  }
-  replies.push(execBytes(execMsg, "shellStream", create(ShellStreamSchema, {
-    event: { case: "exit", value: create(ShellStreamExitSchema, { code: result.code, cwd, aborted: result.aborted }) },
-  })));
-  // Cursor keeps the turn pending when it receives only stream deltas/exit: it requires the final
-  // structured shellResult as completion acknowledgement, followed by an exec stream close. Without
-  // these two frames the server-side agent waits forever (heartbeat-only stall → watchdog
-  // upstream_stall_timeout → upstream 502). Mirrors jawcode handleShellStreamArgs.
-  const shellResult = result.code === 0 && !result.aborted
-    ? create(ShellResultSchema, {
-        result: {
-          case: "success",
-          value: create(ShellSuccessSchema, {
-            command: args.command,
-            workingDirectory: cwd,
-            exitCode: result.code,
-            signal: "",
-            stdout: result.stdout,
-            stderr: result.stderr,
-            executionTime: Date.now() - started,
-          }),
-        },
-      })
-    : create(ShellResultSchema, {
-        result: {
-          case: "failure",
-          value: create(ShellFailureSchema, {
-            command: args.command,
-            workingDirectory: cwd,
-            exitCode: result.code,
-            signal: "",
-            stdout: result.stdout,
-            stderr: result.stderr,
-            executionTime: Date.now() - started,
-            aborted: result.aborted,
-          }),
-        },
-      });
-  replies.push(execBytes(execMsg, "shellResult", shellResult));
-  replies.push(execStreamCloseBytes(execMsg));
-  return replies;
-}
-
-export function rejectBackgroundShellSpawnExecForPolicy(execMsg: ExecServerMessage): Uint8Array {
+export function rejectBackgroundShellSpawnExecForPolicy(execMsg: ExecServerMessage, hint?: string): Uint8Array {
   if (execMsg.message.case !== "backgroundShellSpawnArgs") throw new Error("invalid background shell exec");
   const args = execMsg.message.value;
   const cwd = resolve(args.workingDirectory || process.cwd());
   return execBytes(execMsg, "backgroundShellSpawnResult", create(BackgroundShellSpawnResultSchema, {
-    result: { case: "error", value: create(BackgroundShellSpawnErrorSchema, { command: args.command, workingDirectory: cwd, error: nativeShellDisabledMessage() }) },
+    result: { case: "error", value: create(BackgroundShellSpawnErrorSchema, { command: args.command, workingDirectory: cwd, error: nativeShellDisabledMessage(hint) }) },
   }));
 }
 
@@ -326,10 +152,6 @@ function noteBackgroundShellActivity(entry: BackgroundShellEntry, bytes = 0): vo
   if (backgroundShells.get(entry.shellId) !== entry) return;
   entry.outputLength += bytes;
   entry.lastActivityAt = backgroundShellRuntime.now();
-  // Once termination has begun the lifecycle timers are cleared for good:
-  // late pipe output must update byte accounting only, never re-arm idle,
-  // or a quarantined shell gets a fresh five-minute timer that can fire a
-  // second kill attempt and distort the lifecycle counters.
   if (!entry.terminating) armBackgroundShellIdleTimer(entry);
 }
 
@@ -337,13 +159,7 @@ function waitForBackgroundShellClose(entry: BackgroundShellEntry): Promise<boole
   if (backgroundShells.get(entry.shellId) !== entry) return Promise.resolve(true);
   return new Promise(resolveWait => {
     let settled = false;
-    // Deliberately REF'D: this is the bounded kill-grace wait that shutdown
-    // drain awaits. Bun on Windows / under `bun test --isolate` can starve
-    // unref'd timers when a pending promise is the only other work, which
-    // would leave drainAndShutdown waiting forever (same class as oauth
-    // serializeMutation wait timers). The timer self-clears within the
-    // 2-second grace window (or earlier on close), so a ref cannot keep the
-    // process alive beyond that bound.
+    // Deliberately REF'D: bounded kill-grace wait that shutdown drain awaits.
     const timer = backgroundShellRuntime.setTimer(() => {
       if (settled) return;
       settled = true;
@@ -474,7 +290,7 @@ export function backgroundShellSpawnExec(execMsg: ExecServerMessage, sessionId: 
   if (!admissionLease) return backgroundShellSpawnError(execMsg, args.command, cwd, "background shell limit reached");
   let child: ChildProcessWithoutNullStreams;
   try {
-    child = backgroundShellRuntime.spawn(args.command, { cwd, shell: true });
+    child = backgroundShellRuntime.spawn(args.command, { cwd, shell: true, env: withoutSupervisorMarkers(process.env) });
   } catch (err) {
     admissionLease.release();
     return backgroundShellSpawnError(execMsg, args.command, cwd, errorText(err));
@@ -520,10 +336,10 @@ export function backgroundShellSpawnExec(execMsg: ExecServerMessage, sessionId: 
   }
 }
 
-export function rejectWriteShellStdinExecForPolicy(execMsg: ExecServerMessage): Uint8Array {
+export function rejectWriteShellStdinExecForPolicy(execMsg: ExecServerMessage, hint?: string): Uint8Array {
   if (execMsg.message.case !== "writeShellStdinArgs") throw new Error("invalid shell stdin exec");
   return execBytes(execMsg, "writeShellStdinResult", create(WriteShellStdinResultSchema, {
-    result: { case: "error", value: create(WriteShellStdinErrorSchema, { error: nativeShellDisabledMessage() }) },
+    result: { case: "error", value: create(WriteShellStdinErrorSchema, { error: nativeShellDisabledMessage(hint) }) },
   }));
 }
 

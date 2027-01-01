@@ -49,7 +49,6 @@ describe("AgentRouter openai-chat compatibility", () => {
         createOpenAIChatAdapter(gated).buildRequest(toolBearing("picky-model")).body,
       ) as Record<string, unknown>;
       expect(withTools.reasoning_effort).toBeUndefined();
-      // The tools themselves must still be sent — this is an effort opt-out, not a tool opt-out.
       expect(Array.isArray(withTools.tools)).toBe(true);
 
       const withoutTools = JSON.parse(
@@ -139,6 +138,23 @@ describe("AgentRouter openai-chat compatibility", () => {
     const body = JSON.parse(request.body as string) as { messages: { content: { text: string }[] }[] };
     expect(body.messages[0]?.content.map(part => part.text)).toEqual([preamble, "responda somente: OK"]);
     expect(rawBody.messages[0]?.content).toBe("responda somente: OK");
+  });
+
+  test("passthrough chat drops reasoning_effort for an explicitly empty capability ladder", () => {
+    const rawBody = {
+      messages: [{ role: "user", content: "hi" }],
+      reasoning_effort: "xhigh",
+    };
+    const request = buildOpenAIChatPassthroughRequest(
+      provider({ reasoningEfforts: [] }),
+      rawBody,
+      "test-model",
+      false,
+    );
+    const body = JSON.parse(request.body as string) as Record<string, unknown>;
+
+    expect(body).not.toHaveProperty("reasoning_effort");
+    expect(rawBody.reasoning_effort).toBe("xhigh");
   });
 });
 
@@ -308,11 +324,64 @@ describe("unicode property-escape pattern stripping", () => {
     expect(stripped.properties.plain.pattern).toBe("^[a-z0-9_-]{1,64}$");
   });
 
+  test("clones only affected paths across a broad schema", () => {
+    const properties: Record<string, Record<string, unknown>> = {};
+    for (let i = 0; i < 25_000; i++) properties[`field_${i}`] = { type: "string" };
+    properties.affected = { type: "string", pattern: artifactFieldPattern };
+    const before = { type: "object", properties };
+    const stripped = stripUnicodePropertyPatterns(before) as typeof before;
+
+    expect(stripped).not.toBe(before);
+    expect(stripped.properties).not.toBe(properties);
+    expect(stripped.properties.affected.pattern).toBeUndefined();
+    expect(properties.affected.pattern).toBe(artifactFieldPattern);
+    expect(stripped.properties.field_0).toBe(properties.field_0);
+    expect(stripped.properties.field_24999).toBe(properties.field_24999);
+  });
+
+  test("copies changed array paths while preserving literal and untouched siblings", () => {
+    const literal = { pattern: artifactFieldPattern };
+    const untouched = { type: "string", pattern: "^[a-z]+$" };
+    const changed = { type: "string", pattern: artifactFieldPattern, const: literal };
+    const before = { allOf: [changed, untouched, { properties: { pattern: changed } }] };
+    const stripped = stripUnicodePropertyPatterns(before) as typeof before;
+
+    expect(stripped.allOf).not.toBe(before.allOf);
+    expect(stripped.allOf[0]).toEqual({ type: "string", const: literal });
+    expect(stripped.allOf[0]!.const).toBe(literal);
+    expect(stripped.allOf[1]).toBe(untouched);
+    expect(stripped.allOf[2]!.properties!.pattern.pattern).toBeUndefined();
+    expect(changed.pattern).toBe(artifactFieldPattern);
+  });
+
   test("an escaped backslash before `p{` is a literal, not a property escape", () => {
     // `\\p{2}` is a literal backslash followed by a quantified `p`; Python compiles it, so a
     // substring scan for `\p{` would throw away a working pattern.
     const before = { type: "string", pattern: "^\\\\p{2}$" };
     expect(stripUnicodePropertyPatterns(before)).toBe(before);
+  });
+
+  test("`\\0` is rewritten to the equivalent `\\x00`, octal and escaped backslashes untouched", () => {
+    // Claude Code's Artifact tool ships `^[^\0]*$` on its file-path parameters; Meta's
+    // Responses API rejects `\0` inside a character class but accepts `\x00`.
+    const artifactPathPattern = "^[^\\0]*$";
+    const before = {
+      type: "object",
+      properties: {
+        path: { type: "string", pattern: artifactPathPattern, maxLength: 1024 },
+        octal: { type: "string", pattern: "^\\012$" },
+        literal: { type: "string", pattern: "^\\\\0$" },
+      },
+    };
+    const out = stripUnicodePropertyPatterns(before) as typeof before;
+    expect(out.properties.path.pattern).toBe("^[^\\x00]*$");
+    expect(out.properties.path.maxLength).toBe(1024);
+    expect(out.properties.octal).toBe(before.properties.octal);
+    expect(out.properties.literal).toBe(before.properties.literal);
+    expect(before.properties.path.pattern).toBe(artifactPathPattern);
+    for (const s of ["\u0000", "a", "\u0000/b"]) {
+      expect(new RegExp(out.properties.path.pattern).test(s)).toBe(new RegExp(artifactPathPattern).test(s));
+    }
   });
 
   test("`\\P{…}` is dropped as well as `\\p{…}`", () => {
@@ -579,7 +648,6 @@ describe("unicode property-escape pattern stripping", () => {
       tools: Array<{ function: { parameters: { patternProperties: Record<string, unknown>; minProperties: number } } }>;
     };
     const wire = body.tools[0].function.parameters;
-    // Retaining the matcher also preserves its value constraint and evaluation annotation.
     expect(Object.keys(wire.patternProperties).sort()).toEqual(["^\\p{L}+$", "^x-"].sort());
     expect(wire.minProperties).toBe(1);
   });
@@ -933,9 +1001,6 @@ describe("openai-chat stream response hardening", () => {
     expect(lines).not.toContain('"tool_call_function_name_invalid"');
   });
 
-  // Some OpenAI-compatible streamers repeat an already-sent field as a non-string placeholder
-  // instead of null. Before #2155 that killed the whole turn with a 502 even though the value
-  // being repeated was already held in canonical form, so the tool never ran.
   test("a non-string repeat is padding once that field has string provenance (#2155)", async () => {
     const adapter = createOpenAIChatAdapter(provider());
     const response = new Response([
@@ -1345,9 +1410,6 @@ describe("openai-chat response_format emission", () => {
     });
   });
 
-  // The native Chat ingress reads the same provider option and must draw the same
-  // boundary. It used to match through modelInList, so a `<listed>:<tag>` sibling
-  // lost response_format on this wire while keeping it on Responses.
   describe("native chat passthrough draws the same exact boundary", () => {
     const passthrough = (modelId: string, noStructuredOutputModels: string[]) =>
       JSON.parse(buildOpenAIChatPassthroughRequest(
@@ -1377,14 +1439,55 @@ describe("openai-chat response_format emission", () => {
     });
   });
 
-// Tool-call deltas are BUFFERED until a terminal signal, so this adapter can consume upstream
-// frames for a long time while yielding nothing downstream. The Responses bridge arms its
-// stall watchdog on ADAPTER activity, not socket activity, so a model streaming a large
-// argument payload was indistinguishable from a hung upstream.
-//
-// Found while investigating #2156 but deliberately NOT claimed as its fix: a stall abort
-// emits `response.incomplete` with `upstream_stall_timeout`, while that report shows the
-// adapter's own EOF error with tool calls still pending. This pins the mechanism only.
+  // Narrower neighbour of the kill switch: the upstream rejects the json_schema TYPE, so the
+  // request is downgraded to json_object rather than stripped. Both wires must agree.
+  describe("json_schema downgrade for noJsonSchemaModels", () => {
+    const schemaFormat = {
+      type: "json_schema",
+      json_schema: { name: "answer", schema: { type: "object" }, strict: true },
+    };
+    const passthrough = (
+      modelId: string,
+      providerOverrides: Partial<OcxProviderConfig>,
+      responseFormat: unknown = schemaFormat,
+    ) => JSON.parse(buildOpenAIChatPassthroughRequest(
+      provider(providerOverrides),
+      { messages: [{ role: "user", content: "hi" }], response_format: responseFormat },
+      modelId,
+      false,
+    ).body as string) as Record<string, unknown>;
+
+    test("downgrades json_schema to json_object on the native wire", () => {
+      expect(passthrough("test-model", { noJsonSchemaModels: ["test-model"] }).response_format)
+        .toEqual({ type: "json_object" });
+    });
+
+    test("leaves a json_object request untouched", () => {
+      expect(passthrough("test-model", { noJsonSchemaModels: ["test-model"] }, { type: "json_object" }).response_format)
+        .toEqual({ type: "json_object" });
+    });
+
+    test("keeps the schema for a :tag sibling the operator never listed", () => {
+      expect(passthrough("test-model:structured", { noJsonSchemaModels: ["test-model"] }).response_format)
+        .toEqual(schemaFormat);
+    });
+
+    test("the full kill switch still wins when a model is on both lists", () => {
+      expect(passthrough("test-model", {
+        noJsonSchemaModels: ["test-model"],
+        noStructuredOutputModels: ["test-model"],
+      }).response_format).toBeUndefined();
+    });
+
+    test("the translated wire downgrades the same request", () => {
+      const built = createOpenAIChatAdapter(provider({ noJsonSchemaModels: ["test-model"] })).buildRequest({
+        ...parsed(),
+        options: { textFormat: { type: "json_schema", name: "answer", schema: { type: "object" }, strict: true } },
+      });
+      expect(bodyOf(built).response_format).toEqual({ type: "json_object" });
+    });
+  });
+
 test("tool-call deltas emit heartbeats so a long buffering phase is not read as a stall", async () => {
   const adapter = createOpenAIChatAdapter(provider());
   const frames = ['data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "call_a", function: { name: "shell", arguments: "" } }] } }] }) + '\n\n'];
@@ -1397,7 +1500,6 @@ test("tool-call deltas emit heartbeats so a long buffering phase is not read as 
   const raw: AdapterEvent[] = [];
   for await (const event of adapter.parseStream(new Response(frames.join("")))) raw.push(event);
 
-  // One per consumed tool-call delta: the watchdog sees activity for the whole phase.
   expect(raw.filter(e => e.type === "heartbeat").length).toBeGreaterThanOrEqual(12);
   // And the client-visible wire is unchanged -- a heartbeat is consumed by the bridge.
   const visible = raw.filter(e => e.type !== "heartbeat");
@@ -1405,4 +1507,26 @@ test("tool-call deltas emit heartbeats so a long buffering phase is not read as 
   expect(visible).toContainEqual({ type: "tool_call_start", id: "call_a", name: "shell" });
   expect(visible.at(-1)).toMatchObject({ type: "done" });
 });
+});
+
+
+describe("native Chat raw reasoning declarations", () => {
+  const raw = { messages: [{ role: "user", content: "hello" }], reasoning_effort: "enabled" };
+  function wire(overrides: Partial<OcxProviderConfig>) {
+    const request = buildOpenAIChatPassthroughRequest({
+      adapter: "openai-chat", baseUrl: "https://example.test/v1", ...overrides,
+    }, raw, "target", false);
+    return JSON.parse(request.body as string) as Record<string, unknown>;
+  }
+  test("preserves a nonempty wire-only ladder as unknown", () => {
+    expect(wire({ reasoningEfforts: ["enabled"] }).reasoning_effort).toBe("enabled");
+    expect(wire({ reasoningEfforts: [], modelReasoningEfforts: { target: ["enabled"] } }).reasoning_effort).toBe("enabled");
+  });
+  test("honors explicit empty model overrides over a provider ladder", () => {
+    expect(wire({ reasoningEfforts: ["high"], modelReasoningEfforts: { target: [] } }).reasoning_effort).toBeUndefined();
+  });
+  test("honors noReasoningModels over a nonempty model ladder without mutating input", () => {
+    expect(wire({ noReasoningModels: ["target"], modelReasoningEfforts: { target: ["high"] } }).reasoning_effort).toBeUndefined();
+    expect(raw.reasoning_effort).toBe("enabled");
+  });
 });

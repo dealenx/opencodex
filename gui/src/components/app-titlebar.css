@@ -1,0 +1,137 @@
+@layer legacy {
+/* Fixed direct child of .app (not .sidebar, whose backdrop-filter clips fixed children).
+   Sizes are pinned to desktop/src-tauri/src/lib.rs traffic_light_position. */
+
+.app { --titlebar-h: 40px; --tl-inset: 80px; --chrome-clear: 52px; --sidebar-rail: 56px; }
+.app--macos {
+  --chrome-clear: 124px;
+  --sidebar-column: max(232px, calc(var(--tl-inset) + 52px));
+}
+
+.sidebar-top {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: calc(var(--z-overlay, 30) + 1);
+  display: flex;
+  align-items: center;
+  width: 232px;
+  height: var(--titlebar-h, 40px);
+  padding: 0 10px 0 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--glass-rail);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.app--macos .sidebar-top {
+  width: var(--sidebar-column);
+  padding-left: var(--tl-inset, 80px);
+}
+
+.sidebar { padding-top: calc(var(--titlebar-h, 40px) + 18px); }
+
+.sidebar-collapse {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background var(--motion-fast), color var(--motion-fast);
+}
+.sidebar-collapse:hover { background: var(--accent-soft); color: var(--text); }
+.sidebar-collapse:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: 2px; }
+.sidebar-collapse svg { width: 18px; height: 18px; }
+
+.main-top {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-sticky);
+  display: flex;
+  align-items: stretch;
+  height: var(--titlebar-h, 40px);
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.main-top > .quota-summary-bar {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  position: static;
+  padding: 0 16px;
+  border-bottom: none;
+}
+
+.main:has(> .main-top):has(> .main-inner--combos .combos-workspace-shell) {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+}
+.main:has(> .main-top) > .main-inner.main-inner--combos:has(.combos-workspace-shell) {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+}
+
+@media (min-width: 761px) {
+  .app { transition: grid-template-columns 160ms ease; }
+  .app--macos.app--reduced-zoom { transition: none; }
+  .app--macos:not(.app--nav-collapsed) { grid-template-columns: var(--sidebar-column) minmax(0, 1fr); }
+  .app.app--nav-collapsed { grid-template-columns: var(--sidebar-rail, 56px) minmax(0, 1fr); }
+  .app--nav-collapsed .main { grid-column: 2; }
+  .app--nav-collapsed .sidebar-top {
+    width: auto;
+    margin: 0;
+    padding: 0 12px;
+    border-bottom: none;
+    background: transparent;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .app:not(.app--macos).app--nav-collapsed .sidebar-top {
+    width: var(--sidebar-rail, 56px);
+    padding: 0;
+    justify-content: center;
+  }
+  .app--macos.app--nav-collapsed .sidebar-top { padding-left: var(--tl-inset, 80px); }
+  /* On macOS, the native traffic lights + toggle sit wider than the 56px rail, so main
+     clears only the remaining overhang. On non-macOS, the brand stays inside the 56px rail. */
+  .app--macos.app--nav-collapsed .main-top {
+    padding-left: max(0px, calc(var(--chrome-clear, 124px) - var(--sidebar-rail, 56px)));
+  }
+  .app--macos.app--nav-collapsed .main > .quota-summary-bar {
+    padding-left: max(16px, calc(var(--chrome-clear, 124px) - var(--sidebar-rail, 56px)));
+  }
+}
+
+@media (max-width: 760px) {
+  .sidebar-top { display: none; }
+  .main-top { position: static; z-index: auto; }
+  .main:has(> .main-top):has(> .main-inner--combos .combos-workspace-shell) {
+    height: 100%;
+    min-height: 0;
+  }
+  .app--macos .mobile-topbar { padding-left: var(--tl-inset, 80px); }
+  .app--macos .sidebar.open { padding-top: calc(var(--titlebar-h, 40px) + 18px); }
+}
+
+@media (max-width: 320px) {
+  .app--macos .mobile-topbar { flex-wrap: wrap; }
+  .app--macos .mobile-topbar-actions {
+    width: calc(100% + var(--tl-inset, 80px));
+    margin-left: calc(-1 * var(--tl-inset, 80px));
+    justify-content: flex-end;
+  }
+}
+}

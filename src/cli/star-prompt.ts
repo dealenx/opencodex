@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { getConfigDir } from "../config";
 import { recordOwnedConfigPath } from "../lib/config-ownership";
 import { commandInvocation } from "../lib/win-exec";
+import { ghEnvironment } from "../github/gh-environment";
 import { currentVersion } from "../update/index";
 import { agentDrivenMarkers, isAgentDriven } from "./agent-driven";
 import { interactiveConfirm } from "./interactive-confirm";
@@ -28,7 +29,7 @@ const DEFERRAL_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
  * as not current. A matching version suppresses for that whole version, but
  * only when the version is real — a "?" record must not stick forever.
  */
-export function isDeferralCurrent(record: string | null, version: string, now: number): boolean {
+function isDeferralCurrent(record: string | null, version: string, now: number): boolean {
   if (!record) return false;
   const m = /^(\S+)\s+(\S+)\s*$/.exec(record.trim());
   if (!m) return false;
@@ -78,11 +79,11 @@ function ghInvocation(args: string[]) {
 function ghAvailable(): boolean {
   const v = ghInvocation(["--version"]);
   const version = spawnSync(v.file, v.args,
-    { stdio: "ignore", timeout: 3000, windowsHide: true, windowsVerbatimArguments: v.verbatim });
+    { env: ghEnvironment(), stdio: "ignore", timeout: 3000, windowsHide: true, windowsVerbatimArguments: v.verbatim });
   if (version.error || version.status !== 0) return false;
   const a = ghInvocation(["auth", "status"]);
   const auth = spawnSync(a.file, a.args,
-    { stdio: "ignore", timeout: 5000, windowsHide: true, windowsVerbatimArguments: a.verbatim });
+    { env: ghEnvironment(), stdio: "ignore", timeout: 5000, windowsHide: true, windowsVerbatimArguments: a.verbatim });
   return !auth.error && auth.status === 0;
 }
 
@@ -107,7 +108,7 @@ export function setStarPromptDepsForTests(deps: StarPromptTestDeps | null): void
 function starRepo(): { ok: boolean; error?: string } {
   const star = ghInvocation(["api", "-X", "PUT", `/user/starred/${REPO}`]);
   const r = spawnSync(star.file, star.args,
-    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10000, windowsHide: true,
+    { env: ghEnvironment(), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10000, windowsHide: true,
       windowsVerbatimArguments: star.verbatim });
   if (r.error) return { ok: false, error: r.error.message };
   if (r.status !== 0) return { ok: false, error: (r.stderr || r.stdout || "").trim() || `gh exited ${r.status}` };
@@ -177,6 +178,8 @@ function printAgentDeferral(): void {
  */
 export async function maybeShowStarPrompt(): Promise<void> {
   try {
+    const { maybeShowTelemetryPrompt } = await import("./telemetry");
+    await maybeShowTelemetryPrompt();
     let isTty = false;
     try {
       isTty = depsForTests?.isTty ? depsForTests.isTty() : isatty(0) && isatty(1);

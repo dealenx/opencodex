@@ -21,8 +21,14 @@ import {
   reconcileMainCodexAccountRuntimeState,
   resetMainCodexAccountIdentityTrackingForTests,
 } from "../../src/codex/account-lifecycle";
+import {
+  forgetCodexFailureWindows,
+  isCodexFailureWindowDegraded,
+  noteCodexFailureWindowSample,
+} from "../../src/codex/routing/failure-window";
 import { MAIN_CODEX_ACCOUNT_ID, setMainAccountPlan } from "../../src/codex/main-account";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
+import { recordObservedCodexModelDenial, observedDeniedCodexAccountIdsForModel } from "../../src/codex/observed-model-denials";
 import {
   clearAccountNeedsReauth,
   clearAccountQuota,
@@ -54,7 +60,7 @@ function saveCred(id: string): void {
   saveCodexAccountCredential(id, {
     accessToken: `access-${id}`,
     refreshToken: `refresh-${id}`,
-    expiresAt: Date.now() + 5 * 60_000,
+    expiresAt: Date.now() + 60 * 60_000,
     chatgptAccountId: `acct-${id}`,
   });
 }
@@ -112,6 +118,15 @@ describe("main account rotation (Option A)", () => {
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevCodexHome;
   });
 
+  test("a physical main account change clears its prior model refusals", () => {
+    reconcileMainCodexAccountRuntimeState();
+    recordObservedCodexModelDenial(MAIN_CODEX_ACCOUNT_ID, "gpt-6.2-sol", undefined);
+    expect(observedDeniedCodexAccountIdsForModel("gpt-6.2-sol")?.has(MAIN_CODEX_ACCOUNT_ID)).toBe(true);
+    writeFileSync(join(CODEX_DIR, "auth.json"), JSON.stringify({ tokens: { access_token: "other_access", account_id: "other_acct" } }));
+    expect(reconcileMainCodexAccountRuntimeState()).toBe(true);
+    expect(observedDeniedCodexAccountIdsForModel("gpt-6.2-sol")?.has(MAIN_CODEX_ACCOUNT_ID)).toBeUndefined();
+  });
+
   test("main account is usable when ~/.codex/auth.json token is present", () => {
     expect(isCodexAccountUsable(makeConfig(), MAIN_CODEX_ACCOUNT_ID)).toBe(true);
   });
@@ -140,7 +155,6 @@ describe("main account rotation (Option A)", () => {
     updateAccountQuota("b", 50, 0);
     updateAccountQuota(MAIN_CODEX_ACCOUNT_ID, 5, 0);
     expect(pickLowestUsageCodexAccount(config)).toBe(MAIN_CODEX_ACCOUNT_ID);
-    // Excluding main falls back to the lowest-usage pool account.
     expect(pickLowestUsageCodexAccount(config, MAIN_CODEX_ACCOUNT_ID)).toBe("b");
   });
 
@@ -165,6 +179,7 @@ describe("main account rotation (Option A)", () => {
         identityKey: expect.stringMatching(/^[a-f0-9]{64}$/),
         identityGeneration: expect.any(Number),
       },
+      affinityDecision: { move: "unbound", reason: "no_conversation" },
     });
     expect(isCodexAuthContextUsable(ctx, config)).toBe(true);
     const headers = headersForCodexAuthContext(new Headers(), ctx);
@@ -197,6 +212,7 @@ describe("main account rotation (Option A)", () => {
         identityKey: expect.stringMatching(/^[a-f0-9]{64}$/),
         identityGeneration: expect.any(Number),
       },
+      affinityDecision: { move: "unbound", reason: "no_conversation" },
     });
     expect(isCodexAccountInCooldown(MAIN_CODEX_ACCOUNT_ID)).toBe(false);
     expect(isAccountNeedsReauth(MAIN_CODEX_ACCOUNT_ID)).toBe(false);
@@ -240,6 +256,26 @@ describe("main account rotation (Option A)", () => {
       expect(getAccountQuota(MAIN_CODEX_ACCOUNT_ID)).toBeNull();
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("a physical main account switch forgets its failure-window degradation", () => {
+    const config = makeConfig();
+    const now = Date.now();
+    for (let index = 0; index < 24; index += 1) {
+      noteCodexFailureWindowSample(config, MAIN_CODEX_ACCOUNT_ID, true, now - index);
+    }
+    try {
+      expect(isCodexFailureWindowDegraded(MAIN_CODEX_ACCOUNT_ID, now)).toBe(true);
+      expect(reconcileMainCodexAccountRuntimeState()).toBe(false);
+      writeFileSync(
+        join(CODEX_DIR, "auth.json"),
+        JSON.stringify({ tokens: { access_token: "replacement_access", account_id: "replacement_acct" } }),
+      );
+      expect(reconcileMainCodexAccountRuntimeState()).toBe(true);
+      expect(isCodexFailureWindowDegraded(MAIN_CODEX_ACCOUNT_ID, now)).toBe(false);
+    } finally {
+      forgetCodexFailureWindows();
     }
   });
 
@@ -477,8 +513,6 @@ describe("main account rotation (Option A)", () => {
 
   test("provider log label unifies the main account with the passthrough provider", () => {
     const config = makeConfig();
-    // main-pool (MAIN_CODEX_ACCOUNT_ID) and the main passthrough (null) are the same physical
-    // account, so both log under the base provider name and aggregate into one usage row.
     expect(formatCodexProviderForLog("chatgpt", MAIN_CODEX_ACCOUNT_ID, config)).toBe("chatgpt");
     expect(formatCodexProviderForLog("chatgpt", null, config)).toBe("chatgpt");
   });

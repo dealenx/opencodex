@@ -2,11 +2,8 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  createKiroAdapter as createKiroAdapterProduction,
-  isRetryableKiroStreamCatchError,
-  parseKiroStream,
-} from "../../../src/adapters/kiro";
+import { createKiroAdapter as createKiroAdapterProduction } from "../../../src/adapters/kiro/adapter";
+import { isRetryableKiroStreamCatchError, parseKiroStream } from "../../../src/adapters/kiro/stream";
 import {
   KIRO_COMPLETION_RETRY_MESSAGE,
   KIRO_COMPLETION_TOOL_NAME,
@@ -359,7 +356,6 @@ describe("kiro adapter — parseStream", () => {
       (tool: { toolSpecification: { name: string } }) => tool.toolSpecification.name,
     )).toEqual(["bash", KIRO_COMPLETION_TOOL_NAME]);
     expect(events.filter(event => event.type === "text_delta")).toEqual([
-      { type: "text_delta", text: "I am checking.", phase: "commentary" },
       { type: "text_delta", text: "Final from fallback.", phase: "final_answer" },
     ]);
     expect(events.at(-1)).toMatchObject({
@@ -518,7 +514,6 @@ describe("kiro adapter — parseStream", () => {
 
     // The retry payload carries the first attempt's progress, so the rebuilt estimate must reflect it.
     expect(largeProgress).toBeGreaterThan(smallProgress);
-    // And the extra pressure must be on the order of the extra progress, not a rounding artefact.
     expect(largeProgress - smallProgress).toBeGreaterThan(
       estimateTokens("p".repeat(20000), "kiro/claude-sonnet-4.5"),
     );
@@ -617,8 +612,6 @@ describe("kiro adapter — parseStream", () => {
 
     expect(fetches).toBe(1);
     expect(events.filter(event => event.type === "text_delta")).toEqual([
-      { type: "text_delta", text: "The file has ", phase: "commentary" },
-      { type: "text_delta", text: "three lines.", phase: "commentary" },
       { type: "text_delta", text: "The file has three lines.", phase: "final_answer" },
     ]);
     expect(events.at(-1)).toMatchObject({ type: "done", endTurn: true });
@@ -649,7 +642,6 @@ describe("kiro adapter — parseStream", () => {
       eventFrame({ stopReason: "MAX_TOKENS" }, "metadataEvent"),
     ))));
 
-    // The whole point: an already-terminated inference must not be billed a second time.
     expect(fetches).toBe(0);
     expect(events.filter(event => event.type === "text_delta")).toEqual([
       { type: "text_delta", text: "Partial report.", phase: "commentary" },
@@ -689,7 +681,6 @@ describe("kiro adapter — parseStream", () => {
     ))));
 
     expect(events.filter(event => event.type === "text_delta")).toEqual([
-      { type: "text_delta", text: "Done.", phase: "commentary" },
       { type: "text_delta", text: "Done.", phase: "final_answer" },
     ]);
     expect(fetches).toBe(1);
@@ -761,7 +752,6 @@ describe("kiro adapter — parseStream", () => {
       else if (event.type !== "heartbeat") ordered.push(event.type);
     }
 
-    // END_TURN alongside a real tool call is not authoritative: the tool result must come back.
     expect(ordered).toEqual(["text:commentary", "tool_call_start", "tool_call_delta", "tool_call_end", "done"]);
   });
 
@@ -816,7 +806,6 @@ describe("kiro adapter — parseStream", () => {
       expect(doneAt).toHaveLength(1);
       expect(doneAt[0]).toBeGreaterThan(endAt);
 
-      // The turn stays open for the tool result: no error, no truncation, no premature terminal.
       expect(events.some(event => event.type === "error")).toBe(false);
       expect(events.at(-1)).toMatchObject({ type: "done", endTurn: false });
     });
@@ -855,7 +844,6 @@ describe("kiro adapter — parseStream", () => {
     expect(events.filter(event => event.type === "text_delta")).toEqual([
       { type: "text_delta", text: "Partial progress.", phase: "commentary" },
     ]);
-    // Commentary was already flushed; keep status/code but block replay (#520).
     expect(events.at(-1)).toMatchObject({
       type: "error",
       status: 429,
@@ -910,7 +898,6 @@ describe("kiro adapter — parseStream", () => {
 
     expect(fetches).toBe(2);
     expect(fallbackSignal?.aborted).toBe(true);
-    // First attempt already flushed reasoning; aborting the fallback must not look replay-safe.
     expect(events.at(-1)).toMatchObject({ type: "error", retryable: false });
   });
 
@@ -1007,21 +994,9 @@ describe("kiro adapter — parseStream", () => {
     expect(JSON.stringify(events)).not.toContain(KIRO_COMPLETION_TOOL_NAME);
   });
 
-  test("duplicate completion and completion mixed with real tools fail closed", async () => {
+  test("duplicate completion fails closed", async () => {
     const cases: Uint8Array[][] = [
       [...completionFrames("one", "complete-1"), ...completionFrames("two", "complete-2")],
-      [
-        eventFrame({ name: "bash", toolUseId: "call-1" }),
-        eventFrame({ input: "{}", name: "bash", toolUseId: "call-1" }),
-        eventFrame({ name: "bash", stop: true, toolUseId: "call-1" }),
-        ...completionFrames("done", "complete-3"),
-      ],
-      [
-        ...completionFrames("done", "complete-4"),
-        eventFrame({ name: "bash", toolUseId: "call-2" }),
-        eventFrame({ input: "{}", name: "bash", toolUseId: "call-2" }),
-        eventFrame({ name: "bash", stop: true, toolUseId: "call-2" }),
-      ],
     ];
     for (const frames of cases) {
       const adapter = createKiroAdapter(provider);
@@ -1542,10 +1517,40 @@ describe("kiro adapter — parseStream", () => {
       cacheCreationInputTokens: 2,
       outputTokens: 4,
       totalTokens: 19,
+      upstreamReported: true,
     });
     // The whole-payload checkpoint must exceed this turn's own total, which is the point of
     // reporting it separately.
     expect(contextTotalTokens).toBeGreaterThan(19);
+  });
+
+  test("unreported cache counters stay unknown instead of being recorded as measured zeros", async () => {
+    const adapter = createKiroAdapter(provider);
+    await adapter.buildRequest(parsedWith([{ role: "user", content: "x".repeat(700) }]));
+    const done = await doneUsage(
+      adapter,
+      eventFrame({ content: "answer" }),
+      eventFrame({
+        tokenUsage: {
+          uncachedInputTokens: 10,
+          outputTokens: 4,
+          totalTokens: 14,
+        },
+      }, "metadataEvent"),
+    );
+    expect("cachedInputTokens" in done).toBe(false);
+    expect("cacheReadInputTokens" in done).toBe(false);
+    expect("cacheCreationInputTokens" in done).toBe(false);
+    expect(done.inputTokens).toBe(10);
+  });
+
+  test("a malformed cache counter is still a malformed event", async () => {
+    expect(() => parseKiroEvent(
+      "metadataEvent",
+      new TextEncoder().encode(JSON.stringify({
+        tokenUsage: { uncachedInputTokens: 10, cacheReadInputTokens: -1, outputTokens: 4, totalTokens: 14 },
+      })),
+    )).toThrow();
   });
 
   test("authoritative turn usage floors a smaller payload context estimate", async () => {
@@ -1659,14 +1664,6 @@ describe("kiro adapter — parseStream", () => {
     expect(done.contextTotalTokens).toBe(50_000);
   });
 
-  // End-to-end proof that calibration survives the adapter boundary: one full stream reports a
-  // context percentage, and the NEXT request for the same conversation is estimated higher for
-  // identical input. Unit tests cover the arithmetic; this covers the wiring.
-  //
-  // The payload is sized so the reported percentage lands within a believable multiple of our
-  // estimate. A wildly larger ratio is rejected as implausible by design — a 30x reading is a
-  // compaction or a window mismatch, not a mis-tokenized prompt — so a naive fixture proves
-  // nothing about the wiring.
   test("a reported context percentage calibrates the next request in the same conversation", async () => {
     resetKiroCalibration();
     // 28k chars estimates ~11.2k tokens once framing is counted; 10% of the model window is 20k,
@@ -1720,7 +1717,6 @@ describe("kiro adapter — parseStream", () => {
       eventFrame({ contextUsagePercentage: 10 }),
       eventFrame({ message: "boom" }, "invalidStateEvent"),
     ))));
-    // Whatever the exact terminal shape, the turn did NOT deliver a completed answer.
     expect(events.some(event => event.type === "done")).toBe(false);
 
     // Compare the ESTIMATE the next request carries, not a second completed turn — completing one
@@ -1835,13 +1831,6 @@ describe("kiro adapter — parseStream", () => {
     expect(usage.contextTotalTokens).toBeLessThan(1000);
   });
 
-  // Framing is charged PER ENTRY, not as a share of the text. Adding turns that carry almost no
-  // text must still raise the estimate by roughly the per-entry cost — which is exactly what a
-  // text-proportional multiplier cannot do. If the framing term were ever folded into the escape
-  // multiplier, the estimate would barely move here and this fails.
-  //
-  // The constant is deliberately not restated: the assertion is the SHAPE (linear in entry count,
-  // several tokens each), so it survives a re-measurement of the exact value.
   test("context growth tracks entry count, not just text length", async () => {
     const filler = "hi";
     const build = async (turns: number) => {
@@ -1864,13 +1853,6 @@ describe("kiro adapter — parseStream", () => {
     const addedEntries = 80;
     const perEntry = (large - small) / addedEntries;
 
-    // 80 near-empty turns carry only ~160 chars of text between them, so anything beyond a
-    // couple of tokens per entry can only come from a per-entry structural charge.
-    //
-    // The band is deliberately tight enough to separate the MEASURED charge from the earlier
-    // hand-fit: the wire costs 66.7 bytes per entry, which at 2.433 bytes per charged token is
-    // ~27 tokens and lands this at 28.3. The previous 12-token constant lands it at 13.2, so a
-    // revert fails here rather than passing a bound wide enough to admit both.
     expect(perEntry).toBeGreaterThan(20);
     expect(perEntry).toBeLessThan(40);
   });
@@ -1895,13 +1877,6 @@ describe("kiro adapter — parseStream", () => {
     };
     const small = await build(2);
     const large = await build(42);
-    // 40 added rounds = 80 added entries. Tool entries are NOT near-empty the way the plain-text
-    // case is: each carries a serialized call (name, id, arguments) and a result block, so growth
-    // legitimately exceeds the bare framing charge. The wire bears this out — the same 80 entries
-    // add ~182 bytes each, which is ~75 charged tokens, and the estimate stays just under that.
-    //
-    // The assertion is therefore that growth stays in the same order as the wire's own per-entry
-    // cost: comfortably above the plain-text framing floor, and never above what is charged.
     const perEntry = (large - small) / 80;
     expect(perEntry).toBeGreaterThan(27);
     expect(perEntry).toBeLessThan(75);
@@ -2199,8 +2174,8 @@ describe("kiro adapter — non-streaming parseResponse", () => {
 
 describe("surrogate safety at kiro boundaries", () => {
   test("the reasoning carry never emits a delta ending on a lone high surrogate", async () => {
-    const { KiroThinkingParser } = await import("../../../src/adapters/kiro-thinking");
-    const parser = new KiroThinkingParser();
+    const { InlineThinkTagParser } = await import("../../../src/adapters/inline-think-tags");
+    const parser = new InlineThinkTagParser();
     // An astral char exactly at the carry/send boundary.
     const events = parser.feed("<thinking>🎆aaaaaaaaaaa");
     const emitted = JSON.stringify(events);

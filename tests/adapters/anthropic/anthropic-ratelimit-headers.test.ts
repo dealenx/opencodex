@@ -1,3 +1,4 @@
+import { rotateAnthropicAccountOn429 } from "../../helpers/anthropic-shared-quota";
 /** Anthropic response observations must preserve account usage and probe semantics. */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -8,7 +9,6 @@ import {
   clearAnthropicAccountPoolState,
   forgetAnthropicFailoverQuorum,
   getAnthropicAccountHealthSnapshot,
-  rotateAnthropicAccountOn429,
   resetAnthropicRoutingForManualSelection,
   resolveAnthropicAccountForSession,
 } from "../../../src/oauth/anthropic-routing";
@@ -26,8 +26,9 @@ import {
   sweepExpiredProviderAccountQuotaRows,
 } from "../../../src/providers/quota";
 import { getAccountSet, saveCredential, setActiveAccount } from "../../../src/oauth/store";
-import { clearPoolRotationState } from "../../../src/codex/pool-rotation";
+import { clearPoolRotationState } from "../../../src/oauth/pool-kernel";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
+import { settleAccountQuotaPersistForTests } from "../../../src/providers/account-quota-disk";
 import type { OcxConfig } from "../../../src/types";
 
 const originalHome = process.env.OPENCODEX_HOME;
@@ -170,8 +171,7 @@ describe("Anthropic cooldown honours the stated window", () => {
     });
     rotateAnthropicAccountOn429(poolEnabled(), ids[0]!, null, null, start, healthy);
     const health = getAnthropicAccountHealthSnapshot(ids[0]!, start);
-    expect(health?.cooldownUntil).toBe(start + 60_000);
-    expect(health?.cooldownSource).toBe("default");
+    expect(health).toBeNull();
   });
 
   test("both windows rejected cools until the LAST one reopens", async () => {
@@ -294,7 +294,6 @@ describe("Anthropic rate-limit headers feed the routing cache", () => {
       "anthropic-ratelimit-unified-5h-utilization": "0.25",
     }), 0);
     recordAnthropicAccountQuotaFromHeaders(ids[0]!, new Headers({ "content-type": "application/json" }), 0);
-    // A response that says nothing about quota is not evidence that the quota is gone.
     expect(getCachedProviderAccountQuota("anthropic", ids[0]!)?.fiveHourPercent).toBe(25);
   });
 
@@ -417,7 +416,7 @@ describe("Anthropic observation and probe clocks", () => {
       const saved = { fiveHourPercent: 41, customWindows: [{ label: "Opus", percent: 63 }], updatedAt };
       writeFileSync(join(home, "provider-account-quota-cache.json"), JSON.stringify({
         version: 1,
-        rows: { [`anthropic\u0000${id}`]: saved, "kiro\u0000other": { monthlyPercent: 17, updatedAt } },
+        rows: { [`anthropic\u0000${id}`]: saved, "zai\u0000other": { monthlyPercent: 17, updatedAt } },
       }));
       clearAccountQuotaCache();
       // Cover both dashboard-first and response-first hydration after restart.
@@ -427,7 +426,7 @@ describe("Anthropic observation and probe clocks", () => {
       const [row] = await fetchProviderAccountQuotas("anthropic");
       expect(calls).toBe(1);
       expect(row?.quota).toMatchObject({ fiveHourPercent: observeAfterRestart ? 52 : 41, customWindows: saved.customWindows });
-      expect(getCachedProviderAccountQuota("kiro", "other")?.monthlyPercent).toBe(17);
+      expect(getCachedProviderAccountQuota("zai", "other")?.monthlyPercent).toBe(17);
       expect(row?.unavailable).toBe(true);
     });
   }
@@ -668,7 +667,7 @@ describe("Anthropic known-reset expiry", () => {
     const [id] = await seed(1);
     const quota = { customWindows: [{ label: "Opus", percent: 100, resetAt: start + 60_000 }], updatedAt: start };
     setCachedProviderAccountQuotaForTests("anthropic", id!, quota);
-    setCachedProviderAccountQuotaForTests("kiro", "untouched", quota);
+    setCachedProviderAccountQuotaForTests("zai", "untouched", quota);
     const candidate = { provider: "anthropic", model: "claude-opus-4-6", accountRef: id! };
     now += 59_999;
     expect(getCachedProviderAccountQuota("anthropic", id!)).toEqual(quota);
@@ -679,7 +678,7 @@ describe("Anthropic known-reset expiry", () => {
     const [row] = await fetchProviderAccountQuotas("anthropic");
     expect(row?.quota).toBeNull();
     expect(row?.unavailable).toBeUndefined();
-    expect(getCachedProviderAccountQuota("kiro", "untouched")).toBe(quota);
+    expect(getCachedProviderAccountQuota("zai", "untouched")).toBe(quota);
   });
 
   test("expired Opus evidence stops suppressing an otherwise healthy manual selection", async () => {
@@ -758,7 +757,7 @@ describe("Anthropic known-reset expiry", () => {
       const [id] = await seed(1);
       writeFileSync(join(home, "provider-account-quota-cache.json"), JSON.stringify({ version: 1, rows: {
         [`anthropic\u0000${id}`]: { customWindows: malformed, updatedAt: now },
-        "kiro\u0000untouched": { monthlyPercent: 17, updatedAt: now },
+        "zai\u0000untouched": { monthlyPercent: 17, updatedAt: now },
       } }));
       clearAccountQuotaCache();
       let calls = 0;
@@ -767,7 +766,7 @@ describe("Anthropic known-reset expiry", () => {
       expect(calls).toBe(1);
       expect(row?.quota).toBeNull();
       expect(row?.unavailable).toBe(true);
-      expect(getCachedProviderAccountQuota("kiro", "untouched")).toEqual({ monthlyPercent: 17, updatedAt: now });
+      expect(getCachedProviderAccountQuota("zai", "untouched")).toEqual({ monthlyPercent: 17, updatedAt: now });
     });
   }
 
@@ -802,7 +801,7 @@ describe("Anthropic known-reset expiry", () => {
     const [id] = await seed(1);
     const saved = { weeklyPercent: 100, weeklyResetAt: start + 60_000, updatedAt: start };
     setCachedProviderAccountQuotaForTests("anthropic", id!, saved);
-    setCachedProviderAccountQuotaForTests("kiro", "untouched", saved);
+    setCachedProviderAccountQuotaForTests("zai", "untouched", saved);
     let flush!: () => void;
     const timer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void) => {
       flush = callback;
@@ -811,8 +810,11 @@ describe("Anthropic known-reset expiry", () => {
     try { observe(id!); } finally { timer.mockRestore(); }
     now += 60_000;
     flush();
+    await settleAccountQuotaPersistForTests();
     const disk = JSON.parse(readFileSync(join(home, "provider-account-quota-cache.json"), "utf8"));
-    expect(disk.rows[`anthropic\u0000${id}`]).toEqual({ fiveHourPercent: 41, updatedAt: start });
-    expect(disk.rows["kiro\u0000untouched"]).toEqual(saved);
+    const key = `anthropic\u0000${id}`;
+    expect(disk.rows[key]).toEqual({ fiveHourPercent: 41, updatedAt: start });
+    expect(disk.anthropicCredentialKeys).toEqual({ [key]: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(disk.rows["zai\u0000untouched"]).toEqual(saved);
   });
 });

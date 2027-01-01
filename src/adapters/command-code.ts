@@ -1,3 +1,4 @@
+import { clientFacingModelLabel, clientFacingModelText, type ClientFacingModelLabel } from "../lib/error-destination";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
@@ -7,12 +8,32 @@ import { isAllowedToolChoice, namespacedToolName, resolveToolChoiceWireName, too
 import type { AdapterFetchContext, AdapterRequest, ProviderAdapter } from "./base";
 import type { TranslatorBudget } from "../lib/translator-budget";
 import { readBoundedResponseBody } from "../lib/bounded-body";
+import { clearableDeadline } from "../lib/abort";
 import { debugDroppedFrame } from "../lib/debug";
-import { configuredReasoningEfforts } from "../reasoning-effort";
+import { configuredReasoningEfforts, modelRecordValue } from "../reasoning-effort";
+import { COMMAND_CODE_GENERATE_PATH, commandCodeClientHeaders } from "../providers/command-code-client";
 import { commandCodeReasoningEfforts, refreshCommandCodeReasoningEfforts } from "../providers/command-code-efforts";
 import { identifyRoutedModel } from "./identity";
 import { buildNonOpenAIToolCatalogNudgeForTools } from "./tool-catalog-nudge";
+import { createAnthropicInputSchemaNormalizer } from "./anthropic-input-schema";
 import { parseDataUrl } from "./image";
+import { createAdapterPhysicalSend } from "./physical-send";
+import { hasExplicitClientReplayVeto, replayRefusalProviderErrorVerdict, SendBudgetExhaustedError, UPSTREAM_RESPONSE_REFUSED_CODE } from "../lib/upstream-retry";
+import {
+  isVerifiedModelNotInPlanResponse,
+  markVerifiedModelNotInPlanResponse,
+  MODEL_NOT_IN_PLAN_CODE,
+  MODEL_NOT_IN_PLAN_REFUSAL_MARKER,
+} from "../lib/errors";
+import { CommandCodeToolTextFilter, type CommandCodeDeclaredTool, type CommandCodeDeclaredTools } from "./command-code-tool-text";
+import { EMPTY_COMMAND_CODE_PROJECT_CONTEXT, loadCommandCodeProjectContext } from "./command-code-project-context";
+
+// Text-call recovery matches markup against the schema the model was shown, so a root-composed tool keeps
+// the top-level `properties` its markup names.
+function recoverySchema(normalized: Record<string, unknown>): Record<string, unknown> {
+  const { $defs: _defs, definitions: _definitions, ...schema } = normalized;
+  return schema;
+}
 
 // Retain the short ids emitted by the first local integration. New requests use the live catalog's
 // provider-native IDs directly; this map is compatibility-only and is not a model fallback list.
@@ -30,7 +51,7 @@ function canonicalCommandCodeModelId(modelId: string): string {
 /** Flatten tool-result content for the text-only wire output, keeping an `[image]` marker per image part in content order. */
 function toolResultText(content: string | OcxContentPart[]): string {
   if (typeof content === "string") return content;
-  return content.map(part => (part.type === "text" ? part.text : "[image]")).join("");
+  return content.map(part => (part.type === "text" || part.type === "document" ? part.text : "[image]")).join("");
 }
 
 /** Best-effort media type from a remote https URL extension, e.g. image/png. */
@@ -43,39 +64,22 @@ function mediaTypeFromUrl(url: string): string | undefined {
   return known[ext];
 }
 
-/** Wire image part: `{ type, image, mediaType? }` per the /alpha/generate ModelMessage schema. */
+/** Wire image part: `{ type, image, mediaType? }` per the /v1/generate ModelMessage schema. */
 function wireImagePart(imageUrl: string): Record<string, unknown> {
   const parsed = parseDataUrl(imageUrl);
   const mediaType = parsed?.mediaType ?? mediaTypeFromUrl(imageUrl);
   return { type: "image", image: imageUrl, ...(mediaType ? { mediaType } : {}) };
 }
 
-/**
- * The /alpha/generate wire pairs every assistant `tool-call` with a following `tool` message
- * whose `tool-result.toolCallId` matches it. Codex history is not guaranteed to carry that
- * pairing (interrupted turns, compacted threads, and multi-step tool rounds all can leave an
- * assistant call with no recorded result), and the upstream rejects an unpaired call with
- * `Tool result is missing for tool call <id>`, which currently surfaces as a generic 502
- * (#1383). This builder keeps the pairing invariant:
- *
- * - a `toolResult` that matches a declared assistant call emits the native `tool-result`;
- * - a `toolResult` with no matching declared call degrades to a user carrier so the model
- *   still sees the outcome without a 400-prone standalone `tool` message;
- * - every declared assistant call that never received a result gets an explicit error
- *   `tool-result`, so the upstream never sees an unpaired call.
- */
+// The /v1/generate wire pairs every assistant `tool-call` with a following `tool` message whose
+// `tool-result.toolCallId` matches it.
 function wireMessages(messages: OcxMessage[]): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
   const pendingCalls: Array<{ id: string; name: string }> = [];
-  // Image parts returned by a tool cannot live inside the text-only `tool-result` wire
-  // output. They ride a follow-up user message, but that user message must not break the
-  // adjacency of the assistant turn's tool results, so carriers are buffered and flushed
-  // only after every declared call has its native or synthesized result.
+  // Image parts returned by a tool cannot live inside the text-only `tool-result` wire output.
   const pendingImageCarriers: Array<Record<string, unknown>> = [];
-  // The /alpha/generate wire requires every assistant tool-call to be closed by a matching
-  // `tool-result` immediately after the declaring assistant message. Close any declared call
-  // that never received a result before a non-toolResult message moves the turn forward, so a
-  // synthesized `tool` message never lands after a user message or a new assistant turn.
+  // The /v1/generate wire requires every assistant tool-call to be closed by a matching `tool-result`
+  // immediately after the declaring assistant message.
   const closePendingCalls = (): void => {
     for (const call of pendingCalls) {
       out.push({ role: "tool", content: [{
@@ -147,6 +151,7 @@ function wireMessages(messages: OcxMessage[]): Array<Record<string, unknown>> {
     else for (const part of message.content) {
       if (part.type === "text") content.push({ type: "text", text: part.text });
       else if (part.type === "image") content.push(wireImagePart(part.imageUrl));
+      else if (part.type === "document") content.push({ type: "text", text: part.text });
       else content.push({ type: "text", text: "[video]" });
     }
     out.push({ role: "user", content });
@@ -163,7 +168,7 @@ function visibleTools(parsed: OcxParsedRequest): OcxTool[] {
     return tools.filter(toolChoiceToolPredicate(choice, tools));
   }
   if (choice && typeof choice !== "string") {
-    const selected = resolveToolChoiceWireName(tools, choice.name);
+    const selected = resolveToolChoiceWireName(tools, choice.name, choice);
     return tools.filter(tool => namespacedToolName(tool.namespace, tool.name) === selected);
   }
   return tools;
@@ -177,18 +182,24 @@ function toolChoiceInstruction(parsed: OcxParsedRequest): string | undefined {
   if (choice && typeof choice !== "string" && !isAllowedToolChoice(choice)) {
     // Resolve the forced name (bare, namespace__name, or namespace.name) to the advertised
     // wire name so the instruction names a tool that is actually in the catalog.
-    const wireName = resolveToolChoiceWireName(parsed.context.tools, choice.name);
+    const wireName = resolveToolChoiceWireName(parsed.context.tools, choice.name, choice);
     return `Tool choice is required for this turn. Call the advertised tool named ${wireName} before answering.`;
   }
   return undefined;
 }
 
-function wireTools(tools: OcxTool[]): Array<Record<string, unknown>> {
-  return tools.map(tool => ({
-    name: namespacedToolName(tool.namespace, tool.name),
-    description: tool.description,
-    input_schema: tool.parameters,
-  }));
+function prepareTools(tools: OcxTool[]) {
+  const declared = new Map<string, CommandCodeDeclaredTool>();
+  const normalizeInputSchema = createAnthropicInputSchemaNormalizer();
+  const wire = tools.map(tool => {
+    const name = namespacedToolName(tool.namespace, tool.name);
+    const schema = normalizeInputSchema(tool.parameters);
+    declared.set(name, tool.freeform === true
+      ? { freeform: true, schema: tool.parameters }
+      : { freeform: false, schema: recoverySchema(schema), declaredSchema: tool.parameters });
+    return { name, description: tool.description, input_schema: schema };
+  });
+  return { wire, declared };
 }
 
 function currentWorkingDirectory(): string | undefined {
@@ -206,7 +217,7 @@ const MAX_GIT_STATUS_LENGTH = 2048;
 /** Keep collected workspace/git metadata fresh for this long (ms) so repeated requests reuse it. */
 const WORKSPACE_METADATA_TTL_MS = 30_000;
 /** Hard cap on cached workspace metadata entries to prevent unbounded growth across distinct cwds. */
-export const MAX_WORKSPACE_METADATA_ENTRIES = 128;
+const MAX_WORKSPACE_METADATA_ENTRIES = 128;
 
 /** Derive a bounded project slug from the working directory for the `x-project-slug` header. */
 function projectSlug(cwd: string): string {
@@ -242,13 +253,10 @@ interface GitWorkspaceInfo {
   recentCommits: string[];
 }
 
-export const workspaceMetadataCache = new Map<string, { collectedAt: number; value: GitWorkspaceInfo }>();
+const workspaceMetadataCache = new Map<string, { collectedAt: number; value: GitWorkspaceInfo }>();
 
-/**
- * Evict expired entries first, then the oldest live entry if at capacity.
- * Called before inserting a new key so the cache never exceeds the cap.
- */
-export function pruneWorkspaceMetadataCache(now: number): void {
+/** Evict expired entries first, then the oldest live entry if at capacity. */
+function pruneWorkspaceMetadataCache(now: number): void {
   // Pass 1: remove expired entries.
   for (const [key, entry] of workspaceMetadataCache) {
     if (now - entry.collectedAt >= WORKSPACE_METADATA_TTL_MS) {
@@ -349,55 +357,89 @@ function usage(value: unknown): OcxUsage | undefined {
   };
 }
 
-function eventError(value: unknown): string {
-  if (typeof value === "string" && value) return value;
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    const message = (value as Record<string, unknown>).message;
-    if (typeof message === "string" && message) return message;
-  }
-  return "Command Code stream error";
+function replayFields(response: Response, event?: Record<string, unknown>) {
+  const { refusalCode, explicitVeto } = replayRefusalProviderErrorVerdict(event);
+  const veto = explicitVeto || hasExplicitClientReplayVeto(response) || refusalCode === UPSTREAM_RESPONSE_REFUSED_CODE;
+  return { ...(refusalCode && { code: refusalCode }), ...(veto && { retryable: false }) };
 }
 
-/**
- * True when the upstream rejected a tool-result continuation because an assistant tool call
- * had no matching result (`Tool result is missing for tool call <id>`). The proxy now keeps
- * that pairing invariant before sending, so this error is a distinct provider-side
- * validation failure rather than a generic stream fault; classify it as such for the
- * dashboard/logs instead of a plain upstream 502.
- */
-function isMissingToolResultError(value: unknown): boolean {
-  const text = eventError(value).toLowerCase();
-  return text.includes("tool result is missing") || text.includes("tool_result is missing");
+function commandCodeStreamError(response: Response, event: Record<string, unknown>): AdapterEvent {
+  const error = event.error && typeof event.error === "object" ? event.error as Record<string, unknown> : undefined;
+  const detail = typeof event.error === "string" ? event.error : error?.message;
+  const message = typeof detail === "string" && detail ? detail : "Command Code stream error";
+  const missing = error?.code === "missing_tool_result" || /tool[ _]result is missing/i.test(message);
+  return {
+    type: "error", message, status: 502,
+    ...(missing && { errorType: "upstream_error", code: "missing_tool_result" }),
+    ...replayFields(response, event),
+  };
+}
+
+function finishReason(value: unknown): string | undefined {
+  return typeof value === "string" ? value.trim() || undefined : undefined;
+}
+
+function isToolCallFinishReason(reason: string | undefined): boolean {
+  return reason === "tool_calls" || reason === "tool-calls" || reason === "tool_use";
+}
+
+/** Deliver the queue's ordered events while keeping native and restored call bytes charged until yielded. */
+async function* emitOrderedToolEvents(events: AdapterEvent[], budget: TranslatorBudget): AsyncGenerator<AdapterEvent> {
+  for (let index = 0; index < events.length; index++) {
+    const event = events[index]!;
+    if (event.type !== "tool_call_start") { yield event; continue; }
+    const delta = events[index + 1];
+    const end = events[index + 2];
+    if (delta?.type !== "tool_call_delta" || end?.type !== "tool_call_end") {
+      throw new Error("Command Code ordered tool call is incomplete");
+    }
+    yield event;
+    budget.openCall(event.id);
+    try {
+      budget.reserveTransient(new TextEncoder().encode(delta.arguments).byteLength,
+        { kind: "tool_args", callId: event.id }).commitRetained();
+      yield delta;
+      yield end;
+    } finally {
+      budget.closeCall(event.id);
+    }
+    index += 2;
+  }
 }
 
 async function*ndjson(response: Response, budget: TranslatorBudget): AsyncGenerator<Record<string, unknown>> {
-  if (!response.body) throw new Error("Command Code response body missing");
+  if (!response.body) return;
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let buffer = "";
   let bufferBytes = 0;
+  // One live buffer owns one charge; resizing must not reserve old + replacement together.
+  const resizeBuffer = (nextBytes: number) => {
+    if (nextBytes > bufferBytes) {
+      budget.reserveTransient(nextBytes - bufferBytes, { kind: "live_transient" }).commitRetained();
+    } else {
+      budget.releaseRetained(bufferBytes - nextBytes, { kind: "live_transient" });
+    }
+    bufferBytes = nextBytes;
+  };
   try {
     for (;;) {
       const { value, done } = await reader.read();
-      const next = buffer + decoder.decode(value, { stream: !done });
-      const nextBytes = encoder.encode(next).byteLength;
-      const reservation = budget.reserveTransient(nextBytes, { kind: "live_transient" });
-      buffer = next;
-      reservation.commitRetained();
-      budget.releaseRetained(bufferBytes, { kind: "live_transient" });
-      bufferBytes = nextBytes;
-      let newline = buffer.indexOf("\n");
+      const decoded = decoder.decode(value, { stream: !done });
+      // TextDecoder emits complete code points, so fragment UTF-8 sizes are additive.
+      const nextBytes = bufferBytes + encoder.encode(decoded).byteLength;
+      resizeBuffer(nextBytes);
+      buffer += decoded;
+      // The retained suffix has no newline; only new text can complete a record.
+      const hasNewline = decoded.includes("\n");
+      let newline = hasNewline ? buffer.indexOf("\n") : -1;
       while (newline >= 0) {
         const line = buffer.slice(0, newline).trim(); buffer = buffer.slice(newline + 1);
         if (line) yield* decodeEventLine(line);
         newline = buffer.indexOf("\n");
       }
-      const residualBytes = encoder.encode(buffer).byteLength;
-      const residualReservation = budget.reserveTransient(residualBytes, { kind: "live_transient" });
-      residualReservation.commitRetained();
-      budget.releaseRetained(bufferBytes, { kind: "live_transient" });
-      bufferBytes = residualBytes;
+      if (hasNewline) resizeBuffer(encoder.encode(buffer).byteLength);
       if (done) break;
     }
     const final = buffer.trim();
@@ -409,26 +451,7 @@ async function*ndjson(response: Response, budget: TranslatorBudget): AsyncGenera
   }
 }
 
-/**
- * Yield one NDJSON line as an event record, or nothing.
- *
- * `JSON.parse("null")` returns `null` instead of throwing, so the `try/catch` around the parse
- * cannot see it and the `event.type` read in parseStream crashed the turn — the #1219 defect, on
- * the one streaming transport the #1240 audit did not cover because it is NDJSON rather than SSE.
- *
- * A frame that does not parse to a record is padding, not an event: drop it and continue exactly
- * as an unparseable line is already dropped, so a stream whose only frames are junk ends in the
- * same single terminal `done` as an empty body. Skipping is what preserves an answer whose deltas
- * have already arrived — the observed #1219 case is `null` padding BETWEEN content deltas, where
- * terminating would discard a complete response (#1240).
- *
- * Note this deliberately makes a junk-only stream a quiet `[done]` where it previously threw. That
- * throw was an unguarded type assumption, not a designed failure signal, and `[done]` is already
- * what an empty body, a blank-line-only body and an unparseable-only body all produce here. The
- * broader question — whether this adapter should report *any* no-valid-event stream as a failure
- * rather than an empty success — is pre-existing, applies to all four of those inputs equally, and
- * is deliberately not decided by this change.
- */
+/** Yield one NDJSON line as an event record, or nothing. */
 function* decodeEventLine(line: string): Generator<Record<string, unknown>> {
   let parsed: unknown;
   try {
@@ -453,6 +476,35 @@ function isReasoningEffortRejection(status: number, payload: string): boolean {
   return (status === 400 || status === 422) && /reasoning[_ -]?effort|unsupported effort|invalid effort/i.test(payload);
 }
 
+/** Command Code reports exhausted credits as BAD_REQUEST; normalize only that refusal
+ * so every caller can reuse the existing OAuth quota rotation and send budget. Key and
+ * forward rows keep the 400: a canonical key row has a same-key 429 retry ladder
+ * (`rateLimitRetryPolicyFor`) that would replay a credential whose credits are gone. */
+async function normalizeCommandCodeCreditRefusal(
+  response: Response, oauth: boolean, signal?: AbortSignal,
+): Promise<Response> {
+  if (!oauth || response.status !== 400) return response;
+  try {
+    const observed = await readBoundedResponseBody(response.clone(), {
+      signal,
+      maxBytes: 8 * 1024,
+      fatalUtf8: true,
+    });
+    if (!observed.displaySafe) return response;
+    const payload = JSON.parse(observed.text);
+    if (payload?.success !== false || payload.error?.code !== "BAD_REQUEST"
+      || typeof payload.error?.message !== "string"
+      || !payload.error.message.startsWith("You have insufficient credits to make this request.")) return response;
+    const headers = new Headers(response.headers);
+    headers.set("x-opencodex-upstream-status", "400");
+    headers.set("x-opencodex-refusal", "insufficient-credits");
+    return new Response(response.body, { status: 429, statusText: "Too Many Requests", headers });
+  } catch (error) {
+    if (signal?.aborted && error === signal.reason) throw error;
+    return response;
+  }
+}
+
 function requestWithoutReasoningEffort(request: AdapterRequest): AdapterRequest | undefined {
   try {
     const body = JSON.parse(request.body) as { params?: Record<string, unknown> };
@@ -464,21 +516,141 @@ function requestWithoutReasoningEffort(request: AdapterRequest): AdapterRequest 
   }
 }
 
+/** The upstream's plan refusal prefix; `MODEL_NOT_IN_PLAN_OTHER` and later mentions do not count. */
+const COMMAND_CODE_PLAN_REFUSAL = /^MODEL_NOT_IN_PLAN(?::|$)/;
+/** Fixed client copy for a plan refusal. */
+function commandCodePlanRefusalMessage(model: ClientFacingModelLabel): string {
+  return `Command Code refused ${clientFacingModelText(model)}: this account's plan does not include it (MODEL_NOT_IN_PLAN). `
+    + "Choose a model the plan includes or change the Command Code plan; retrying this request will not succeed.";
+}
+
+// Command Code refuses a model the account's plan excludes with HTTP 403 and `MODEL_NOT_IN_PLAN: ...`.
+// Codex reconnects on every 403 through its whole retry budget, and a combo reads a 403 as a
+// provider-wide credential verdict.
+async function normalizeCommandCodePlanRefusal(
+  response: Response, modelId: string | undefined, signal?: AbortSignal,
+): Promise<Response> {
+  if (response.status !== 403) return response;
+  try {
+    const observed = await readBoundedResponseBody(response.clone(), {
+      signal,
+      maxBytes: 8 * 1024,
+      fatalUtf8: true,
+    });
+    if (!observed.displaySafe || observed.truncated) return response;
+    const payload = JSON.parse(observed.text);
+    if (payload?.success !== false || payload.error?.code !== "FORBIDDEN"
+      || typeof payload.error?.message !== "string"
+      || !COMMAND_CODE_PLAN_REFUSAL.test(payload.error.message)) return response;
+    try { void response.body?.cancel().catch(() => {}); } catch { /* already closed */ }
+    const headers = new Headers({ "Content-Type": "application/json" });
+    headers.set("x-opencodex-upstream-status", "403");
+    headers.set("x-opencodex-refusal", MODEL_NOT_IN_PLAN_REFUSAL_MARKER);
+    const refusal = new Response(JSON.stringify({ error: {
+      type: "invalid_request_error", code: MODEL_NOT_IN_PLAN_CODE, message: commandCodePlanRefusalMessage(clientFacingModelLabel(undefined)),
+    } }), { status: 400, statusText: "Bad Request", headers });
+    // Identity is the provenance dispatch, combo and policy fallback check; the header is diagnostic.
+    markVerifiedModelNotInPlanResponse(refusal);
+    return refusal;
+  } catch (error) {
+    if (signal?.aborted && error === signal.reason) throw error;
+    return response;
+  }
+}
+
+const COMMAND_CODE_UPGRADE_REFUSAL_MARKER = "upgrade-required";
+// Strict SemVer core + standard release-channel prereleases only (no leading zeros,
+// no empty identifiers, and no arbitrary prose tags that could steer downstream
+// rate-limit/retry classifiers).
+const COMMAND_CODE_SEMVER_PATTERN = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:alpha|beta|rc|canary|dev|nightly|preview)(?:\.(?:0|[1-9]\d*))*)?$/i;
+const verifiedUpgradeRefusals = new WeakSet<Response>();
+
+function commandCodeUpgradeRefusalMessage(minVersion: string | undefined): string {
+  return minVersion
+    ? `Command Code refused this request because the configured CLI version header is below its minimum required version (${minVersion}). `
+      + `Update OpenCodex or set commandCodeVersion to ${minVersion} or later; retrying this request will not succeed.`
+    : "Command Code refused this request because the configured CLI version header is below its minimum required version. "
+      + "Update OpenCodex or set commandCodeVersion to a newer CLI version; retrying this request will not succeed.";
+}
+
+// Command Code refuses an outdated `x-command-code-version` header with HTTP 403 and `{ success: false,
+// error: { code: "upgrade_required", minVersion?: "..." } }`.
+async function normalizeCommandCodeUpgradeRefusal(
+  response: Response, signal?: AbortSignal,
+): Promise<Response> {
+  if (response.status !== 403) return response;
+  try {
+    const observed = await readBoundedResponseBody(response.clone(), {
+      signal,
+      maxBytes: 8 * 1024,
+      fatalUtf8: true,
+    });
+    if (!observed.displaySafe || observed.truncated) return response;
+    const payload = JSON.parse(observed.text);
+    if (payload?.success !== false || payload.error?.code !== "upgrade_required") return response;
+    const rawMin = typeof payload.error?.minVersion === "string" ? payload.error.minVersion.trim() : undefined;
+    const minVersion = rawMin && rawMin.length <= 32 && COMMAND_CODE_SEMVER_PATTERN.test(rawMin)
+      ? rawMin : undefined;
+    try { void response.body?.cancel().catch(() => {}); } catch { /* already closed */ }
+    const headers = new Headers({ "Content-Type": "application/json" });
+    headers.set("x-opencodex-upstream-status", "403");
+    headers.set("x-opencodex-refusal", COMMAND_CODE_UPGRADE_REFUSAL_MARKER);
+    const refusal = new Response(JSON.stringify({
+      error: {
+        type: "invalid_request_error",
+        message: commandCodeUpgradeRefusalMessage(minVersion),
+      },
+    }), { status: 400, statusText: "Bad Request", headers });
+    verifiedUpgradeRefusals.add(refusal);
+    return refusal;
+  } catch (error) {
+    if (signal?.aborted && error === signal.reason) throw error;
+    return response;
+  }
+}
+
+/** Command Code refusal rewrites, in the order every send applies them. */
+async function normalizeCommandCodeRefusal(
+  response: Response, oauth: boolean, modelId: string | undefined, signal?: AbortSignal,
+): Promise<Response> {
+  const afterCredit = await normalizeCommandCodeCreditRefusal(response, oauth, signal);
+  const afterPlan = await normalizeCommandCodePlanRefusal(afterCredit, modelId, signal);
+  return normalizeCommandCodeUpgradeRefusal(afterPlan, signal);
+}
+
+function requestModelId(request: AdapterRequest): string | undefined {
+  try {
+    const model = (JSON.parse(request.body) as { params?: { model?: unknown } }).params?.model;
+    return typeof model === "string" ? model : undefined;
+  } catch { return undefined; }
+}
+
 async function fetchCommandCode(request: AdapterRequest, ctx: AdapterFetchContext | undefined, executor: typeof globalThis.fetch): Promise<Response> {
-  const timeout = new AbortController();
-  const timer = setTimeout(() => timeout.abort(new DOMException("Timeout elapsed", "TimeoutError")), ctx?.timeoutMs ?? 200_000);
-  const callerSignal = ctx?.abortSignal ?? new AbortController().signal;
+  const deadline = clearableDeadline(ctx?.timeoutMs ?? 200_000, ctx?.abortSignal);
   try {
     return await executor(request.url, {
       method: request.method,
       headers: request.headers,
       body: request.body,
       redirect: "manual",
-      signal: AbortSignal.any([callerSignal, timeout.signal]),
+      signal: deadline.signal,
     });
   } finally {
-    clearTimeout(timer);
+    deadline.clear();
   }
+}
+
+/** Has the operator declared their own ladders authoritative for this provider? */
+function operatorChoseCommandCodeLadder(provider: OcxProviderConfig, canonicalId: string): boolean {
+  if (provider.modelReasoningEffortsAuthoritative !== true) return false;
+  return modelRecordValue(provider.modelReasoningEfforts, canonicalId) !== undefined;
+}
+
+function commandCodeEffortLadder(provider: OcxProviderConfig, canonicalId: string): readonly string[] | undefined {
+  if (operatorChoseCommandCodeLadder(provider, canonicalId)) {
+    return configuredReasoningEfforts(provider, canonicalId);
+  }
+  return commandCodeReasoningEfforts(canonicalId, provider.baseUrl) ?? configuredReasoningEfforts(provider, canonicalId);
 }
 
 function supportedCommandCodeEffort(provider: OcxProviderConfig, modelId: string, requested: string | undefined): string | undefined {
@@ -487,7 +659,7 @@ function supportedCommandCodeEffort(provider: OcxProviderConfig, modelId: string
   // Command Code id before the effort lookup, or legacy requests silently lose the
   // reasoning effort because the official table is keyed by the canonical ids.
   const canonicalId = canonicalCommandCodeModelId(modelId);
-  const supported = commandCodeReasoningEfforts(canonicalId) ?? configuredReasoningEfforts(provider, canonicalId);
+  const supported = commandCodeEffortLadder(provider, canonicalId);
   if (!supported) return undefined;
   // Only remap xhigh/ultra→max for models whose official profile documents that
   // aliasing (deepseek v4, glm-5.2). Muse Spark's upstream accepts xhigh as a
@@ -495,23 +667,36 @@ function supportedCommandCodeEffort(provider: OcxProviderConfig, modelId: string
   let wire = requested;
   const lower = canonicalId.toLowerCase();
   const needsAlias =
-    lower === "deepseek/deepseek-v4-pro" ||
     lower === "deepseek/deepseek-v4-flash" ||
     lower === "zai-org/glm-5.2";
   if (requested === "xhigh" && !supported.includes("xhigh") && supported.includes("max")) {
     wire = "max";
-  } else if (requested === "ultra" && needsAlias && supported.includes("max")) {
+  } else if (requested === "ultra" && needsAlias && !supported.includes("ultra") && supported.includes("max")) {
+    // The xhigh branch above already refuses to alias a rung the ladder advertises; ultra has to match
+    // it.
     wire = "max";
   }
   return (supported as readonly string[]).includes(wire) ? wire : undefined;
 }
 
+const TRUNCATED_STREAM_MESSAGE = "upstream stream ended without a terminal signal — possible truncation";
+
 export function createCommandCodeAdapter(provider: OcxProviderConfig): ProviderAdapter {
   const executor = (provider as OcxProviderConfig & { fetch?: typeof globalThis.fetch }).fetch ?? globalThis.fetch;
+  // Only an OAuth row has sibling accounts for the rewritten 429 to rotate to.
+  const creditRefusalRotates = provider.authMode === "oauth";
+  // The server builds one adapter per routed request and hands parseStream a guarded wrapper
+  // rather than the Response fetchResponse returned, so the stream reads the declared catalog of
+  // the request this instance last built. A parser with no built request restores nothing.
+  let lastDeclaredTools: CommandCodeDeclaredTools | undefined;
+  let restoreMiMoTools = false;
   return {
     name: "command-code",
     async buildRequest(parsed: OcxParsedRequest): Promise<AdapterRequest> {
       if (!provider.apiKey) throw new Error("Command Code credential missing — run ocx login command-code");
+      // Every MiMo generation Command Code serves writes the same <tool_call> grammar, and the
+      // text echo was reported on V2.5 as well as V2.6 (patlux/pi-commandcode-provider#110).
+      restoreMiMoTools = /^xiaomi\/mimo-/i.test(canonicalCommandCodeModelId(parsed.modelId));
       const cwd = currentWorkingDirectory();
       const tools = visibleTools(parsed);
       const toolNudge = buildNonOpenAIToolCatalogNudgeForTools(tools, parsed.options.toolChoice);
@@ -522,16 +707,22 @@ export function createCommandCodeAdapter(provider: OcxProviderConfig): ProviderA
         ...(choiceInstruction ? [choiceInstruction] : []),
       ].join("\n\n"), parsed.modelId);
       const reasoningEffort = supportedCommandCodeEffort(provider, parsed.modelId, parsed.options.reasoning);
+      const projectContext = provider.projectContext === "on"
+        ? await loadCommandCodeProjectContext(cwd)
+        : EMPTY_COMMAND_CODE_PROJECT_CONTEXT;
+      const config = await commandCodeConfig(cwd);
+      const preparedTools = prepareTools(tools);
+      const sessionId = commandCodeSessionId(parsed);
       const body = {
-        config: await commandCodeConfig(cwd), memory: "", taste: null, skills: null,
-        permissionMode: "standard", mode: "agent",
+        config, ...projectContext,
+        permissionMode: "standard", threadId: sessionId, mode: "agent",
         params: {
           model: canonicalCommandCodeModelId(parsed.modelId),
           messages: wireMessages(parsed.context.messages),
-          tools: wireTools(tools),
+          tools: preparedTools.wire,
           system,
           max_tokens: parsed.options.maxOutputTokens ?? provider.defaultMaxOutputTokens ?? 64_000,
-          // The proprietary /alpha/generate endpoint is NDJSON-stream-only; the proxy converts
+          // The proprietary /v1/generate endpoint is NDJSON-stream-only; the proxy converts
           // the buffered/streamed events to the client's requested shape (parsed.stream).
           stream: true,
           ...(parsed.options.temperature !== undefined ? { temperature: parsed.options.temperature } : {}),
@@ -541,24 +732,27 @@ export function createCommandCodeAdapter(provider: OcxProviderConfig): ProviderA
       const headers: Record<string, string> = {
         Authorization: `Bearer ${provider.apiKey}`,
         "Content-Type": "application/json",
-        "User-Agent": "cli",
-        "x-command-code-version": provider.commandCodeVersion ?? "0.52.1",
-        "x-cli-environment": "production",
+        ...commandCodeClientHeaders(provider.commandCodeVersion),
         "x-taste-learning": "false",
-        "x-co-flag": "false",
-        "x-session-id": commandCodeSessionId(parsed),
+        "x-session-id": sessionId,
       };
       if (cwd) headers["x-project-slug"] = projectSlug(cwd);
+      lastDeclaredTools = preparedTools.declared;
       return {
-        url: `${provider.baseUrl.replace(/\/$/, "")}/alpha/generate`, method: "POST",
+        url: `${provider.baseUrl.replace(/\/$/, "")}${COMMAND_CODE_GENERATE_PATH}`, method: "POST",
         headers,
         body: JSON.stringify(body),
         ...(reasoningEffort ? { reasoningLog: { effectiveEffort: reasoningEffort, wireField: "reasoning_effort" as const, wireValue: reasoningEffort } } : {}),
       };
     },
     async fetchResponse(request: AdapterRequest, ctx?: AdapterFetchContext): Promise<Response> {
-      const response = await fetchCommandCode(request, ctx, executor);
-      if (response.ok) return response;
+      const send = createAdapterPhysicalSend(ctx, executor);
+      const modelId = requestModelId(request);
+      const response = await normalizeCommandCodeRefusal(
+        await send({ url: request.url, dispatch: physical => fetchCommandCode(request, ctx, physical) }), creditRefusalRotates, modelId, ctx?.abortSignal,
+      );
+      // Plan and CLI-version refusals are final: no effort downgrade can resolve them.
+      if (response.ok || isVerifiedModelNotInPlanResponse(response) || verifiedUpgradeRefusals.has(response)) return response;
       const currentEffort = (() => {
         try { return (JSON.parse(request.body) as { params?: { reasoning_effort?: unknown } }).params?.reasoning_effort; } catch { return undefined; }
       })();
@@ -570,27 +764,47 @@ export function createCommandCodeAdapter(provider: OcxProviderConfig): ProviderA
         body = observed.text;
       } catch { return response; }
       if (!isReasoningEffortRejection(response.status, body)) return response;
-      const modelId = (() => {
-        try { return (JSON.parse(request.body) as { params?: { model?: unknown } }).params?.model; } catch { return undefined; }
-      })();
       if (typeof modelId !== "string") return response;
-      const refreshed = await refreshCommandCodeReasoningEfforts(modelId, executor);
+      // An operator who wrote this ladder authorized the rung deliberately.
+      if (operatorChoseCommandCodeLadder(provider, canonicalCommandCodeModelId(modelId))) return response;
+      const refreshed = await refreshCommandCodeReasoningEfforts(modelId, executor, currentEffort, provider.baseUrl);
       if (!refreshed || refreshed.includes(currentEffort)) return response;
       const retry = requestWithoutReasoningEffort(request);
       if (!retry) return response;
-      try { void response.body?.cancel(); } catch { /* already closed */ }
-      return fetchCommandCode(retry, ctx, executor);
+      try {
+        return await normalizeCommandCodeRefusal(await send({ url: retry.url, sendClass: "repair", recovery: "reasoning-effort-downgrade",
+          beforeDispatch: () => { try { void response.body?.cancel().catch(() => {}); } catch { /* already closed */ } },
+          dispatch: physical => fetchCommandCode(retry, ctx, physical) }), creditRefusalRotates, modelId, ctx?.abortSignal);
+      } catch (error) {
+        if (error instanceof SendBudgetExhaustedError) return response;
+        throw error;
+      }
     },
     async *parseStream(response: Response, budget: TranslatorBudget): AsyncGenerator<AdapterEvent> {
-      let sawFinish = false;
+      const toolText = new CommandCodeToolTextFilter(budget, lastDeclaredTools);
       for await (const event of ndjson(response, budget)) {
         switch (event.type) {
-          case "text-delta": if (typeof event.text === "string") yield { type: "text_delta", text: event.text }; break;
-          case "reasoning-delta": if (typeof event.text === "string") yield { type: "thinking_delta", thinking: event.text }; break;
+          case "text-start": if (restoreMiMoTools) yield* emitOrderedToolEvents(toolText.textStart(event.id), budget); break;
+          case "text-delta": if (typeof event.text === "string") {
+            if (restoreMiMoTools) yield* emitOrderedToolEvents(toolText.textDelta(event.id, event.text), budget);
+            else yield { type: "text_delta", text: event.text };
+          } break;
+          case "text-end": if (restoreMiMoTools) yield* emitOrderedToolEvents(toolText.textEnd(event.id), budget); break;
+          case "tool-input-start": if (restoreMiMoTools) yield* emitOrderedToolEvents(toolText.toolInputStart(event.id, event.toolName), budget); break;
+          case "reasoning-delta": if (typeof event.text === "string") {
+            const thinking: AdapterEvent = { type: "thinking_delta", thinking: event.text };
+            if (restoreMiMoTools) yield* emitOrderedToolEvents(toolText.enqueueEvent(thinking, event.text), budget);
+            else yield thinking;
+          } break;
           case "tool-call": {
             const id = typeof event.toolCallId === "string" ? event.toolCallId : randomUUID();
             const name = typeof event.toolName === "string" ? event.toolName : "tool";
             const input = event.input ?? event.args ?? {};
+            // MiMo markup the gateway echoed as text for this same call must not reach the client.
+            if (restoreMiMoTools) {
+              yield* emitOrderedToolEvents(toolText.nativeCall(id, name, input), budget);
+              break;
+            }
             const argumentsText = typeof input === "string" ? input : JSON.stringify(input);
             yield { type: "tool_call_start", id, name };
             budget.openCall(id);
@@ -606,50 +820,38 @@ export function createCommandCodeAdapter(provider: OcxProviderConfig): ProviderA
           }
           case "finish-step":
           case "finish": {
-            // Both events are terminal on the current wire; streams commonly carry both, so
-            // only the first one emits the done. finish-step carries `usage`; finish may carry
-            // `totalUsage` (current flows) or `usage`.
-            if (sawFinish) break;
-            sawFinish = true;
             const usageValue = event.totalUsage ?? event.usage;
-            const stopReason = typeof event.rawFinishReason === "string" ? event.rawFinishReason : typeof event.finishReason === "string" ? event.finishReason : undefined;
-            // The AI SDK's `error` finish reason means the generation failed upstream, not that it
-            // stopped. Reporting it as a `done` left the bridge to infer failure from a stop-reason
-            // string, which either read as a clean completion or (once classified) mislabelled an
-            // upstream error as a content filter and rejected it from the replay cache for the
-            // wrong reason.
-            if (stopReason === "error") {
-              // Keep the usage: a failed turn still consumed tokens, and dropping it makes the
-              // turn look free in accounting and reports zeros to the client.
-              yield {
-                type: "error",
-                message: "Command Code upstream ended the turn with finishReason \"error\"",
-                status: 502,
-                errorType: "upstream_error",
-                usage: usage(usageValue),
-              };
-              break;
+            const raw = finishReason(event.rawFinishReason);
+            const reason = finishReason(event.finishReason);
+            const failure = [raw, reason].find(value => value && /^(?:(?:network|connection|upstream)[-_\s]?)?error$/i.test(value));
+            // The SDK defaults to "other" if the provider never sent a finish reason.
+            if (failure || (!raw && reason === "other")) {
+              yield* emitOrderedToolEvents(toolText.releaseAll(), budget);
+              const message = failure ? `Command Code upstream ended the turn with finishReason "${failure}"` : TRUNCATED_STREAM_MESSAGE;
+              yield { type: "error", message, status: 502, errorType: "upstream_error", usage: usage(usageValue), ...replayFields(response, event) };
+              return;
             }
+            let stopReason = raw ?? reason;
+            const restored = (stopReason === "stop" || isToolCallFinishReason(stopReason)) && restoreMiMoTools
+              ? toolText.finish() : { events: toolText.releaseAll(), salvaged: false };
+            yield* emitOrderedToolEvents(restored.events, budget);
+            // Markup restored as a call ends the step on a tool call even when the model's own
+            // finish reason says it stopped, because the call is what it meant to send.
+            if (restored.salvaged && !isToolCallFinishReason(stopReason)) stopReason = "tool_calls";
             yield { type: "done", usage: usage(usageValue), stopReason };
-            break;
+            return;
           }
           case "error": {
-            const message = eventError(event.error);
-            if (isMissingToolResultError(message)) {
-              // Provider-side tool-result validation: the request carried an assistant tool
-              // call the upstream refused to accept. This is not a network/stream stall; the
-              // proxy normally prevents it by pairing every call, so flag it distinctly.
-              yield { type: "error", message, status: 502, errorType: "upstream_error", code: "missing_tool_result" };
-            } else {
-              yield { type: "error", message, status: 502 };
-            }
-            break;
+            yield* emitOrderedToolEvents(toolText.releaseAll(), budget);
+            yield commandCodeStreamError(response, event);
+            return;
           }
+          default:
+            if (restoreMiMoTools) yield* emitOrderedToolEvents(toolText.boundary(), budget);
         }
       }
-      // A stream that ends without a finish event still needs a terminal done so the
-      // server does not wait on an adapter that silently stopped emitting.
-      if (!sawFinish) yield { type: "done", usage: undefined, stopReason: undefined };
+      yield* emitOrderedToolEvents(toolText.releaseAll(), budget);
+      yield { type: "error", message: TRUNCATED_STREAM_MESSAGE, ...replayFields(response) };
     },
     async parseResponse(response: Response, budget: TranslatorBudget): Promise<AdapterEvent[]> {
       const events: AdapterEvent[] = [];

@@ -28,15 +28,18 @@ when a maintainer steps down.
 
 ## Review and merge policy
 
-- Pull requests target `dev`. It is the only integration line, and promotion to
-  `main` happens only from `dev`. The target-branch check accepts `dev` alone.
-- The **`enforce-target`** CI check rejects pull requests whose head
-  ancestry sits on the **`main`** tip while far behind **`dev`**, and rejects
-  empty, thin, or malformed descriptions; PRs whose title or description
-  mentions `gui` must include a screenshot of the UI change in the description.
+- Pull requests target `dev`, the only development and integration line. The
+  target-branch check accepts `dev` alone.
+- The **`enforce-target`** CI check rejects pull requests whose base is not
+  **`dev`** (stacked children excepted), and rejects empty, thin, or malformed
+  descriptions; PRs that change files under `gui/`
+  must include a screenshot of the UI change in the description. Drag the image
+  into the description instead of committing it to the PR branch; command-line
+  uploads use the `pr-assets` branch and a commit-SHA link.
   Contributor PRs (authors without repository push permission) open in draft
   and stay there until a four-box review-readiness checklist in the
-  description is complete: local CI green, branch on the latest `dev` commit,
+  description is complete: required local validation passed with its scope documented,
+  branch on the latest `dev` commit,
   all correct Codex and CodeRabbit findings fixed, and the ready-for-review
   confirmation. When all four boxes are ticked the gate marks the PR ready and
   notifies the maintainers listed in `MAINTAINERS.md` (excluding the author).
@@ -47,24 +50,48 @@ when a maintainer steps down.
   Before a completion is accepted, the gate verifies the checklist claims
   it can check itself: the branch must be on the latest `dev` commit or at
   most 10 commits behind it, and Codex/CodeRabbit findings must be resolved.
-  The local-CI box is an author attestation only — fork contributors cannot
-  start repository CI; a maintainer has to — so the gate never disproves it;
+  The local-validation box follows the full-suite default and documented resource
+  exception in [AGENTS.md](./AGENTS.md#commands); focused regression tests remain
+  mandatory under that exception. It is an author attestation only — fork
+  contributors cannot start repository CI; a maintainer has to — so the gate
+  never disproves it;
   a new push still resets every box. A disproved claim unticks the matching
   box and keeps the PR a draft.
-  Authors with repository push permission skip the ancestry heuristic only. As
-  with the approval requirement above, this part is enforced by convention;
-  the ruleset does not check ancestry (see the note under the change log).
+  As with the approval requirement above, the wrong-base rule is enforced by CI
+  rather than by the ruleset.
 - Pull requests require successful required CI checks before merge. Contributor pull requests
   normally require approval from at least one maintainer other than the author.
+- **Batched merges (3-stage CI policy).** Stage 1 (default PR CI) runs the fast Ubuntu lane: `static`,
+  `gates` (with Stage 1 affected GUI tests via `scripts/ci/affected-gui-tests.ts`), and `test changed`
+  (closest tests up to a time budget; deferred counts are in the job summary). Stage 2 (`ci:train`) runs
+  the four hosted Ubuntu shards, the full GUI test suite, and automatic Windows shards when Windows-sensitive;
+  `ci:full` runs the four hosted Ubuntu shards and full GUI suite for any path (also selected automatically
+  when the diff touches the CI/test harness, fixtures, toolchain or dependency set via
+  `scripts/ci/select-test-lane.sh`). `ci:windows` and `ci:macos` add those platform shards. On same-repo
+  PRs (excluding `dependabot*`, `renovate*`, and `github-actions[bot]`), `scripts/ci/slice-reuse.mjs` skips
+  unchanged green jobs/shards in 0 seconds using direct-execution API witnesses (`ci:no-reuse` forces 100%
+  fresh execution; slice reuse rejects all forks, including collaborator forks). Separately for runner
+  placement, untrusted contributor forks and Dependabot/Renovate PRs stay 100% on GitHub-hosted runners,
+  while non-bot fork PRs with `OWNER`/`MEMBER`/`COLLABORATOR` association may use `lidge` when
+  `LIDGE_RUNNERS=on` (without slice reuse). Changing any of these five CI labels restarts the PR's CI run if it had
+  already read them. If the `ci-labels` check is red, it is not sure that the requested jobs ran, so do not
+  merge on an older green `ci`; read the check message or push a commit.
+  Merge green pull requests one at a time; after roughly every five merges (Stage 3), run
+  `gh workflow run ci.yml --ref dev` (the default `lane=all`, 100% fresh with zero slice reuse). If that run
+  is red, stop merging, fix `dev` from the batch it covers, and resume once it is green. A complete
+  successful dispatch is also the cross-platform evidence for the exact commit it tests.
+- **Complete Windows suite.** `lane=all` runs the Windows tests that can differ there plus core paths.
+  After a green batch run, start `gh workflow run windows-full.yml --ref dev` for the rest. A release does
+  not wait for it. Treat a red result as a bug on `dev`: file it, and decide whether it needs a release fix.
 - A current maintainer with GitHub `maintain` or `admin` access may explicitly integrate a pull
   request into `dev` without another maintainer's approval, including their own pull request.
   Record that choice and the exact-head verification in the pull-request description or comment.
   This is maintainer integration, not a self-approval or an independent review. Outstanding
   maintainer change requests must still be resolved or explicitly withdrawn. Technical review,
   attribution, documentation and security-review duties remain in force.
-- The maintainer-integration exception applies only to `dev`. It does not change review rules
-  for `main` or `preview`, grant contributor authors approval authority, or permit direct pushes,
-  force-pushes or branch deletion. Authors do not submit approving reviews of their own work.
+- The maintainer-integration exception applies only to `dev`. It does not grant contributor
+  authors approval authority or permit direct pushes, force-pushes or branch deletion. Authors do
+  not submit approving reviews of their own work.
 - Authentication, credential handling, GitHub Actions, release automation, dependency installation,
   and other security-boundary changes require explicit security review.
 - A new or promoted provider preset is a credential-destination change. Before merge it needs the
@@ -74,36 +101,36 @@ when a maintainer steps down.
   `liveModels`), terms of service and operating legal entity, resale or routing authorization for
   aggregators, a named maintenance owner, and a citable verification date. Contributor affiliation
   with the service is disclosed, not disqualifying, and it does not lower the evidence bar. When the
-  evidence is incomplete, prefer an inert `src/providers/free-directory.ts` reference row over a
-  canonical registry entry.
+  evidence is incomplete, keep the provider out of the canonical registry until primary-source
+  verification exists.
 - Security-sensitive and release-related changes should be reviewed by both maintainers when
   practical.
 - Integration uses pull requests, including urgent maintainer repairs. The PR-only ruleset
   bypass does not authorize direct pushes; incident changes to branch protection require a
   separate owner decision.
-- Promotion from `dev` to `main` and npm releases is maintainer-controlled.
-- **Opening a release starts by moving `dev`'s version line forward.** Before cutting
-  a release, `dev` must already outrank the version being released; `release.yml`
-  asserts this and refuses to publish otherwise. Dispatch
-  `.github/workflows/dev-version-bump.yml` with the intended version, merge the pull
-  request it opens, then promote and release. When `dev` already outranks the target
-  — a preview cut, or a stable hotfix below `dev`'s line — no move is needed and the
-  workflow reports `changed=false`.
-
-  Opening a preview for the next core ends the current patch line. After
-  `vX.Y.0-preview.*` is tagged, a fix ships as part of `X.Y.0`, not as
-  `X.(Y-1).(Z+1)`. The release helper refuses such a bump rather than producing a
-  version the repository would reject. This is a deliberate policy restriction, not
-  a claim that lower stable patches were historically unused.
-
-  Done after the publish, as this repository did for ten releases (`32529c2b2`,
-  `e4a85d134`, `076ad3036`, `befcac3e1`, then #3045, #3076, #3127, #3265, #3354,
-  #3434), it leaves `dev` and every open pull request carrying a failure contributors
-  cannot fix from their own diff. The pull request itself does not go away — `Protect
-  dev` requires a reviewed merge. If the pre-move is missed and publication somehow
-  succeeds, dispatch `dev-version-bump.yml` from the default branch with the released
-  version and `mode=repair`, then merge the repair pull request. Design:
-  `devlog/_plan/260904_release_version_line/`.
+- npm releases are maintainer-controlled. Preview and stable releases use an eligible
+  `dev` commit with successful full manual cross-platform CI; the workflow stamps the
+  release version into build checkouts instead of committing a pre-release version bump
+  or promoting a branch. Releases share one concurrency group and preserve the global
+  version ordering. The `main` and `preview` branches were deleted after the
+  single-branch model was in place; released history remains reachable through
+  tags, and neither branch is a release target.
+- Publication remains disabled until the coordinator completes the cutover checks,
+  including the reviewed legacy lineage baseline, npm trusted-publisher configuration,
+  default branch and rulesets, Pages settings, and a hosted dry-run. The variable
+  `OCX_DEV_RELEASE_PUBLISH_ENABLED` must equal `true` for a real publication; missing
+  or other values keep the hold in place. A hosted release dry-run uses the trusted
+  `dev` workflow and does not publish.
+- A stable release needs a published preview of the same commit with the same dependency
+  lockfiles. To stop one candidate, merge an entry for its commit, version or tag into
+  `.github/release-hold.json`. A hold normally blocks stable promotion only. It also refuses a
+  preview when it names the exact version or tag of that preview. A damaged file blocks every
+  stable release until it is repaired. The rules and the format are in
+  [release promotion](structure/ops/release-promotion.md).
+- Before relying on holds, complete the
+  [cutover checklist](structure/ops/release-promotion.md#cutover-checklist). A release run that
+  started on an older workflow revision does not read the hold file. The same document has the
+  steps for a release that was interrupted between npm and GitHub.
 
 ## The retired `dev2-go` line
 
@@ -141,7 +168,7 @@ Adding or removing a maintainer requires:
 - 2026-09-06 — The owner authorized explicit maintainer integration into `dev` without a second
   maintainer approval. Both current maintainers have `admin` access. The dev-only PR bypass
   includes GitHub's `admin` and `maintain` roles; `write` access alone is insufficient. Contributor
-  review remains the default and the `main`/`preview` rules are unchanged. The optional
+  review remained the default; the former `main`/`preview` branches were later retired. The optional
   `scripts/ci/assert-mergeable-review.sh --maintainer-integration <pr-number> [repo]` path checks
   the authenticated actor against the trusted `dev` roster and live repository permissions,
   preserves outstanding maintainer objections, and binds its result to the current head and base.
@@ -190,10 +217,10 @@ Adding or removing a maintainer requires:
   this addition does not widen the review surface for them.
 
   Code-owner approval and the maintainer-approval requirement above are both
-  enforced, not conventions. `dev`, `main`, and `preview` each carry an active
-  repository ruleset — the classic `/branches/{branch}/protection` endpoint
-  returns 404 for them, which is why this file long described the repository as
-  unprotected. `Protect dev` (id 20763889) requires a pull request with one
+  enforced, not conventions. `dev` carries an active repository ruleset; the
+  classic `/branches/{branch}/protection` endpoint can return 404 for rulesets,
+  which is why this file long described the repository as unprotected.
+  `Protect dev` (id 20763889) requires a pull request with one
   approving review, code-owner review, and extra approval for unattributed
   changes, and it blocks deletion and non-fast-forward pushes. Allowed merge
   methods are merge and squash; rebase merges are off.

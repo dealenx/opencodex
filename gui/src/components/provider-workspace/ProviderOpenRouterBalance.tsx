@@ -5,7 +5,9 @@
  * Renders nothing while loading, on a missing management key, or on any error.
  */
 import { useEffect, useState } from "react";
-import { useT } from "../../i18n/shared";
+import { useT } from "../../i18n/translation-context";
+import { isApiTargetCaptureCurrent, targetFetch } from "../../api";
+import { useRenderTargetCapture } from "../../use-render-target-capture";
 import type { WorkspaceItem } from "../../provider-workspace/catalog";
 
 export interface OpenRouterBalanceDto {
@@ -20,22 +22,24 @@ export interface OpenRouterBalanceDto {
 /** Remaining credit balance for a provider, or null while loading / unavailable. */
 // oxlint-disable-next-line react/only-export-components -- colocated with the row it feeds; callers import both from one place.
 export function useOpenRouterBalance(itemName: string, apiBase?: string): number | null {
-  const [balance, setBalance] = useState<number | null>(null);
+  const capture = useRenderTargetCapture(apiBase ?? "");
+  const [reading, setReading] = useState<{ itemName: string; capture: typeof capture; balance: number } | null>(null);
   useEffect(() => {
     let alive = true;
-    // apiBase is "" on same-origin deployments — a relative URL is correct there.
-    fetch(`${apiBase ?? ""}/api/providers/${encodeURIComponent(itemName)}/balance`)
+    targetFetch(capture, `${capture.apiBase}/api/providers/${encodeURIComponent(itemName)}/balance`)
       .then(res => {
         if (!res.ok) throw new Error(String(res.status));
         return res.json() as Promise<OpenRouterBalanceDto>;
       })
       .then(data => {
-        if (alive && typeof data?.balance === "number") setBalance(data.balance);
+        if (alive && isApiTargetCaptureCurrent(capture) && Number.isFinite(data?.balance)) {
+          setReading({ itemName, capture, balance: data.balance });
+        }
       })
       .catch(() => { /* missing key or upstream error: keep the row hidden */ });
     return () => { alive = false; };
-  }, [apiBase, itemName]);
-  return balance;
+  }, [capture, itemName]);
+  return reading?.itemName === itemName && reading.capture === capture ? reading.balance : null;
 }
 
 // oxlint-disable-next-line react/only-export-components -- shared by the dashboard row that renders the same scale.

@@ -1,8 +1,9 @@
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, posix, resolve, win32 } from "node:path";
-import { expandUserPath } from "../config";
+import { expandUserPath } from "../config/paths";
 import { redactUserPath } from "../lib/redact";
+import { DEFAULT_WSL_AUTOMOUNT_ROOT, isWslRuntime, normalizeAutomountRoot, wslAutomountRoot } from "../lib/wsl-runtime";
 
 export type CodexHomeDeps = {
   env?: NodeJS.ProcessEnv;
@@ -28,64 +29,8 @@ function windowsUserProfileToWslPath(value: string | undefined, automountRoot = 
   return `${root === "/" ? "" : root}/${match[1]!.toLowerCase()}/Users/${match[2]}`;
 }
 
-const DEFAULT_WSL_AUTOMOUNT_ROOT = "/mnt";
-
-function normalizeAutomountRoot(value: string): string {
-  const trimmed = value.replace(/\/+$/, "");
-  return trimmed === "" ? "/" : trimmed;
-}
-
-function readWslConf(): string | null {
-  try {
-    return readFileSync("/etc/wsl.conf", "utf8");
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Windows drive mount root inside WSL: `[automount] root` from /etc/wsl.conf,
- * default `/mnt` (https://learn.microsoft.com/en-us/windows/wsl/wsl-config).
- * Returns a path without a trailing slash (or `/` itself).
- */
-export function wslAutomountRoot(deps: CodexHomeDeps = {}): string {
-  const content = deps.wslConf !== undefined ? deps.wslConf : readWslConf();
-  if (!content) return DEFAULT_WSL_AUTOMOUNT_ROOT;
-  let section = "";
-  for (const rawLine of content.split("\n")) {
-    const line = rawLine.replace(/[#;].*$/, "").trim();
-    if (!line) continue;
-    const sect = line.match(/^\[(.+)\]$/);
-    if (sect) {
-      section = sect[1]!.trim().toLowerCase();
-      continue;
-    }
-    if (section !== "automount") continue;
-    const kv = line.match(/^root\s*=\s*(.+)$/i);
-    if (kv) {
-      const value = kv[1]!.trim().replace(/^["']|["']$/g, "");
-      if (!value.startsWith("/")) return DEFAULT_WSL_AUTOMOUNT_ROOT;
-      return normalizeAutomountRoot(value);
-    }
-  }
-  return DEFAULT_WSL_AUTOMOUNT_ROOT;
-}
-
-function readProcVersion(): string | null {
-  try {
-    return readFileSync("/proc/version", "utf8");
-  } catch {
-    return null;
-  }
-}
-
-export function isWslRuntime(deps: CodexHomeDeps = {}): boolean {
-  if ((deps.platform ?? process.platform) !== "linux") return false;
-  const env = deps.env ?? process.env;
-  if (env.WSL_DISTRO_NAME || env.WSL_INTEROP) return true;
-  const version = `${deps.release ?? ""}\n${deps.procVersion ?? readProcVersion() ?? ""}`;
-  return /microsoft|wsl/i.test(version);
-}
+// WSL detection lives in a leaf module so the startup liveness probe can use it without this module's imports.
+export { isWslRuntime, wslAutomountRoot };
 
 /** All Windows-profile `.codex` homes (with config.toml) visible from WSL, resolved real paths. */
 export function listWslWindowsCodexHomes(deps: CodexHomeDeps = {}): string[] {
@@ -132,12 +77,69 @@ export function findWslWindowsCodexHome(deps: CodexHomeDeps = {}): string | null
   return candidates.length === 1 ? candidates[0]! : null;
 }
 
+function canonicalExistingCodexHome(path: string, deps: CodexHomeDeps): string {
+  const stat = deps.statSync ?? statSync;
+  try {
+    if (!stat(path).isDirectory()) return path;
+    // Use the portable resolver here rather than realpathSync.native. The
+    // Windows Bun standalone runtime can reject a valid junction through the
+    // native resolver, while the effective home still needs to be physical
+    // before callers open auth.json or native-profile state.
+    return (deps.realpathSync ?? realpathSync)(path);
+  } catch {
+    // Preserve the existing lexical-path behavior for missing or unreadable
+    // homes; callers that require the directory still fail at their boundary.
+    return path;
+  }
+}
+
 export function defaultCodexHome(deps: CodexHomeDeps = {}): string {
   const home = (deps.homedir ?? homedir)();
   const defaultHome = join(home, ".codex");
-  const exists = deps.existsSync ?? existsSync;
-  const detected = !exists(join(defaultHome, "config.toml")) ? findWslWindowsCodexHome(deps) : null;
-  return detected ?? defaultHome;
+  const canonicalDefaultHome = canonicalExistingCodexHome(defaultHome, deps);
+  // A local ~/.codex that Codex is already using is the user's Codex home even before
+  // config.toml exists (a fresh install: login writes auth.json, first use writes
+  // sessions/ and history.jsonl). A local directory with none of that state is not
+  // evidence of a local Codex: before #5441 such a home let WSL discovery pick the
+  // Windows home, and existing WSL users who run against that Windows home must not
+  // be moved to an empty local one on upgrade. Return the canonical path so a
+  // Windows junction cannot leak into later credential and profile writes.
+  if (localCodexHomeIsDirectory(defaultHome, deps) && localCodexHomeInUse(defaultHome, deps)) return canonicalDefaultHome;
+  return findWslWindowsCodexHome(deps) ?? canonicalDefaultHome;
+}
+
+function localCodexHomeInUse(home: string, deps: CodexHomeDeps): boolean {
+  // Files and directories Codex itself writes into a home it is using. Kept local: defaultCodexHome
+  // runs during other modules' initialisation (the storage workers reach it through an import
+  // cycle), and a module-level const declared below it is still in its temporal dead zone then.
+  return ["config.toml", "auth.json", "sessions", "history.jsonl"].some(entry => pathPresent(join(home, entry), deps));
+}
+
+/** stat-based presence: an unexpected stat error counts as present, never as a reason to switch homes. */
+function pathPresent(path: string, deps: CodexHomeDeps): boolean {
+  const stat = deps.statSync ?? statSync;
+  try {
+    stat(path);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    return !(code === "ENOENT" || code === "ENOTDIR");
+  }
+}
+
+function localCodexHomeIsDirectory(path: string, deps: CodexHomeDeps): boolean {
+  const stat = deps.statSync ?? statSync;
+  // stat, not existsSync: existsSync reports false for an access error too, and that
+  // must not read as "absent" and hand the user's state to a different home.
+  try {
+    return stat(path).isDirectory();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    // An unreadable local home is still the local home; never switch to a
+    // different Codex home because a stat failed for an unexpected reason.
+    return true;
+  }
 }
 
 export function resolveCodexHomeDir(deps: CodexHomeDeps = {}): string {

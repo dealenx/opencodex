@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { bindStoredCodexPoolRoutingForTests } from "../helpers/codex-pool-routing";
 import { existsSync, mkdirSync} from "node:fs";
 import { join } from "node:path";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
@@ -11,10 +12,13 @@ import { getDebugLogEntries, resetDebugLogBufferForTests } from "../../src/lib/d
 import { resetDebugSettingsForTests } from "../../src/lib/debug-settings";
 import { setDraining } from "../../src/server/lifecycle";
 import { startServer } from "../../src/server";
+import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
+import { findAvailablePort } from "../../src/server/ports";
 import { readDisplaySafeErrorText } from "../../src/server/responses/core";
 import { formatPassthroughUpstreamError } from "../../src/server/responses/passthrough-error";
 import type { OcxConfig, OcxParsedRequest } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
+import { redirectCanonicalCodexTo } from "../helpers/pool-retry-harness";
 import { SERVER_BUDGET_MS } from "../helpers/test-budget";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -22,21 +26,10 @@ const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
 const previousOcxDebug = process.env.OCX_DEBUG;
 const originalGlobalFetch = globalThis.fetch;
+const originalWebSocket = globalThis.WebSocket;
 const TEST_DIR = join(import.meta.dir, ".tmp-issue-452-empty-503");
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 
-function redirectCanonicalCodexTo(baseUrl: string): void {
-  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-    const requestUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    const url = new URL(requestUrl);
-    const prefix = "/backend-api/codex";
-    if (url.hostname === "chatgpt.com" && url.pathname.startsWith(prefix)) {
-      const target = new URL(`${url.pathname.slice(prefix.length)}${url.search}`, baseUrl);
-      return originalGlobalFetch(target, init);
-    }
-    return originalGlobalFetch(input, init);
-  }) as typeof fetch;
-}
 
 beforeEach(() => {
   isolatedCodexHome = installIsolatedCodexHome("ocx-issue-452-");
@@ -47,6 +40,7 @@ beforeEach(() => {
 
 afterEach(() => {
   globalThis.fetch = originalGlobalFetch;
+  globalThis.WebSocket = originalWebSocket;
   setDraining(false);
   if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
   else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
@@ -193,6 +187,7 @@ async function withPoolPassthrough(
   if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
   mkdirSync(TEST_DIR, { recursive: true });
   process.env.OPENCODEX_HOME = TEST_DIR;
+  bindStoredCodexPoolRoutingForTests();
   delete process.env.OPENCODEX_API_AUTH_TOKEN;
   clearCodexUpstreamHealth();
   clearThreadAccountMap();
@@ -215,6 +210,8 @@ async function withPoolPassthrough(
       openai: {
         adapter: "openai-responses",
         baseUrl: "https://chatgpt.com/backend-api/codex",
+        // This canonical URL is redirected to the owned loopback server by the fetch fixture.
+        proxy: "direct",
         authMode: "forward",
         codexAccountMode: "pool",
       },
@@ -233,7 +230,7 @@ async function withPoolPassthrough(
   });
   updateAccountQuota("pool-a", 10);
 
-  const server = startServer(0);
+  const server = startServer(0, { inspectNativeCodexOwnership: ownedServiceHomeInspection("isolated HTTP fixture") });
   try {
     await run(server.url.toString());
   } finally {
@@ -263,15 +260,19 @@ describe("passthrough empty 503 (#452)", () => {
     );
   });
 
-  test("oversized passthrough errors become bounded status-only JSON", async () => {
+  test("oversized passthrough errors become bounded status-only JSON without inviting replay", async () => {
     const hostilePrefix = "do-not-relay-this-prefix";
     const body = hostilePrefix + "x".repeat(BOUNDED_BODY_MAX_BYTES + 1);
+    let upstreamSends = 0;
     await withPoolPassthrough(
-      () => new Response(body, {
-        status: 418,
-        statusText: "Upstream Teapot",
-        headers: { "content-type": "text/plain", "retry-after": "4" },
-      }),
+      () => {
+        upstreamSends++;
+        return new Response(body, {
+          status: 418,
+          statusText: "Upstream Teapot",
+          headers: { "content-type": "text/plain", "retry-after": "4" },
+        });
+      },
       async (serverUrl) => {
         const response = await originalGlobalFetch(new URL("/v1/responses", serverUrl), {
           method: "POST",
@@ -280,7 +281,8 @@ describe("passthrough empty 503 (#452)", () => {
         });
         expect(response.status).toBe(418);
         expect(response.headers.get("content-type")).toContain("application/json");
-        expect(response.headers.get("retry-after")).toBe("4");
+        expect(response.headers.get("retry-after")).toBeNull();
+        expect(response.headers.get("x-should-retry")).toBe("false");
         const text = await response.text();
         expect(text.length).toBeLessThan(1_024);
         expect(text).not.toContain(hostilePrefix);
@@ -288,6 +290,7 @@ describe("passthrough empty 503 (#452)", () => {
         expect(json.error?.message).toContain("418");
       },
     );
+    expect(upstreamSends).toBe(1);
   });
 
   test("direct /v1/responses preserves Retry-After on empty-body 429 and 503", async () => {
@@ -348,13 +351,17 @@ describe("passthrough empty 503 (#452)", () => {
 });
 
 describe("drain 503 JSON (#452)", () => {
-  test("POST /v1/responses while draining returns JSON error body", async () => {
+  test("POST /v1/responses while draining returns retryable JSON with listener-policy CORS (#6642)", async () => {
     if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
     mkdirSync(TEST_DIR, { recursive: true });
     process.env.OPENCODEX_HOME = TEST_DIR;
-    delete process.env.OPENCODEX_API_AUTH_TOKEN;
+    process.env.OPENCODEX_API_AUTH_TOKEN = "drain-test-token";
+    const loopbackPort = await findAvailablePort(0, "127.0.0.1");
+    const publicPort = await findAvailablePort(0, "0.0.0.0", { reservedPort: loopbackPort });
     saveConfig({
-      port: 0,
+      port: publicPort,
+      hostname: "0.0.0.0",
+      unauthenticatedLoopbackListener: { enabled: true, port: loopbackPort },
       defaultProvider: "xiaomi",
       providers: {
         xiaomi: {
@@ -366,24 +373,35 @@ describe("drain 503 JSON (#452)", () => {
       },
     } as OcxConfig);
 
-    const server = startServer(0);
+    const server = startServer(publicPort);
     try {
       setDraining(true);
-      const response = await originalGlobalFetch(new URL("/v1/responses", server.url), {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model: "mimo-v2.5-pro", input: "hi" }),
-      });
-      expect(response.status).toBe(503);
-      expect(response.headers.get("retry-after")).toBe("5");
-      const json = await response.json() as { error?: { message?: string; code?: string | null } };
-      expect(json.error?.message).toContain("shutting down");
-      expect(json.error?.code).toBe("server_is_overloaded");
+      for (const port of [server.port, loopbackPort]) {
+        for (const origin of ["http://localhost:20100", "http://rebinding.example.test"]) {
+          const allowed = origin === "http://localhost:20100";
+          // The denied loopback request is same-origin by Host: public policy would echo it.
+          const host = !allowed && port === loopbackPort ? "rebinding.example.test" : `127.0.0.1:${port}`;
+          const response = await originalGlobalFetch(`http://127.0.0.1:${port}/v1/responses`, {
+            method: "POST",
+            headers: { "content-type": "application/json", Origin: origin, Host: host },
+            body: JSON.stringify({ model: "mimo-v2.5-pro", input: "hi" }),
+          });
+          expect(response.status).toBe(503);
+          expect(response.headers.get("content-type")).toContain("application/json");
+          expect(response.headers.get("retry-after")).toBe("5");
+          expect(response.headers.get("access-control-allow-origin"))
+            .toBe(allowed ? origin : `http://localhost:${server.port}`);
+          const json = await response.json() as { error?: { type?: string; message?: string; code?: string | null } };
+          expect(json.error?.code).toBe("server_restarting");
+          expect(json.error?.type).toBe("server_error");
+          expect(json.error?.message).toBe("OpenCodex is restarting; retry this request.");
+        }
+      }
     } finally {
       setDraining(false);
       await server.stop(true);
     }
-  });
+  }, SERVER_BUDGET_MS);
 });
 
 describe("openai-chat provider debug (#452)", () => {

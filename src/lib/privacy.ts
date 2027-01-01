@@ -10,6 +10,19 @@ export function maskEmail(value: string | null | undefined): string | null {
   return `${local[0]}***${local[local.length - 1]}@${domain}`;
 }
 
+/** A display label that never falls back to an unmasked or malformed identity. */
+export function maskedAccountLabel(value: string | null | undefined): string | undefined {
+  if (!value || value.length > 254 || !/^[A-Za-z0-9_%+\-]+(?:\.[A-Za-z0-9_%+\-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/.test(value)) return undefined;
+  return maskEmail(value) ?? undefined;
+}
+
+export function accountDisplayLabel(value: string | null | undefined, mask: boolean): string | undefined {
+  if (mask) return maskedAccountLabel(value);
+  const label = value?.trim();
+  if (!label || label.length > 254 || /[\p{Cc}\p{Cf}]/u.test(label)) return undefined;
+  return label;
+}
+
 /**
  * Whether stored account emails are masked in management and CLI projections (#3859).
  *
@@ -33,6 +46,18 @@ export function emailMaskingEnabled(config: { privacy?: { maskEmails?: boolean }
 export function projectEmail(value: string | null | undefined, mask: boolean): string | null {
   if (!mask) return value ? value : null;
   return maskEmail(value);
+}
+
+/** {@link maskEmail} for an address whose quoted local part may itself hold an `@`. */
+function maskWholeAddress(address: string): string {
+  const at = address.lastIndexOf("@");
+  return maskEmail(address.slice(0, at).replaceAll("@", "*") + address.slice(at)) ?? address;
+}
+
+export function projectEmailsInText(value: string, mask: boolean, known?: string): string {
+  if (!mask) return value;
+  const text = known?.includes("@") ? value.replaceAll(known, () => maskWholeAddress(known)) : value;
+  return text.replace(/(?:"[^"]*"|[^\s@<>()"]+)@[^\s@<>()"',;]+/g, maskWholeAddress);
 }
 
 export function maskAccountId(value: string | null | undefined): string | null {

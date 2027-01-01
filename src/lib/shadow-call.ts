@@ -1,39 +1,71 @@
-/**
- * Shadow-call intercept source models.
- *
- * Codex 0.145.0+ uses `gpt-5.6-luna` for helper calls. Older clients through
- * 0.144.x used `gpt-5.4-mini`; operators supporting them can restore that
- * prefix with the `sourceModels` override. Every surface that names the
- * intercepted model (management API, GUI badges/tooltips, CLI) reads it from
- * here instead of hard-coding a slug that goes stale on the next client bump.
- */
-export const DEFAULT_SHADOW_SOURCE_MODELS = ["gpt-5.6-luna"] as const;
+export const DEFAULT_SHADOW_SOURCE_MODELS = ["gpt-6-luna", "gpt-5.6-luna"] as const;
 
-/**
- * Optional blocked model redirects at the shared routing layer.
- * When `blockedModelRedirects` is configured (e.g. `{ "gpt-5.6-terra": "gpt-5.6-luna" }`),
- * requests targeting those models are rewritten to the substitute model with
- * routeReason "blocked-model-redirect".
- * Returns undefined when not configured or the model is not in the redirect map.
- */
+/** How the dashboard explains a selectable shadow source. */
+type ShadowCallSourceRole = "helper" | "memory" | "legacy" | "custom";
+
+interface ShadowCallSourceOption {
+  id: string;
+  role: ShadowCallSourceRole;
+  defaultIntercepted: boolean;
+}
+
+// Every source the dashboard offers as an individual toggle. The runtime owns this list so the GUI
+// cannot drift from the prefixes the request path matches.
+const SHADOW_SOURCE_MODEL_OPTIONS: readonly ShadowCallSourceOption[] = [
+  { id: "gpt-6-luna", role: "helper", defaultIntercepted: true },
+  { id: "gpt-5.6-luna", role: "helper", defaultIntercepted: true },
+  { id: "gpt-6.1-terra", role: "memory", defaultIntercepted: false },
+  { id: "gpt-5.6-terra", role: "memory", defaultIntercepted: false },
+  { id: "gpt-5.4-mini", role: "legacy", defaultIntercepted: false },
+];
+
 export function resolveBlockedModelRedirect(
   config: { blockedModelRedirects?: Record<string, string> } | undefined,
   modelId: string,
 ): string | undefined {
-  if (!config?.blockedModelRedirects || typeof config.blockedModelRedirects !== "object") {
+  if (!config?.blockedModelRedirects || typeof config.blockedModelRedirects !== "object"
+    || modelId === "__proto__" || modelId === "prototype" || modelId === "constructor") {
     return undefined;
   }
-  return config.blockedModelRedirects[modelId];
+  return Object.prototype.hasOwnProperty.call(config.blockedModelRedirects, modelId)
+    ? config.blockedModelRedirects[modelId]
+    : undefined;
 }
 
-/** Normalize a persisted `sourceModels` override; falls back to the defaults. */
 export function shadowSourceModels(configured?: unknown): string[] {
   const configuredStrings = Array.isArray(configured)
     ? configured
       .filter((v): v is string => typeof v === "string" && v.trim() !== "")
       .map(v => v.trim())
     : [];
-  return configuredStrings.length > 0 ? configuredStrings : [...DEFAULT_SHADOW_SOURCE_MODELS];
+  return configuredStrings.length > 0
+    ? [...new Set(configuredStrings)]
+    : [...DEFAULT_SHADOW_SOURCE_MODELS];
+}
+
+/** True when an override names exactly the built-in prefixes, in any order. */
+export function isDefaultShadowSourceModels(models: readonly string[]): boolean {
+  const selected = new Set(models);
+  return selected.size === DEFAULT_SHADOW_SOURCE_MODELS.length
+    && DEFAULT_SHADOW_SOURCE_MODELS.every(id => selected.has(id));
+}
+
+/**
+ * The dashboard's source inventory: the known runtime prefixes plus any custom
+ * prefix the operator persisted. Keeping the known list here avoids a second,
+ * drifting model list in the GUI; custom prefixes stay visible so an existing
+ * override is never silently dropped by a save.
+ */
+export function shadowSourceModelOptions(configured?: unknown): ShadowCallSourceOption[] {
+  const selected = shadowSourceModels(configured);
+  const known = new Set(SHADOW_SOURCE_MODEL_OPTIONS.map(option => option.id));
+  const custom = selected
+    .filter(id => !known.has(id) && !id.includes("/"))
+    .map(id => ({ id, role: "custom" as const, defaultIntercepted: false }));
+  return [
+    ...SHADOW_SOURCE_MODEL_OPTIONS.map(option => ({ ...option })),
+    ...custom,
+  ];
 }
 
 /**
@@ -46,22 +78,13 @@ export function isShadowSourceModel(modelId: string, configured?: unknown): bool
   return shadowSourceModels(configured).some(prefix => modelId.startsWith(prefix));
 }
 
-/**
- * The configured source prefix this model matched, or undefined.
- *
- * Callers that RECORD the intercepted model must record this rather than the caller's raw
- * `modelId`. Matching is by prefix, so `gpt-5.6-luna` plus arbitrary trailing text still
- * intercepts — and the raw string is caller-controlled, reaches `usage.jsonl` and `/api/logs`,
- * and only passes a pattern-based redactor on the way. A credential family that redactor does
- * not recognize survives verbatim. Returning the operator-configured prefix keeps the log
- * field inside a set the operator chose, so no caller string is ever persisted.
- */
+/** Callers that RECORD the intercepted model must record this rather than the caller's raw `modelId`. */
 export function shadowSourceModelPrefix(modelId: string, configured?: unknown): string | undefined {
   if (modelId.includes("/")) return undefined;
   return shadowSourceModels(configured).find(prefix => modelId.startsWith(prefix));
 }
 
-export interface ShadowCallModelIdentity {
+interface ShadowCallModelIdentity {
   providerName: string;
   modelId: string;
 }
@@ -75,16 +98,34 @@ export function shadowCallTargetsIntersect(
     && target.modelId.startsWith(source.modelId);
 }
 
-/**
- * Decide whether a matching source model should use the opt-in intercept.
- *
- * Before Codex 0.147.0 this checked x-codex-turn-metadata and exempted
- * request_kind "turn". Codex 0.147.0 can label background helper calls as
- * "turn", causing them to bypass the intercept (#1684). The fix is to
- * intercept every configured shadow source model regardless of request kind.
- * A replacement intersecting the same provider+model source set remains a
- * no-op because rewriting it would only create self-interception (#2706).
- */
+/** Preserve explicit user turns and spawned children before either intercept site. */
+export function shadowCallPreservesSelectedModel(
+  body: unknown,
+  headers: Headers,
+  transport?: "websocket",
+): boolean {
+  if (headers.get("x-openai-subagent") === "collab_spawn") return true;
+  let metadata: unknown = headers.get("x-codex-turn-metadata");
+  if (transport === "websocket") {
+    const client = body && typeof body === "object" && !Array.isArray(body)
+      ? (body as Record<string, unknown>).client_metadata : undefined;
+    metadata = client && typeof client === "object" && !Array.isArray(client)
+      && Object.hasOwn(client, "x-codex-turn-metadata")
+      ? (client as Record<string, unknown>)["x-codex-turn-metadata"] : undefined;
+  }
+  if (typeof metadata !== "string") return false;
+  try {
+    const parsed: unknown = JSON.parse(metadata);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const turn = parsed as Record<string, unknown>;
+    return turn.subagent_kind === "thread_spawn"
+      || (turn.request_kind === "turn" && turn.thread_source === "user");
+  } catch {
+    return false;
+  }
+}
+
+/** Decide whether a matching source model should use the opt-in intercept. */
 export function shouldInterceptShadowCall(
   modelId: string,
   configured: unknown,

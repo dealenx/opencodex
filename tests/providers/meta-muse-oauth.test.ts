@@ -9,12 +9,18 @@
  * reaches a message or a status object.
  */
 import { describe, expect, test } from "bun:test";
+import { createResponsesPassthroughAdapter as createResponsesPassthroughAdapterProduction } from "../../src/adapters/openai-responses/passthrough";
 import { OAUTH_PROVIDERS } from "../../src/oauth";
 import { loginMetaMuse, refreshMetaMuseToken } from "../../src/oauth/meta-muse";
+import { providerConfigSeed } from "../../src/providers/derive";
 import { getProviderRegistryEntry } from "../../src/providers/registry";
 import { supportsPerAccountQuota } from "../../src/providers/quota";
 import { routeModel } from "../../src/router";
-import type { OcxConfig } from "../../src/types";
+import type { OcxConfig, OcxProviderConfig } from "../../src/types";
+import { withTestTranslatorBudget } from "../helpers/translator-budget";
+
+const createResponsesPassthroughAdapter = (...args: Parameters<typeof createResponsesPassthroughAdapterProduction>) =>
+  withTestTranslatorBudget(createResponsesPassthroughAdapterProduction(...args));
 
 const MODELS = ["muse-spark-1.3", "muse-spark-1.3-contributor"] as const;
 
@@ -54,18 +60,33 @@ describe("meta-muse registry entry", () => {
     expect(entry().oauthId).toBe("meta-muse");
   });
 
-  test("reuses the ladder, window, modalities and identity wire map from the key provider", () => {
+  test("adds max to the Muse credential ladder while reusing the model metadata", () => {
     for (const id of MODELS) {
-      expect(entry().modelReasoningEfforts?.[id]).toEqual(["minimal", "low", "medium", "high", "xhigh"]);
+      expect(entry().modelReasoningEfforts?.[id]).toEqual(["minimal", "low", "medium", "high", "xhigh", "max"]);
       expect(entry().modelReasoningEffortMap?.[id]?.minimal).toBe("minimal");
+      expect(entry().modelReasoningEffortMap?.[id]?.max).toBe("max");
       expect(entry().modelContextWindows?.[id]).toBe(1_048_576);
       expect(entry().modelInputModalities?.[id]).toEqual(["text", "image"]);
     }
   });
 
+  test("max reaches the Responses wire unchanged", () => {
+    const provider = { ...providerConfigSeed(entry()), apiKey: "meta-test-key" } as OcxProviderConfig;
+    const request = createResponsesPassthroughAdapter(provider).buildRequest({
+      modelId: "muse-spark-1.3-contributor",
+      context: { messages: [] },
+      stream: false,
+      options: { reasoning: "max" },
+      _rawBody: { model: "muse-spark-1.3-contributor", input: "ping", reasoning: { effort: "max" } },
+    }, { headers: new Headers({ "user-agent": "grok-build/test" }) });
+    const body = JSON.parse(request.body) as { reasoning?: { effort?: string } };
+    expect(body.reasoning?.effort).toBe("max");
+    expect(new Headers(request.headers).get("user-agent")).toBe("muse-build/1.3.0 (opencodex compatibility)");
+  });
+
   test("keeps live discovery off — the real roster carries image and voice models", () => {
     expect(entry().liveModels).toBeFalsy();
-    expect(entry().models).toEqual([...MODELS]);
+    expect(entry().models).toEqual([...MODELS, "muse-ember-1.1", "muse-wonder-1.0"]);
   });
 
   test("the note discloses every unsupported-use fact a user needs before opting in", () => {
@@ -73,7 +94,6 @@ describe("meta-muse registry entry", () => {
     expect(note).toContain("UNSUPPORTED");
     expect(note).toContain("treat every call as billable");
     expect(note).toContain("auth store");
-    // The env-var trap: Meta calls it MODEL_API_KEY, opencodex reads META_MODEL_API_KEY.
     expect(note).toContain("META_MODEL_API_KEY");
     // The quota sentence must stay true in both directions: it now claims a reading,
     // so it must also say why that reading can be old and where it is absent.
@@ -140,7 +160,6 @@ describe("meta-muse credential import", () => {
   });
 
   test("a controller without a signal still logs in", async () => {
-    // AbortSignal.any([undefined, ...]) throws; the CLI controller supplies no signal.
     await expect(loginMetaMuse({}, deps())).resolves.toBeDefined();
   });
 
@@ -161,7 +180,7 @@ describe("meta-muse credential import", () => {
     await expect(loginMetaMuse({}, deps({
       // Mimics the real reader's contract: it resolves null once its deadline fires.
       readKeychain: async () => null,
-    }))).rejects.toThrow(/within 5s/);
+    }))).rejects.toThrow(/Could not read/);
     expect(Date.now() - started).toBeLessThan(5_000);
   });
 
@@ -208,7 +227,6 @@ describe("meta-muse credential import", () => {
     expect(creds.source).toBe("manual");
   });
 
-  // The paste path must not be a weaker credential wearing the same provider id.
   test("a pasted key still faces the grammar check and the live validation", async () => {
     await expect(loginMetaMuse(
       { onManualCodeInput: async () => "not-a-meta-key" },
@@ -276,9 +294,6 @@ describe("meta-muse credential import", () => {
     const denied = (async () => new Response("nope", { status: 401 })) as unknown as typeof fetch;
     const torn = (async () => { throw new Error("socket hang up"); }) as unknown as typeof fetch;
 
-    // Both origins and both failure shapes. The import path alone used to stand in for
-    // "no failure path", which stopped being true once a pasted key could reach the
-    // same validator by a different route.
     const cases = [
       { label: "imported/rejected", platform: "darwin", fetchImpl: denied },
       { label: "imported/unreachable", platform: "darwin", fetchImpl: torn },

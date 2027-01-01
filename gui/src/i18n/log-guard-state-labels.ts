@@ -16,6 +16,11 @@ const LABELS: Record<Locale, StateLabels> = {
     protection: { off: "Off", active: "Active", drifted: "Needs repair", unsupported: "Unsupported", unknown: "Unknown" },
     mode: { off: "Off", compat: "Compatibility", quiet: "Quiet", collision: "Unknown" },
   },
+  es: {
+    schema: { compatible: "Compatible", missing: "No se encontró la base de datos", unreadable: "Base de datos no disponible", unsupported: "No compatible" },
+    protection: { off: "Desactivado", active: "Activo", drifted: "Necesita reparación", unsupported: "No compatible", unknown: "Desconocido" },
+    mode: { off: "Desactivado", compat: "Compatibilidad", quiet: "Silencio", collision: "Desconocido" },
+  },
   de: {
     schema: { compatible: "Kompatibel", missing: "Datenbank nicht gefunden", unreadable: "Datenbank nicht lesbar", unsupported: "Nicht unterstützt" },
     protection: { off: "Aus", active: "Aktiv", drifted: "Reparatur erforderlich", unsupported: "Nicht unterstützt", unknown: "Unbekannt" },
@@ -55,6 +60,16 @@ const LABELS: Record<Locale, StateLabels> = {
     schema: { compatible: "Uyumlu", missing: "Veritabanı bulunamadı", unreadable: "Veritabanı okunamıyor", unsupported: "Desteklenmiyor" },
     protection: { off: "Kapalı", active: "Etkin", drifted: "Onarım gerekli", unsupported: "Desteklenmiyor", unknown: "Bilinmiyor" },
     mode: { off: "Kapalı", compat: "Uyumluluk", quiet: "Sessiz", collision: "Bilinmiyor" },
+  },
+  vi: {
+    schema: { compatible: "Tương thích", missing: "Không tìm thấy cơ sở dữ liệu", unreadable: "Cơ sở dữ liệu không khả dụng", unsupported: "Không được hỗ trợ" },
+    protection: { off: "Tắt", active: "Đang hoạt động", drifted: "Cần sửa chữa", unsupported: "Không được hỗ trợ", unknown: "Không xác định" },
+    mode: { off: "Tắt", compat: "Tương thích", quiet: "Yên tĩnh", collision: "Không xác định" },
+  },
+  pt: {
+    schema: { compatible: "Compatível", missing: "Banco de dados não encontrado", unreadable: "Banco de dados indisponível", unsupported: "Não suportado" },
+    protection: { off: "Desativada", active: "Ativa", drifted: "Requer reparo", unsupported: "Não suportada", unknown: "Desconhecida" },
+    mode: { off: "Desativado", compat: "Compatibilidade", quiet: "Silencioso", collision: "Desconhecido" },
   },
 };
 

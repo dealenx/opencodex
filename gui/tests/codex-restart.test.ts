@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { requestCodexRestart } from "../src/codex-restart";
+import { describeCodexRestart, requestCodexRestart } from "../src/codex-restart";
 import type { CodexRestartResponse } from "../src/codex-restart";
 
 const STOPPED: CodexRestartResponse = {
@@ -12,6 +12,39 @@ const STOPPED: CodexRestartResponse = {
   failed: [],
   code: "stopped",
 };
+
+describe("dashboard restart notices", () => {
+  const t = (key: string, vars?: Record<string, string>) => key + (vars?.count ? `(${vars.count})` : "");
+  const ssh = { ...STOPPED, sshAppServer: "restarted", sshAppServerPid: 4242 } as const;
+
+  test("retains the local reopen instruction after a successful SSH replacement", () => {
+    expect(describeCodexRestart({ ...ssh, stopped: [4242, 4243] }, t)).toEqual({
+      message: "dash.codexSshRestartDone dash.codexRestartDone(1)", tone: "ok",
+    });
+  });
+
+  test("retains the forced SSH outcome when a local server survives", () => {
+    expect(describeCodexRestart({ ...ssh, sshAppServerForced: true, success: false, code: "partially_stopped", surviving: [4243] }, t)).toEqual({
+      message: "dash.codexSshRestartForced dash.codexRestartPartial(1)", tone: "warn",
+    });
+  });
+
+  test("distinguishes unavailable local enumeration and an unready SSH replacement", () => {
+    expect(describeCodexRestart({ ...ssh, stateBefore: "unknown", code: "enumeration_unavailable" }, t)).toEqual({
+      message: "dash.codexSshRestartDone dash.codexRestartLocalUnknown", tone: "warn",
+    });
+    expect(describeCodexRestart({ ...ssh, sshAppServer: "replacement_unverified", success: false, code: "partially_stopped", failed: [4242] }, t)).toEqual({
+      message: "dash.codexSshReplacementUnverified", tone: "warn",
+    });
+  });
+
+  test("reports an unverified local state even when the SSH outcome is busy", () => {
+    expect(describeCodexRestart({
+      ...STOPPED, stateBefore: "unknown", sshAppServer: "busy", sshAppServerPid: 4242,
+      code: "partially_stopped", success: false, stopped: [], surviving: [4242],
+    }, t)).toEqual({ message: "dash.codexSshRestartBusy dash.codexRestartLocalUnknown", tone: "warn" });
+  });
+});
 
 function response(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -48,8 +81,9 @@ describe("requestCodexRestart", () => {
   });
 
   test("a network failure is reported as unreachable", async () => {
-    // requestProxyStop reads a dropped socket as "the stop started". This route
-    // does not kill the process serving it, so silence means something broke.
+    // requestProxyStop resolves a dropped socket by re-reading the instance, because the
+    // process it talks to is the one going away. This route does not kill the process
+    // serving it, so there is nothing to re-read and silence means something broke.
     const outcome = await requestCodexRestart("", {
       fetchFn: (async () => {
         throw new TypeError("Failed to fetch");
@@ -219,4 +253,3 @@ describe("requestCodexRestart", () => {
     expect(outcome).toEqual({ ok: false, message: "malformed" });
   });
 });
-

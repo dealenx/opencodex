@@ -1,13 +1,13 @@
-import { constants, copyFileSync, existsSync, readFileSync, statSync } from "node:fs";
+import { constants, copyFileSync, existsSync, readFileSync, lstatSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { atomicWriteFile } from "../config";
+import { atomicWriteFileNoFollow } from "../config/atomic-write";
+import { assertConfigWriteDestination, ConfigWriteContentChanged, publishConfigWrite, retryHint, withConfigWriteLock, type ConfigWriteLockOutcome, type LockHandle } from "../codex/config-write-lock";
 import { applyEol, dominantEol, isLoopbackHostname, providerBaseHost } from "../codex/inject";
-import {
-  grokDefaultReasoningEffort,
-  grokReasoningEffortOption,
-  sanitizeGrokReasoningEfforts,
-} from "./effort";
+import { grokDefaultReasoningEffort, grokReasoningEffortOption, sanitizeGrokReasoningEfforts } from "./effort";
+import { clientWriteRefusal } from "../features/kill-switches";
+import { editableText, readFileBytesOrNull, sameFileBytes } from "../lib/editable-text";
 
 export interface GrokInjectModel {
   id: string;
@@ -22,22 +22,24 @@ export interface GrokInjectResult {
   ok: boolean;
   changed: boolean;
   message: string;
-  skippedReason?: "no-grok-home" | "orphaned-marker" | "non-loopback";
+  skippedReason?: "no-grok-home" | "orphaned-marker" | "non-loopback" | "refresh-only" | "locked" | "unsafe" | "client-writers";
+  retryable?: boolean;
+}
+
+function grokConfigLockRefusal(failure: Exclude<ConfigWriteLockOutcome<unknown>, { ok: true }>): GrokInjectResult {
+  const retryable = failure.error === "locked";
+  return {
+    ok: false, changed: false, retryable,
+    skippedReason: retryable ? "locked" : "unsafe",
+    message: retryable ? "Grok config write refused: another OpenCodex writer is active; retry shortly."
+      : "Grok config write refused: its destination or lock cannot be verified; files were preserved.",
+  };
 }
 
 const BEGIN_MARKER = "# >>> opencodex managed block — do not edit (removed by `ocx stop`) >>>";
 const END_MARKER = "# <<< opencodex managed block <<<";
-// Grok 0.2.109 (2026-07-21) shipped working [model_providers.<id>] inheritance: base_url,
-// api_backend, api_key, and extra_headers declared on the provider are applied to inference
-// routing for inheriting models (verified in grok-build's with_provider_defaults →
-// resolve_model_list → sampling_config_for_model → SamplingClient chain). We emit one shared
-// [model_providers.opencodex] table and each [model.*] references it via model_provider.
 
-/**
- * INTERNAL API shared with `./inspect` (WP2, devlog 260803_integrations_toggle_all/012).
- * The inspector and the writer are its only callers — one parser for one fence, so a
- * read and a strip can never disagree about where our block starts and stops.
- */
+/** INTERNAL API shared with `./inspect` (WP2, devlog 260803_integrations_toggle_all/012). */
 export interface ManagedRegion {
   start: number;
   end: number;
@@ -48,10 +50,6 @@ function tomlString(value: string): string {
   return JSON.stringify(value);
 }
 
-/**
- * INTERNAL API shared with `./inspect`, so the reader and the writer resolve the
- * authoritative home identically (GROK_HOME, then ~/.grok). Not a public surface.
- */
 export function resolveGrokHome(grokHome?: string): string {
   return grokHome ?? (process.env.GROK_HOME || join(homedir(), ".grok"));
 }
@@ -67,21 +65,32 @@ export function isDirectory(path: string): boolean {
 
 /** INTERNAL API — see `ManagedRegion` above. Not a public fence-parsing surface. */
 export function findManagedRegion(content: string): ManagedRegion | null {
-  const start = content.indexOf(BEGIN_MARKER);
-  if (start === -1) return null;
-  const endMarkerStart = content.indexOf(END_MARKER, start + BEGIN_MARKER.length);
-  if (endMarkerStart === -1) return { start, end: content.length, orphaned: true };
-  return { start, end: endMarkerStart + END_MARKER.length, orphaned: false };
+  const markerLine = (marker: string): RegExp =>
+    new RegExp(`^[ \\t]*${marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t]*$`, "gm");
+  const begin = markerLine(BEGIN_MARKER).exec(content);
+  if (!begin) return null;
+  const end = markerLine(END_MARKER);
+  end.lastIndex = begin.index + begin[0].length;
+  const endMatch = end.exec(content);
+  if (!endMatch) return { start: begin.index, end: content.length, orphaned: true };
+  return { start: begin.index, end: endMatch.index + endMatch[0].length, orphaned: false };
 }
 
-/**
- * A TOML key segment as it may be spelled in a table header: bare, basic string, or literal
- * string. All three spellings of the same key address the SAME table, so both segments of a
- * `[model.<alias>]` header must be canonicalized before comparison.
- */
+/** A complete managed fence is the existing opt-in required by refresh-only callers. */
+export function grokManagedBlockPresent(grokHome?: string): boolean {
+  try {
+    const path = join(resolveGrokHome(grokHome), "config.toml");
+    if (!lstatSync(path).isFile()) return false;
+    const region = findManagedRegion(applyEol(readFileSync(path, "utf8"), "\n"));
+    return region != null && !region.orphaned;
+  } catch {
+    return false;
+  }
+}
+
+/** A key may be bare, a basic string or a literal string. All three address the same table, so headers are compared canonically. */
 const KEY_SEGMENT = String.raw`(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*')`;
 const DOTTED_KEY = String.raw`${KEY_SEGMENT}(?:[ \t]*\.[ \t]*${KEY_SEGMENT})*`;
-/** One complete TOML table-header line; paired brackets reject array-value lookalikes. */
 const TABLE_HEADER_LINE = new RegExp(
   String.raw`^[ \t]*(?:\[\[[ \t]*(${DOTTED_KEY})[ \t]*\]\]|\[[ \t]*(${DOTTED_KEY})[ \t]*\])[ \t]*(?:#[^\r\n]*)?$`,
 );
@@ -123,7 +132,6 @@ function tomlMultilineStringEnd(content: string, start: number, quote: '"' | "'"
   return content.length;
 }
 
-/** Find one TOML string value's exact source span; semantic decoding uses Bun's parser. */
 function tomlStringSpanAt(content: string, start: number): { end: number } | null {
   const quote = content[start];
   if (quote !== '"' && quote !== "'") return null;
@@ -148,7 +156,6 @@ function tomlStringSpanAt(content: string, start: number): { end: number } | nul
   return null;
 }
 
-/** Find the matching end of one inline table / array while skipping strings and comments. */
 function tomlContainerEnd(content: string, start: number): number | null {
   const opener = content[start];
   if (opener !== "{" && opener !== "[") return null;
@@ -177,10 +184,6 @@ function tomlContainerEnd(content: string, start: number): number | null {
   return null;
 }
 
-/**
- * A same-length lexical projection for structural scans. Triple-quoted string bytes become
- * spaces while line endings and every byte outside those values keep their original offsets.
- */
 function tomlStructuralView(content: string): string {
   let state: "code" | "comment" | "basic" | "literal" = "code";
   let cursor = 0;
@@ -258,10 +261,7 @@ function tomlContainerDepthAfterLine(line: string, initialDepth: number): number
   return depth;
 }
 
-/**
- * Find real table headers and assignment-eligible lines while excluding arrays, inline tables,
- * comments, and multi-line strings. Offsets remain exact because `view` is length-preserving.
- */
+/** Skips arrays, inline tables, comments and multi-line strings. Offsets stay exact because `view` keeps the length. */
 function analyzeTomlStructure(content: string): TomlStructure {
   const view = tomlStructuralView(content);
   const headers: TomlTableHeader[] = [];
@@ -291,32 +291,25 @@ function analyzeTomlStructure(content: string): TomlStructure {
   return { view, headers, containerRootLineStarts };
 }
 
-/** Resolve a header key segment (bare / basic / literal) to the key it actually addresses. */
 function canonicalKeySegment(raw: string): string {
   if (raw.startsWith('"')) return decodeTomlBasicString(raw.slice(1, -1));
   if (raw.startsWith("'")) return raw.slice(1, -1); // literal strings have no escapes
   return raw;
 }
 
-/** Split a TOML dotted key without treating dots inside quoted segments as separators. */
 function canonicalDottedKey(raw: string): string[] {
   return [...raw.matchAll(new RegExp(KEY_SEGMENT, "g"))]
     .map(match => canonicalKeySegment(match[0]!));
 }
 
-/**
- * `[model.<alias>]` table headers the USER owns (outside our fence) — reserved for collisions.
- * TOML admits equivalent header spellings for BOTH segments (`["model"."ocx-mine"]`,
- * `['model'.ocx-mine]`, `[ model . ocx-mine ]`); all of them redefine the same table, so each
- * form is canonicalized before it is reserved.
- */
-function userModelAliases(content: string, region: ManagedRegion | null): Set<string> {
+function userModelAliases(content: string, region: ManagedRegion | null, includeNested = false): Set<string> {
   const outsideManagedRegion = region
     ? content.slice(0, region.start) + content.slice(region.end)
     : content;
   const aliases = new Set<string>();
   for (const header of analyzeTomlStructure(outsideManagedRegion).headers) {
-    if (header.segments[0] !== "model" || header.segments.length < 2) continue;
+    if (header.segments[0] !== "model"
+      || (includeNested ? header.segments.length < 2 : header.segments.length !== 2)) continue;
     aliases.add(header.segments[1]!);
   }
   return aliases;
@@ -326,13 +319,11 @@ function userModelAliases(content: string, region: ManagedRegion | null): Set<st
 const OPENCODEX_API_KEY = "opencodex-loopback";
 const OPENCODEX_GROK_MARKER = "x-opencodex-grok";
 
-/** The provider id opencodex owns inside ~/.grok/config.toml. */
 const OPENCODEX_PROVIDER_ID = "opencodex";
 
 /** A plain `[model.<alias>]` table outside the fence that opencodex itself wrote. */
 interface OrphanTable {
   alias: string;
-  /** The model id this entry routes to — used to find its replacement alias. */
   modelId: string;
   /** Explicit markers authorize teardown; legacy fingerprints authorize replacement only. */
   ownership: "explicit" | "legacy";
@@ -485,7 +476,6 @@ function findOpencodexOrphans(content: string, region: ManagedRegion | null): Or
   const fenceStart = region ? region.start : -1;
   const clampEnd = (start: number, end: number): number =>
     fenceStart >= 0 && start < fenceStart ? Math.min(end, fenceStart) : end;
-  // Collect every table header first: a table body runs to the NEXT header, whatever it is.
   const headers = analyzeTomlStructure(content).headers;
   // [model_providers.<id>] tables outside the fence, folded with their own sub-tables (see
   // the function doc). A table passing the predicate (our api_key literal + a loopback
@@ -553,14 +543,7 @@ function findOpencodexOrphans(content: string, region: ManagedRegion | null): Or
     const keys = tableBodyKeys(content.slice(header.index + header.length, bodyEnd));
     const modelId = keys.get("model");
     if (!modelId) continue;
-    // Two shapes carry our ownership signal. The current managed block routes every model
-    // through a shared provider table (`model_provider = "opencodex"`), so a re-serialized
-    // unfenced entry has NO api_key/base_url of its own — the evidence lives on the provider
-    // table it references (Codex-side precedent: classifyCodexRouting follows model_provider
-    // for the same reason). Inheritance is accepted only from a provider that itself passed
-    // the strict predicate above, and only for rows whose alias carries the generated
-    // fingerprint: a user is free to reference the managed provider from their own
-    // [model.*] table, and inheritance alone must not grant removal authority over it.
+    // Two shapes carry our ownership signal.
     const providerId = keys.get("model_provider");
     const inheritedOwned =
       providerId === OPENCODEX_PROVIDER_ID
@@ -649,7 +632,6 @@ function managedModelAliases(content: string, region: ManagedRegion | null): Map
   return models;
 }
 
-/** Read one exact path from an already parsed TOML document. */
 type TomlPathSegment = string | number;
 
 function tomlPathString(document: unknown, path: readonly TomlPathSegment[]): string | null {
@@ -666,7 +648,6 @@ function tomlPathString(document: unknown, path: readonly TomlPathSegment[]): st
   return typeof value === "string" ? value : null;
 }
 
-/** Parse a probe document and read one exact semantic path. */
 function parsedTomlPathString(content: string, path: readonly TomlPathSegment[]): string | null {
   try {
     return tomlPathString(Bun.TOML.parse(content), path);
@@ -983,7 +964,13 @@ function copyBackupOnce(configPath: string, backupPath: string): void {
 
 function errorResult(action: string, error: unknown): GrokInjectResult {
   const detail = error instanceof Error ? error.message : String(error);
-  return { ok: false, changed: false, message: `Could not ${action} Grok config: ${detail}` };
+  return { ok: false, changed: false, ...retryHint(error), message: `Could not ${action} Grok config: ${detail}` };
+}
+
+function publishGrok(configPath: string, held: LockHandle, expected: Buffer | null, output: string, backupPath?: string): void {
+  const check = (path: string) => { if (!sameFileBytes(path, expected)) throw new ConfigWriteContentChanged("Grok config.toml changed while OpenCodex was writing it; nothing was overwritten. Retry the command."); };
+  if (backupPath) { const destination = assertConfigWriteDestination(configPath, held); check(destination); copyBackupOnce(destination, backupPath); }
+  publishConfigWrite(configPath, held, (target, hooks) => atomicWriteFile(target, output, undefined, { ...hooks, validateBeforeRename: path => { hooks.validateBeforeRename?.(path); check(path); } }));
 }
 
 export function buildGrokManagedBlock(
@@ -1068,12 +1055,28 @@ export function buildGrokManagedBlock(
   return lines.join("\n");
 }
 
+class GrokRefreshOnlyRefusal extends Error {}
+
+function refreshOnlySkipped(): GrokInjectResult {
+  return { ok: true, changed: false, message: "Grok refresh skipped", skippedReason: "refresh-only" };
+}
+
+function isSymlink(path: string): boolean {
+  try { return lstatSync(path).isSymbolicLink(); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 export function injectGrokConfig(
   port: number,
   models: GrokInjectModel[],
   opts: {
     grokHome?: string;
     hostname?: string;
+    probeHostname?: string;
+    refreshOnly?: { admit: () => boolean };
     excluded?: ReadonlySet<string>;
     /** Unfiltered known ids used only to distinguish hidden current models from retired ones. */
     catalogModelIds?: ReadonlySet<string>;
@@ -1083,6 +1086,12 @@ export function injectGrokConfig(
     comboPublicModelIds?: ReadonlySet<string>;
   } = {},
 ): GrokInjectResult {
+  const writersOff = (): GrokInjectResult | null => {
+    const message = clientWriteRefusal();
+    return message === null ? null : { ok: false, changed: false, message, skippedReason: "client-writers" };
+  };
+  const off = writersOff();
+  if (off) return off;
   const grokHome = resolveGrokHome(opts.grokHome);
   if (!isDirectory(grokHome)) {
     return {
@@ -1102,10 +1111,11 @@ export function injectGrokConfig(
   // at all here; the user configures models manually, outside our fence, where nothing we do
   // can clobber their credential.
   if (!isLoopbackHostname(opts.hostname)) {
+    if (opts.refreshOnly) return refreshOnlySkipped();
     const removed = stripGrokConfig({ ...(opts.grokHome !== undefined ? { grokHome: opts.grokHome } : {}) });
     const cleanup = removed.changed
       ? " Removed the previously generated block, which pointed at a loopback address."
-      : "";
+      : removed.ok ? "" : ` A previously generated block may remain. ${removed.message}`;
     return {
       ok: true, // a deliberate policy skip, not a failure — it must never block startup
       changed: removed.changed,
@@ -1120,102 +1130,152 @@ export function injectGrokConfig(
   const configPath = join(grokHome, "config.toml");
   const backupPath = join(grokHome, "config.toml.bak-opencodex");
   try {
-    const configExisted = existsSync(configPath);
-    const rawContent = configExisted ? readFileSync(configPath, "utf8") : "";
-    const eol = dominantEol(rawContent);
-    const originalContent = applyEol(rawContent, "\n");
-    const originalRegion = findManagedRegion(originalContent);
-    // Ambiguous fence: refuse before the sweep, or "outside the region" could mean the
-    // entire file.
-    if (originalRegion?.orphaned) return orphanedMarkerResult("injection");
-    const previousManagedModels = managedModelAliases(originalContent, originalRegion);
+    const locked = withConfigWriteLock(configPath, (held): GrokInjectResult => {
+      const rawBytes = readFileBytesOrNull(configPath), configExisted = rawBytes !== null;
+      const rawContent = rawBytes !== null ? editableText(rawBytes, configPath) : "";
+      const eol = dominantEol(rawContent);
+      const originalContent = applyEol(rawContent, "\n");
+      const originalRegion = findManagedRegion(originalContent);
+      if (opts.refreshOnly && (!configExisted || !originalRegion || originalRegion.orphaned
+        || !opts.refreshOnly.admit() || isSymlink(configPath) || isSymlink(backupPath))) {
+        return refreshOnlySkipped();
+      }
+      // Ambiguous fence: refuse before the sweep, or "outside the region" could mean the
+      // entire file.
+      if (originalRegion?.orphaned) return orphanedMarkerResult("injection");
+      const previousManagedModels = managedModelAliases(originalContent, originalRegion);
 
-    // Adopt our own pre-fence entries (#511) BEFORE reserving user aliases, so the stale
-    // duplicate is replaced instead of routed around forever. Runs inside the normalized
-    // window so the user's dominant EOL is still restored below.
-    // Durably marked rows use the full UNFILTERED catalog: explicitly excluded and otherwise
-    // hidden current models must still lose stale generated tables. Ambiguous pre-marker legacy
-    // rows are migrated only when this write emits their replacement. Direct callers that do not
-    // have a separate catalog keep the historical `models` behavior.
-    const catalogModelIds = opts.catalogModelIds ?? new Set(models.map(model => model.id));
-    const emittedModelIds = new Set(models
-      .filter(model => !opts.excluded?.has(model.id))
-      .map(model => model.id));
-    const orphans = findOpencodexOrphans(originalContent, originalRegion)
-      .filter(orphan =>
-        // A provider table carries no alias and no model id: its strict predicate (our key
-        // + loopback + durable marker) is itself the deletion authority, and a leftover
-        // collides with the regenerated provider table (duplicate key).
-        orphan.alias === ""
-        || (orphan.ownership === "legacy"
-          // A legacy fingerprint is not durable deletion authority. Migrate it only when this
-          // same write will replace the row with a marked managed table.
-          ? emittedModelIds.has(orphan.modelId)
-          : catalogModelIds.has(orphan.modelId)
-            || isDisabledProviderModelId(
-              orphan.modelId,
-              opts.disabledProviderNamespaces,
-              opts.comboPublicModelIds,
-            )));
-    const content = removeOrphanTables(originalContent, orphans);
-    // Removing bytes above the fence MOVES it: recompute rather than adjust arithmetic,
-    // so the splice below cannot cut the file in the wrong place.
-    const region = orphans.length > 0 ? findManagedRegion(content) : originalRegion;
+      // Adopt our own pre-fence entries (#511) BEFORE reserving user aliases, so the stale
+      // duplicate is replaced instead of routed around forever. Runs inside the normalized
+      // window so the user's dominant EOL is still restored below.
+      // Durably marked rows use the full UNFILTERED catalog: explicitly excluded and otherwise
+      // hidden current models must still lose stale generated tables. Ambiguous pre-marker legacy
+      // rows are migrated only when this write emits their replacement. Direct callers that do not
+      // have a separate catalog keep the historical `models` behavior.
+      const catalogModelIds = opts.catalogModelIds ?? new Set(models.map(model => model.id));
+      const emittedModelIds = new Set(models
+        .filter(model => !opts.excluded?.has(model.id))
+        .map(model => model.id));
+      const orphans = findOpencodexOrphans(originalContent, originalRegion)
+        .filter(orphan =>
+          // A provider table carries no alias and no model id: its strict predicate (our key
+          // + loopback + durable marker) is itself the deletion authority, and a leftover
+          // collides with the regenerated provider table (duplicate key).
+          orphan.alias === ""
+          || (orphan.ownership === "legacy"
+            // A legacy fingerprint is not durable deletion authority. Migrate it only when this
+            // same write will replace the row with a marked managed table.
+            ? emittedModelIds.has(orphan.modelId)
+            : catalogModelIds.has(orphan.modelId)
+              || isDisabledProviderModelId(
+                orphan.modelId,
+                opts.disabledProviderNamespaces,
+                opts.comboPublicModelIds,
+              )));
+      const content = removeOrphanTables(originalContent, orphans);
+      // Removing bytes above the fence MOVES it: recompute rather than adjust arithmetic,
+      // so the splice below cannot cut the file in the wrong place.
+      const region = orphans.length > 0 ? findManagedRegion(content) : originalRegion;
 
-    const block = buildGrokManagedBlock(port, models, opts.hostname, userModelAliases(content, region), opts.excluded);
-    let nextContent: string;
-    if (region) {
-      nextContent = content.slice(0, region.start) + block + content.slice(region.end);
-    } else if (content.length === 0) {
-      nextContent = `${block}\n`;
-    } else {
-      // Exactly ONE separator newline, always. The old rule ("\n\n" when the file lacked a
-      // trailing newline) made two different originals — "X" and "X\n" — produce byte-identical
-      // files, so strip could not restore both. One newline keeps injection injective: the
-      // user's own terminator is preserved verbatim and strip can undo exactly what we added.
-      nextContent = `${content}\n${block}\n`;
-    }
+      const buildCandidate = (reservedAliases: ReadonlySet<string>): string => {
+        const block = buildGrokManagedBlock(port, models, opts.probeHostname ?? opts.hostname, reservedAliases, opts.excluded);
+        let candidate: string;
+        if (region) {
+          candidate = content.slice(0, region.start) + block + content.slice(region.end);
+        } else if (content.length === 0) {
+          candidate = `${block}\n`;
+        } else {
+          candidate = `${content}\n${block}\n`;
+        }
 
-    // Repoint every model selector at whichever managed alias survived. Compare both swept
-    // out-of-fence tables and the PREVIOUS managed block: ordinary exclusion removes only the
-    // latter, so tying cleanup to `orphans` made the #2830 path dead code.
-    const nextManagedModels = managedModelAliases(nextContent, findManagedRegion(nextContent));
-    const survivors = new Map<string, string>();
-    for (const [alias, modelId] of nextManagedModels) {
-      if (!survivors.has(modelId)) survivors.set(modelId, alias);
-    }
-    const replacements = new Map<string, string | null>();
-    for (const removed of [
-      // Provider orphans carry no alias and no model id: there is nothing to repoint, and
-      // an empty alias must never enter the rename map.
-      ...orphans.filter(orphan => orphan.alias !== "")
-        .map(orphan => ({ alias: orphan.alias, modelId: orphan.modelId })),
-      ...[...previousManagedModels].map(([alias, modelId]) => ({ alias, modelId })),
-    ]) {
-      if (nextManagedModels.get(removed.alias) === removed.modelId) continue;
-      const replacement = survivors.get(removed.modelId) ?? null;
-      if (replacement !== removed.alias) replacements.set(removed.alias, replacement);
-    }
-    nextContent = rewriteAliasReferences(nextContent, replacements);
+        // Repoint selectors after allocation, so parsing below checks the actual write bytes.
+        const nextManagedModels = managedModelAliases(candidate, findManagedRegion(candidate));
+        const survivors = new Map<string, string>();
+        for (const [alias, modelId] of nextManagedModels) {
+          if (!survivors.has(modelId)) survivors.set(modelId, alias);
+        }
+        const replacements = new Map<string, string | null>();
+        for (const removed of [
+          ...orphans.filter(orphan => orphan.alias !== "")
+            .map(orphan => ({ alias: orphan.alias, modelId: orphan.modelId })),
+          ...[...previousManagedModels].map(([alias, modelId]) => ({ alias, modelId })),
+        ]) {
+          if (nextManagedModels.get(removed.alias) === removed.modelId) continue;
+          const replacement = survivors.get(removed.modelId) ?? null;
+          if (replacement !== removed.alias) replacements.set(removed.alias, replacement);
+        }
+        return rewriteAliasReferences(candidate, replacements);
+      };
 
-    const output = applyEol(nextContent, eol);
-    if (output === rawContent) {
-      return { ok: true, changed: false, message: "Grok config already contains the current opencodex managed block." };
-    }
-    // Back up before a first-time fence write AND before any sweep, since adopting an orphan
-    // deletes a table the user has in their file. Previously the adjacent-orphan layout got a
-    // backup only as a side effect of the fence being destroyed (which made `region` falsy);
-    // preserving the fence must not silently drop that safety net.
-    if (configExisted && (!region || orphans.length > 0)) copyBackupOnce(configPath, backupPath);
-    atomicWriteFile(configPath, output);
-    return {
-      ok: true,
-      changed: true,
-      message: region
-        ? "Updated the opencodex managed block in Grok config."
-        : "Added the opencodex managed block to Grok config.",
-    };
+      const userContent = region ? content.slice(0, region.start) + content.slice(region.end) : content;
+      let userContentValid = false;
+      try {
+        Bun.TOML.parse(userContent);
+        userContentValid = true;
+      } catch {
+        // Preserve the old, conservative reservation and write behavior for malformed user TOML.
+      }
+      let nextContent: string;
+      if (!userContentValid) {
+        nextContent = buildCandidate(userModelAliases(content, region, true));
+      } else {
+        const validCandidate = (includeNested: boolean): string | null => {
+          let candidate: string;
+          try {
+            candidate = buildCandidate(userModelAliases(content, region, includeNested));
+          } catch (error) {
+            if (error instanceof Error && error.message === "Grok config rewrite refused: Bun could not parse the TOML document safely.") return null;
+            throw error;
+          }
+          try {
+            Bun.TOML.parse(applyEol(candidate, eol));
+            return candidate;
+          } catch {
+            return null;
+          }
+        };
+        nextContent = validCandidate(false) ?? validCandidate(true) ?? "";
+        if (nextContent === "") {
+          throw new Error("Grok config injection refused: neither alias choice produced valid TOML after model-reference rewriting.");
+        }
+      }
+
+      const output = applyEol(nextContent, eol);
+      if (output === rawContent) {
+        return { ok: true, changed: false, message: "Grok config already contains the current opencodex managed block." };
+      }
+      // Again under the lock, right before the first write.
+      const offNow = writersOff();
+      if (offNow) return offNow;
+      // Back up before a first-time fence write AND before any sweep, since adopting an orphan
+      // deletes a table the user has in their file.
+      if (opts.refreshOnly) {
+        const refreshOnly = opts.refreshOnly;
+        publishConfigWrite(configPath, held, (destination, hooks) => atomicWriteFileNoFollow(destination, output, undefined, {
+          ...hooks,
+          validateBeforeRename: () => {
+            try {
+              hooks.validateBeforeRename?.(destination);
+              if (!refreshOnly.admit() || !lstatSync(configPath).isFile()
+                || !sameFileBytes(configPath, rawBytes)) throw new Error();
+            } catch { throw new GrokRefreshOnlyRefusal(); }
+          },
+        }));
+      } else {
+        publishGrok(configPath, held, rawBytes, output, configExisted && (!region || orphans.length > 0) ? backupPath : undefined);
+      }
+      return {
+        ok: true,
+        changed: true,
+        message: region
+          ? "Updated the opencodex managed block in Grok config."
+          : "Added the opencodex managed block to Grok config.",
+      };
+    });
+    if (!locked.ok) return grokConfigLockRefusal(locked);
+    return locked.value;
   } catch (error) {
+    if (error instanceof GrokRefreshOnlyRefusal) return refreshOnlySkipped();
     return errorResult("inject", error);
   }
 }
@@ -1237,100 +1297,102 @@ export function stripGrokConfig(opts: { grokHome?: string } = {}): GrokInjectRes
   }
 
   try {
-    const rawContent = readFileSync(configPath, "utf8");
-    const eol = dominantEol(rawContent);
-    const content = applyEol(rawContent, "\n");
-    const originalRegion = findManagedRegion(content);
-    if (originalRegion?.orphaned) return orphanedMarkerResult("cleanup");
+    const locked = withConfigWriteLock(configPath, (held): GrokInjectResult => {
+      const rawBytes = readFileSync(configPath), rawContent = editableText(rawBytes, configPath);
+      const eol = dominantEol(rawContent);
+      const content = applyEol(rawContent, "\n");
+      const originalRegion = findManagedRegion(content);
+      if (originalRegion?.orphaned) return orphanedMarkerResult("cleanup");
 
-    // Remove the fence against its ORIGINAL offsets first. A pre-fence orphan's span is clamped
-    // at the fence start and can include the separator newline injection added. Sweeping that
-    // orphan first and then applying this separator undo would remove one additional USER newline.
-    let stripped: string;
-    let orphanCount = 0;
-    if (originalRegion) {
-      const fullOrphans = findOpencodexOrphans(content, originalRegion)
-        .filter(orphan => orphan.ownership === "explicit");
-      let removalEnd = originalRegion.end;
-      if (content.startsWith("\n", removalEnd)) removalEnd += 1;
-      let prefix = content.slice(0, originalRegion.start);
-      const restOfFile = content.slice(removalEnd);
-      // Undo the single separator newline injection added. Two cases, mirroring inject:
-      //   "X\n"  -> "X\n" + "\n" + block  => prefix ends "\n\n", drop one.
-      //   "X"    -> "X"   + "\n" + block  => prefix ends "\n" at EOF, drop it.
-      // A block the user has appended content after is left alone: we never shrink their bytes.
-      if (prefix.endsWith("\n\n")) prefix = prefix.slice(0, -1);
-      else if (restOfFile.length === 0 && prefix.endsWith("\n")) prefix = prefix.slice(0, -1);
-      // Keep the old fence boundary while sweeping. Concatenating first would let the last
-      // pre-fence orphan absorb comment-only or bare-key user content appended after the fence.
-      const prefixOrphans = findOpencodexOrphans(prefix, null)
-        .filter(orphan => orphan.ownership === "explicit");
-      const tailOrphans = findOpencodexOrphans(restOfFile, null)
-        .filter(orphan => orphan.ownership === "explicit");
-      const removedAliases = new Set(
-        [...fullOrphans, ...prefixOrphans, ...tailOrphans]
-          .map(orphan => orphan.alias)
-          // Provider orphans carry no alias; their ranges above already removed the table.
-          .filter(alias => alias !== ""),
-      );
-      // The backup must cover every removed TABLE, not just aliased rows: provider-only
-      // orphans carry no alias and would otherwise be swept without any backup.
-      orphanCount = new Set(
-        [...fullOrphans, ...prefixOrphans, ...tailOrphans]
-          .flatMap(orphan => orphanRanges([orphan])),
-      ).size;
-      const fullRanges = orphanRanges(fullOrphans);
-      const prefixRanges = [
-        ...orphanRanges(prefixOrphans),
-        ...fullRanges.filter(range => range.end <= originalRegion.start),
-      ];
-      const tailRanges = [
-        ...orphanRanges(tailOrphans),
-        ...fullRanges
-          .filter(range => range.start >= removalEnd)
-          .map(range => ({ start: range.start - removalEnd, end: range.end - removalEnd })),
-      ];
-      // Preserve the original fence as a structural boundary while cleaning references too.
-      // Joining first can re-parent a headerless tail under the last table in `prefix`.
-      stripped = removeAliasReferences(
-        removeTableRanges(prefix, prefixRanges),
-        removedAliases,
-      ) + removeAliasReferences(
-        removeTableRanges(restOfFile, tailRanges),
-        removedAliases,
-        false,
-      );
-    } else {
-      // Retired or otherwise non-emitted OpenCodex tables may intentionally remain outside the
-      // fence while the integration is enabled. Teardown owns those strictly identified tables
-      // even after Grok has re-serialized the file and dropped our marker comments.
-      const orphans = findOpencodexOrphans(content, null)
-        .filter(orphan => orphan.ownership === "explicit");
-      if (orphans.length === 0) {
-        return { ok: true, changed: false, message: "No opencodex managed block found in Grok config." };
+      // Remove the fence against its ORIGINAL offsets first. A pre-fence orphan's span is clamped
+      // at the fence start and can include the separator newline injection added. Sweeping that
+      // orphan first and then applying this separator undo would remove one additional USER newline.
+      let stripped: string;
+      let orphanCount = 0;
+      if (originalRegion) {
+        const fullOrphans = findOpencodexOrphans(content, originalRegion)
+          .filter(orphan => orphan.ownership === "explicit");
+        let removalEnd = originalRegion.end;
+        if (content.startsWith("\n", removalEnd)) removalEnd += 1;
+        let prefix = content.slice(0, originalRegion.start);
+        const restOfFile = content.slice(removalEnd);
+        // Undo the single separator newline injection added. Two cases, mirroring inject:
+        //   "X\n"  -> "X\n" + "\n" + block  => prefix ends "\n\n", drop one.
+        //   "X"    -> "X"   + "\n" + block  => prefix ends "\n" at EOF, drop it.
+        // A block the user has appended content after is left alone: we never shrink their bytes.
+        if (prefix.endsWith("\n\n")) prefix = prefix.slice(0, -1);
+        else if (restOfFile.length === 0 && prefix.endsWith("\n")) prefix = prefix.slice(0, -1);
+        // Keep the old fence boundary while sweeping. Concatenating first would let the last
+        // pre-fence orphan absorb comment-only or bare-key user content appended after the fence.
+        const prefixOrphans = findOpencodexOrphans(prefix, null)
+          .filter(orphan => orphan.ownership === "explicit");
+        const tailOrphans = findOpencodexOrphans(restOfFile, null)
+          .filter(orphan => orphan.ownership === "explicit");
+        const removedAliases = new Set(
+          [...fullOrphans, ...prefixOrphans, ...tailOrphans]
+            .map(orphan => orphan.alias)
+            // Provider orphans carry no alias; their ranges above already removed the table.
+            .filter(alias => alias !== ""),
+        );
+        // The backup must cover every removed TABLE, not just aliased rows: provider-only
+        // orphans carry no alias and would otherwise be swept without any backup.
+        orphanCount = new Set(
+          [...fullOrphans, ...prefixOrphans, ...tailOrphans]
+            .flatMap(orphan => orphanRanges([orphan])),
+        ).size;
+        const fullRanges = orphanRanges(fullOrphans);
+        const prefixRanges = [
+          ...orphanRanges(prefixOrphans),
+          ...fullRanges.filter(range => range.end <= originalRegion.start),
+        ];
+        const tailRanges = [
+          ...orphanRanges(tailOrphans),
+          ...fullRanges
+            .filter(range => range.start >= removalEnd)
+            .map(range => ({ start: range.start - removalEnd, end: range.end - removalEnd })),
+        ];
+        // Preserve the original fence as a structural boundary while cleaning references too.
+        // Joining first can re-parent a headerless tail under the last table in `prefix`.
+        stripped = removeAliasReferences(
+          removeTableRanges(prefix, prefixRanges),
+          removedAliases,
+        ) + removeAliasReferences(
+          removeTableRanges(restOfFile, tailRanges),
+          removedAliases,
+          false,
+        );
+      } else {
+        // Retired or otherwise non-emitted OpenCodex tables may intentionally remain outside the
+        // fence while the integration is enabled. Teardown owns those strictly identified tables
+        // even after Grok has re-serialized the file and dropped our marker comments.
+        const orphans = findOpencodexOrphans(content, null)
+          .filter(orphan => orphan.ownership === "explicit");
+        if (orphans.length === 0) {
+          return { ok: true, changed: false, message: "No opencodex managed block found in Grok config." };
+        }
+        orphanCount = orphans.length;
+        stripped = removeOrphanTables(content, orphans);
+        stripped = removeAliasReferences(
+          stripped,
+          new Set(orphans.map(orphan => orphan.alias).filter(alias => alias !== "")),
+        );
       }
-      orphanCount = orphans.length;
-      stripped = removeOrphanTables(content, orphans);
-      stripped = removeAliasReferences(
-        stripped,
-        new Set(orphans.map(orphan => orphan.alias).filter(alias => alias !== "")),
-      );
-    }
-    if (orphanCount > 0) copyBackupOnce(configPath, join(grokHome, "config.toml.bak-opencodex"));
-    atomicWriteFile(configPath, applyEol(stripped, eol));
+      publishGrok(configPath, held, rawBytes, applyEol(stripped, eol), orphanCount > 0 ? join(grokHome, "config.toml.bak-opencodex") : undefined);
 
-    return {
-      ok: true,
-      changed: true,
-      message: originalRegion
-        ? "Removed the opencodex managed block from Grok config."
-        : "Removed stale opencodex-managed model entries from Grok config.",
-    };
+      return {
+        ok: true,
+        changed: true,
+        message: originalRegion
+          ? "Removed the opencodex managed block from Grok config."
+          : "Removed stale opencodex-managed model entries from Grok config.",
+      };
+    });
+    if (!locked.ok) return grokConfigLockRefusal(locked);
+    return locked.value;
   } catch (error) {
     return errorResult("strip", error);
   }
 }
-/** Decode a TOML basic-string body: JSON-compatible escapes plus TOML's \uXXXX / \UXXXXXXXX. */
 function decodeTomlBasicString(body: string): string {
   return body.replace(
     /\\(u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)/g,

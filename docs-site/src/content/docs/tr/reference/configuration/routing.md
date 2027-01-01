@@ -43,13 +43,7 @@ olabileceğinde açık ad alanları kullanın.
 
 ### Engellenen model yeniden yönlendirmeleri
 
-`blockedModelRedirects`, varsayılan olarak ayarlanmamış, tam çözümlenmiş model
-kimliği değiştirmelerinden oluşan isteğe bağlı üst düzey bir
-`Record<string, string>` eşlemesidir. Yukarıdaki çözümleme sırasından sonra
-çalışır: bir eşleşme önceden seçilmiş sağlayıcı ve hesap rotasını korur, yalnızca
-yukarı akış model kimliğini değiştirir ve rota nedenini
-`blocked-model-redirect` olarak kaydeder. Anahtarın atlanması yönlendirmeyi
-değiştirmez.
+`blockedModelRedirects`, varsayılan olarak tanımlanmayan isteğe bağlı bir tam eşleşme tablosudur. Çıplak model anahtarı sağlayıcı, hesap ve takma ad çözümlendikten sonra uygulanır. Başka bir yapılandırılmış sağlayıcıyı açıkça belirtmeyen hedef, değer `/` içerse bile seçilen sağlayıcı ve hesapta model kimliğini yalnızca bir kez değiştirir. Yalnızca başka bir yapılandırılmış sağlayıcıyı açıkça belirten hedef sağlayıcıyı değiştirir; bu durumda `<kaynak-sağlayıcı>/<çözümlenmiş-model>` anahtarı çıplak anahtardan önce gelir. Zincir en fazla beş geçişe izin verir ve döngüleri saptar. Sabitlenmiş hesap seçicisi başka sağlayıcıya geçemez. Hedef kendi kimlik bilgilerini ve kotalarını kullanır; yönlendirme nedeni `blocked-model-redirect` olur.
 
 ```json
 {
@@ -107,13 +101,15 @@ aileleri kullanamaz.
 
 | Anahtar | Tip | Varsayılan | Anlamı |
 | --- | --- | --- | --- |
-| `targets` | `{ provider: string; model: string; weight?: number }[]` | gerekli | Sıralı somut rotalar. `weight` 1–10000 arasındadır ve varsayılan olarak `1`'dir. |
-| `strategy?` | `"failover" \| "round-robin" \| "random" \| "least-used" \| "reset-window"` | `"failover"` | Seçim stratejisi. Hedef sırası `failover` önceliğini belirler; `weight` değerleri `round-robin` ve `random` seçimlerini biçimlendirir; `least-used` kaydedilen başarılı istekleri izler; `reset-window` en yakın kota sıfırlamasını izler. |
+| `targets` | `{ provider: string; model: string; weight?: number; modelProfile?: string; costTier?: "low" \| "medium" \| "high" }[]` | gerekli | Sıralı somut rotalar. `provider`, bir hedefi kayıtlı Codex hesabına bağlamak için `codexAccountNamespaces` içinde yapılandırılmış bir seçiciyi adlandırabilir; bkz. [Codex hesap ad alanı hedefleri](/guides/combos/#codex-account-namespace-targets). `weight` 1–10000 arasındadır ve varsayılan olarak `1`'dir. İsteğe bağlı JEV meta verileri: `modelProfile`, en fazla 512 karakterlik doğrulanmış bir nottur ve `decisionTrustModelProfiles: true` olup yerleşik profil yoksa TypeSafe ve System One için güvenilir bir `instructions.model_profiles` girdisi olur; etkinleştirildiğinde Decisions çözümlenmiş profili seçim açıklamalarında kullanır ve model arka ucu seçenek açıklamalarına ekler; `costTier`, operatör tarafından atanan göreli kaynak maliyet katmanıdır (API `null` temizler). `costTier` yalnızca karar kanıtı olarak kullanılır. Bkz. [JEV için operatör model profilleri ve maliyet katmanları](/tr/guides/combos/#operator-model-profiles-and-cost-tiers-for-jev). |
+| `strategy?` | `"failover" \| "round-robin" \| "random" \| "least-used" \| "reset-window" \| "jev"` | `"failover"` | Seçim stratejisi. Hedef sırası `failover` önceliğini belirler; `weight` değerleri `round-robin` ve `random` seçimlerini biçimlendirir; `least-used` kaydedilen başarılı istekleri izler; `reset-window` en yakın kota sıfırlamasını izler; `jev` ilk uygun hedef ve effort için tek bir sınırlı karar verir, ardından normal sıralı fallback'i kullanır. |
 | `stickyLimit?` | `number` | `1` | Tek bir round-robin grubunda tutulan başarılı istekler. Aralık 1–100. |
-| `defaultEffort?` | `"low" \| "medium" \| "high" \| "xhigh" \| "max" \| "ultra" \| null` | ayarlanmamış | Yalnızca arayan çabayı atladığında ve seçilen hedef istenen basamağı bildirdiğinde uygulanır. |
+| `defaultEffort?` | `"low" \| "medium" \| "high" \| "xhigh" \| "max" \| "ultra" \| null` | ayarlanmamış | `defaultEffort`, combo varsayılanı null değilse ve hedefin desteklenen seviye listesi bilinen ve boş olmayan bir listeyse eksik `reasoning.effort` değerini doldurur. Yapılandırılmış değer destekleniyorsa korunur; değilse bu değeri aşmayan en yüksek desteklenen seviye, böyle bir seviye yoksa en düşük desteklenen seviye kullanılır. Liste bilinmiyor veya boşsa varsayılan eklenmez. |
+| `reasoningEffortMode?` | `"strict" \| "adaptive"` | `"strict"` | `"strict"`, boş listeler dahil bilinen hedef seviye listelerinin kesişimini alır; `"adaptive"` boş listeleri çıkarır. Bilinmeyen listeler iki modda da kesişimi sınırlamaz. Gönderimde açıkça boş listeler iki modda effort/thinking denetimlerini kaldırır; bilinmeyen listeler bunu yalnızca adaptive modunda yapar. `reasoning.summary` korunur. Bilinen boş olmayan hedeflerin effort çözümü ve hedef seçimi/sırası değişmez. |
 | `alias?` | `string` | — | Kurallı seçici slug'ı yerine isteğe bağlı genel model kimliği. |
 | `nativeAlias?` | `boolean` | `false` | Şu anda desteklenen bir yalın yerel kimliğin yalnızca o niteliksiz kimlik için öncelikli olmasına izin verin. Yalın `gpt-5.6-*` kimlikleri Codex Havuz/Direct kimlik bilgilerini kullanır. Hesap nitelikli rotalar ayrı kalır. `openai-apikey/gpt-5.6-*` gibi sağlayıcı nitelikli rotalar yapılandırılmış API anahtarı rotalarını kullanır ve asla yerel takma ada düşmez. |
 | `displayName?` | `string` | — | Yalnızca görüntüleme amaçlı katalog etiketi, yerel bir takma ad için gerekli ve boş olmamalıdır. |
+| `decisionTrustModelProfiles?` | `boolean` | `false` | Yalnızca JEV. `true`, yerleşik profil yoksa her hedefin `modelProfile` notunu TypeSafe ve System One için güvenilir `instructions.model_profiles` girdisi olarak kullanır; yerleşik profiller yetkili kalır. Yalnızca etkinken Decisions ham not yerine çözümlenmiş profili seçim açıklamalarında kullanır ve model arka ucu seçenek açıklamalarına ekler. Uygunluğu veya effort izin listelerini değiştirmez; atlandığında veya `false` olduğunda güvenilir profil genişletmesi eklenmez, ancak yapılandırılmış maliyet katmanları yükü yine etkiler. |
 
 ```json
 {
@@ -310,4 +306,3 @@ değişmeden ayrıştırılır. Geçmiş dizini tek kullanımlıktır -
 otomatik bir yeniden oluşturmayı tetikler; `ocx logs rebuild-index` bunu zorlar.
 Bu sistemdeki hiçbir şey ağırlıkları, bütçeleri veya aday kümelerini otomatik
 olarak ayarlamaz.
-

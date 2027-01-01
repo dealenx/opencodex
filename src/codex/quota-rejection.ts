@@ -1,4 +1,5 @@
 import { readBoundedResponseBody } from "../lib/bounded-body";
+import { isCodexTerminalAuthCode } from "./quota-refresh-outcome";
 
 const RESET_ELIGIBLE_CODE_VALUES = [
   "usage_limit_exceeded",
@@ -8,14 +9,28 @@ const RESET_ELIGIBLE_CODE_VALUES = [
 export type CodexResetEligibleExhaustionCode =
   (typeof RESET_ELIGIBLE_CODE_VALUES)[number];
 
-export type CodexPreStreamRejectionKind =
+/** Upstream codes that name an ORGANIZATION- or PROJECT-scoped exhaustion. */
+const SCOPED_EXHAUSTION_CODE_VALUES = [
+  "credit_balance_exhausted",
+  "organization_spend_limit_exceeded",
+  "project_spend_limit_exceeded",
+  "organization_usage_limit_exceeded",
+] as const;
+
+type CodexScopedExhaustionCode =
+  (typeof SCOPED_EXHAUSTION_CODE_VALUES)[number];
+
+type CodexPreStreamRejectionKind =
   | "reset-eligible-exhaustion"
+  | "scoped-quota-exhaustion"
   | "generic-rate-limit"
   | "unverified-billing-or-quota"
   | "transient-server-error"
   | "authentication-error"
   | "permission-error"
   | "other";
+
+export type CodexForbiddenDenial = "workspace" | "entitlement" | "authentication";
 
 export interface CodexPreStreamRejection {
   kind: CodexPreStreamRejectionKind;
@@ -24,21 +39,18 @@ export interface CodexPreStreamRejection {
   resetCreditEligible: boolean;
   semanticCode?: CodexResetEligibleExhaustionCode;
   /**
-   * Structured denial evidence for a 403. Present only when the upstream body names a
-   * workspace/entitlement denial, which proves the CREDENTIAL is valid and the account
-   * simply lacks access here (#1789). Status alone can never set this.
+   * The organization- or project-scoped exhaustion code the upstream body named, when it named
+   * one. Never accompanied by `semanticCode`: the two sets are disjoint, and only `semanticCode`
+   * may authorize a reset credit.
    */
-  denial?: "workspace" | "entitlement";
+  scopedExhaustionCode?: CodexScopedExhaustionCode;
+  /**
+   * Structured denial evidence for a 403. Status alone supplies no credential evidence.
+   */
+  denial?: CodexForbiddenDenial;
 }
 
-/**
- * Upstream codes that identify a WORKSPACE denial rather than a bad credential.
- *
- * #1789: a K12 account whose credential validates and whose WHAM usage returns 200 still
- * gets 403 `codex_workspace_access_denied` on a routed prompt. Treating that as a credential
- * failure tells the user to re-authenticate a credential that is already valid, and the loop
- * repeats forever.
- */
+/** Upstream codes that identify a WORKSPACE denial rather than a bad credential. */
 const WORKSPACE_DENIAL_CODES: ReadonlySet<string> = new Set([
   "codex_workspace_access_denied",
   "workspace_access_denied",
@@ -49,11 +61,10 @@ const ENTITLEMENT_DENIAL_CODES: ReadonlySet<string> = new Set([
   "entitlement_missing",
 ]);
 
-/** Read a structured denial code out of a 403 body. Fails closed to undefined. */
 async function denialFromResponse(
   response: Response,
   signal?: AbortSignal,
-): Promise<"workspace" | "entitlement" | undefined> {
+): Promise<CodexForbiddenDenial | undefined> {
   try {
     const body = await readBoundedResponseBody(response.clone(), { signal, fatalUtf8: true });
     if (!body.displaySafe || body.truncated || !body.text.trim()) return undefined;
@@ -63,10 +74,8 @@ async function denialFromResponse(
     if (code === undefined) return undefined;
     if (WORKSPACE_DENIAL_CODES.has(code)) return "workspace";
     if (ENTITLEMENT_DENIAL_CODES.has(code)) return "entitlement";
-    return undefined;
+    return isCodexTerminalAuthCode(code) ? "authentication" : undefined;
   } catch {
-    // Same fail-closed rule as the exhaustion classifier: an unreadable body must not
-    // downgrade a credential failure into a workspace one.
     return undefined;
   }
 }
@@ -78,25 +87,34 @@ function ownStringField(container: Record<string, unknown>, field: string): stri
     : undefined;
 }
 
-/** Own-property `code` lookup at the top level or under `error` / `detail`. No coercion or accessors. */
+/** Require a consistent own-property code across the supported envelopes. */
 function structuredDenialCode(payload: unknown): string | undefined {
   if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return undefined;
   const record = payload as Record<string, unknown>;
-  const direct = ownStringField(record, "code");
-  if (direct !== undefined) return direct;
-
+  let code = ownStringField(record, "code");
   for (const field of ["error", "detail"] as const) {
     const descriptor = Object.getOwnPropertyDescriptor(record, field);
     if (!descriptor || !("value" in descriptor)) continue;
     const nested = descriptor.value;
     if (nested === null || typeof nested !== "object" || Array.isArray(nested)) continue;
-    const code = ownStringField(nested as Record<string, unknown>, "code");
-    if (code !== undefined) return code;
+    const nestedCode = ownStringField(nested as Record<string, unknown>, "code");
+    if (nestedCode === undefined) continue;
+    if (code !== undefined && code !== nestedCode) return undefined;
+    code = nestedCode;
   }
-  return undefined;
+  return code;
 }
 
 const RESET_ELIGIBLE_CODES: ReadonlySet<string> = new Set(RESET_ELIGIBLE_CODE_VALUES);
+const SCOPED_EXHAUSTION_CODES: ReadonlySet<string> = new Set(SCOPED_EXHAUSTION_CODE_VALUES);
+const ACCOUNT_EXHAUSTION_CODES: ReadonlySet<string> = new Set(["usage_limit_reached", "usage_limit_exceeded"]);
+const USAGE_LIMIT_CODES: ReadonlySet<string> = new Set([
+  ...RESET_ELIGIBLE_CODES, ...SCOPED_EXHAUSTION_CODES, ...ACCOUNT_EXHAUSTION_CODES,
+]);
+
+export function containsCodexResponseOutput(record: Record<string, unknown>): boolean {
+  return ["output", "response", "tool_calls", "choices"].some(key => Object.hasOwn(record, key));
+}
 
 const TRANSIENT_SERVER_STATUSES = new Set([500, 502, 503, 504, 520, 521, 522]);
 const JSON_NUMBER_PATTERN = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
@@ -107,6 +125,7 @@ function rejection(
   options: {
     alternateRetryEligible?: boolean;
     semanticCode?: CodexResetEligibleExhaustionCode;
+    scopedExhaustionCode?: CodexScopedExhaustionCode;
   } = {},
 ): CodexPreStreamRejection {
   return {
@@ -115,6 +134,7 @@ function rejection(
     alternateRetryEligible: options.alternateRetryEligible === true,
     resetCreditEligible: options.semanticCode !== undefined,
     ...(options.semanticCode ? { semanticCode: options.semanticCode } : {}),
+    ...(options.scopedExhaustionCode ? { scopedExhaustionCode: options.scopedExhaustionCode } : {}),
   };
 }
 
@@ -210,9 +230,19 @@ function isUnsafeJsonDocument(text: string): boolean {
   }
 }
 
-function exactResetEligibleCode(
+/**
+ * Read the one exact, unambiguous code a container declares, and only if it is in `allowed`.
+ *
+ * Generic over the allowed set so the reset-eligible and organization-scoped classifications
+ * share one parser. They must: the strictness here -- a `code`/`type` pair that disagrees is
+ * rejected rather than resolved, and no trimming or case folding is applied -- is what keeps a
+ * near-miss from being read as an exact upstream code, and a second hand-written copy would
+ * drift away from that.
+ */
+function exactAllowedCode(
   container: Record<string, unknown>,
-): CodexResetEligibleExhaustionCode | undefined {
+  allowed: ReadonlySet<string>,
+): string | undefined {
   const hasCode = hasOwnField(container, "code");
   const hasType = hasOwnField(container, "type");
   if (!hasCode && !hasType) return undefined;
@@ -226,50 +256,91 @@ function exactResetEligibleCode(
 
   const value = hasCode ? code : type;
   if (typeof value !== "string") return undefined;
-  return RESET_ELIGIBLE_CODES.has(value as CodexResetEligibleExhaustionCode)
-    ? value as CodexResetEligibleExhaustionCode
-    : undefined;
+  return allowed.has(value) ? value : undefined;
 }
 
-function structuredResetEligibleCode(payload: unknown): CodexResetEligibleExhaustionCode | undefined {
+function structuredAllowedCode(payload: unknown, allowed: ReadonlySet<string>): string | undefined {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
   const root = payload as Record<string, unknown>;
   const hasRootDiscriminator = hasOwnField(root, "code") || hasOwnField(root, "type");
 
-  if (!hasOwnField(root, "error")) return exactResetEligibleCode(root);
+  if (!hasOwnField(root, "error")) return exactAllowedCode(root, allowed);
   if (hasRootDiscriminator) return undefined;
 
   const nested = root.error;
   if (!nested || typeof nested !== "object" || Array.isArray(nested)) return undefined;
-  return exactResetEligibleCode(nested as Record<string, unknown>);
-}
-
-async function resetEligibleCodeFromResponse(
-  response: Response,
-  signal?: AbortSignal,
-): Promise<CodexResetEligibleExhaustionCode | undefined> {
-  try {
-    const body = await readBoundedResponseBody(response.clone(), { signal, fatalUtf8: true });
-    if (!body.displaySafe || body.truncated || !body.text.trim()) return undefined;
-    const payload = JSON.parse(body.text) as unknown;
-    // JSON.parse silently keeps the last duplicate key, making contradictory
-    // payloads order-dependent. Reject any duplicate at any object depth.
-    if (isUnsafeJsonDocument(body.text)) return undefined;
-    return structuredResetEligibleCode(payload);
-  } catch {
-    // Classification must fail closed. A malformed, oversized, consumed, or
-    // cancelled body cannot authorize an irreversible reset-credit operation.
-    return undefined;
-  }
+  return exactAllowedCode(nested as Record<string, unknown>, allowed);
 }
 
 /**
- * Classify an upstream Codex rejection before any response event is exposed.
+ * Parse one bounded body and classify its structured code against both sets at once.
  *
- * Only an exact structured exhaustion code on HTTP 429/402 is reset-eligible.
- * Status alone and message text are intentionally insufficient. The broad
- * alternate-account retry remains eligible for 429/402 to preserve #584.
+ * One read, because the caller holds a `Response` whose body may only be consumed once per
+ * clone and the two questions are asked about the same bytes.
  */
+async function exhaustionCodeFromResponse(
+  response: Response,
+  signal?: AbortSignal,
+  maxBytes?: number,
+): Promise<{
+  resetEligible?: CodexResetEligibleExhaustionCode;
+  scoped?: CodexScopedExhaustionCode;
+  hasOutput?: boolean;
+  accountScoped?: boolean;
+  usageLimitNamed?: boolean;
+}> {
+  try {
+    const body = await readBoundedResponseBody(response.clone(), { signal, fatalUtf8: true, maxBytes });
+    if (!body.displaySafe || body.truncated || !body.text.trim()) return {};
+    const payload = JSON.parse(body.text) as unknown;
+    // JSON.parse silently keeps the last duplicate key, making contradictory
+    // payloads order-dependent. Reject any duplicate at any object depth.
+    if (isUnsafeJsonDocument(body.text)) return {};
+    const record = payload && typeof payload === "object" && !Array.isArray(payload)
+      ? payload as Record<string, unknown> : undefined;
+    const nestedError = record?.error && typeof record.error === "object" && !Array.isArray(record.error)
+      ? record.error as Record<string, unknown> : undefined;
+    const hasOutput = (record !== undefined && containsCodexResponseOutput(record))
+      || (nestedError !== undefined && containsCodexResponseOutput(nestedError));
+    const accountScoped = !hasOutput
+      && structuredAllowedCode(payload, ACCOUNT_EXHAUSTION_CODES) !== undefined;
+    const usageLimitNamed = structuredAllowedCode(payload, USAGE_LIMIT_CODES) !== undefined;
+    const resetEligible = structuredAllowedCode(payload, RESET_ELIGIBLE_CODES);
+    if (resetEligible !== undefined) {
+      return { resetEligible: resetEligible as CodexResetEligibleExhaustionCode, accountScoped, hasOutput, usageLimitNamed };
+    }
+    const scoped = structuredAllowedCode(payload, SCOPED_EXHAUSTION_CODES);
+    return { ...(scoped ? { scoped: scoped as CodexScopedExhaustionCode } : {}), accountScoped, hasOutput, usageLimitNamed };
+  } catch {
+    // Classification must fail closed. A malformed, oversized, consumed, or
+    // cancelled body cannot authorize an irreversible reset-credit operation.
+    return {};
+  }
+}
+
+/** Quota evidence for automatic routing. This grants no reset-credit authority. */
+export async function codexQuotaRotationScope(
+  response: Response, signal?: AbortSignal, effectiveStatus: number = response.status,
+): Promise<"account" | "non_account" | undefined> {
+  const directQuotaStatus = response.status === 429 || response.status === 402;
+  if (!directQuotaStatus && effectiveStatus !== 429 && effectiveStatus !== 402) return undefined;
+  const { accountScoped, scoped, hasOutput } = await exhaustionCodeFromResponse(response, signal);
+  if (scoped || hasOutput) return "non_account";
+  return directQuotaStatus && accountScoped ? "account" : undefined;
+}
+
+export async function codexUsageLimitNamed(response: Response, maxBytes?: number): Promise<boolean> {
+  return (await exhaustionCodeFromResponse(response, undefined, maxBytes)).usageLimitNamed === true;
+}
+
+export async function codexScopedExhaustionCode(
+  response: Response,
+  options: { signal?: AbortSignal } = {},
+): Promise<CodexScopedExhaustionCode | undefined> {
+  return (await exhaustionCodeFromResponse(response, options.signal)).scoped;
+}
+
+/** Classify an upstream Codex rejection before any response event is exposed. */
 export async function classifyCodexPreStreamRejection(
   response: Response,
   options: { signal?: AbortSignal } = {},
@@ -283,11 +354,20 @@ export async function classifyCodexPreStreamRejection(
   if (TRANSIENT_SERVER_STATUSES.has(status)) return rejection(status, "transient-server-error");
   if (status !== 429 && status !== 402) return rejection(status, "other");
 
-  const semanticCode = await resetEligibleCodeFromResponse(response, options.signal);
+  const { resetEligible: semanticCode, scoped } = await exhaustionCodeFromResponse(
+    response,
+    options.signal,
+  );
   if (semanticCode) {
     return rejection(status, "reset-eligible-exhaustion", {
       alternateRetryEligible: true,
       semanticCode,
+    });
+  }
+  if (scoped) {
+    return rejection(status, "scoped-quota-exhaustion", {
+      alternateRetryEligible: true,
+      scopedExhaustionCode: scoped,
     });
   }
   return rejection(

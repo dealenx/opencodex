@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gatherRoutedModels } from "../../src/codex/catalog";
-import { catalogHintsFromModelsApiItem } from "../../src/codex/catalog/provider-fetch";
+import { catalogHintsFromModelsApiItem } from "../../src/codex/catalog/model-hints";
 import { clearModelCache, getFreshCached, getProviderDiscoveryStatus, getProviderLiveModelCount, setCached } from "../../src/codex/model-cache";
 import { buildModelsRequest } from "../../src/oauth";
 import { saveCredential } from "../../src/oauth/store";
@@ -12,6 +12,7 @@ import { deriveKeyLoginMap, providerConfigSeed } from "../../src/providers/deriv
 import {
   extractProviderModelItems,
   isRegistryModelDiscoveryUrl,
+  providerModelsUrl,
   providerModelDiscoverySpecError,
   readBoundedDiscoveryJson,
   resolveProviderModelDiscovery,
@@ -68,6 +69,58 @@ function togetherConfig(overrides: Partial<OcxProviderConfig> = {}): OcxConfig {
 }
 
 describe("registry-owned provider model discovery", () => {
+  test("normalizes custom model discovery URLs without collapsing path prefixes (#4724)", () => {
+    const buildCustom = (baseUrl: string) => buildModelsRequest({
+      adapter: "openai-responses",
+      baseUrl,
+      authMode: "key",
+    }, "secret", "custom-gateway").url;
+
+    expect(buildCustom("https://gw.example.com/v1")).toBe("https://gw.example.com/v1/models");
+    expect(buildCustom("https://gw.example.com/v1/")).toBe("https://gw.example.com/v1/models");
+    expect(buildCustom("https://gw.example.com/v1////")).toBe("https://gw.example.com/v1/models");
+    expect(buildCustom("https://gw.example.com/api/openai/v1/"))
+      .toBe("https://gw.example.com/api/openai/v1/models");
+    expect(buildCustom("https://gw.example.com/tenant/acme/api/openai/v1///"))
+      .toBe("https://gw.example.com/tenant/acme/api/openai/v1/models");
+    expect(buildCustom("https://gw.example.com/v1/models"))
+      .toBe("https://gw.example.com/v1/models");
+    expect(buildCustom("https://gw.example.com/v1/models/"))
+      .toBe("https://gw.example.com/v1/models");
+  });
+
+  test("keeps registry path discovery independent of default URL normalization (#4724)", () => {
+    const url = resolveProviderModelDiscoveryUrl(
+      "cloudflare-workers-ai",
+      {
+        adapter: "openai-chat",
+        baseUrl: "https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/",
+      },
+      "https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/",
+      providerModelsUrl("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/"),
+    );
+    expect(url).toBe(
+      "https://api.cloudflare.com/client/v4/accounts/acct/ai/models/search?format=openrouter&per_page=1000",
+    );
+  });
+
+  test("keeps absolute and relative discovery endpoint overrides unchanged (#4724)", async () => {
+    await withTogetherDiscovery({
+      url: "https://catalog.example.test/custom/models?source=registry",
+    }, () => {
+      expect(buildModelsRequest(togetherConfig().providers.together!, "secret", "together").url)
+        .toBe("https://catalog.example.test/custom/models?source=registry");
+    });
+
+    await withTogetherDiscovery({ path: "catalog/models" }, () => {
+      expect(buildModelsRequest(
+        togetherConfig({ baseUrl: "https://api.together.xyz/v1/" }).providers.together!,
+        "secret",
+        "together",
+      ).url).toBe("https://api.together.xyz/v1/catalog/models");
+    });
+  });
+
   test("keeps every registry discovery contract inside static safety bounds", () => {
     for (const entry of PROVIDER_REGISTRY) {
       if (!entry.modelDiscovery) continue;
@@ -95,6 +148,44 @@ describe("registry-owned provider model discovery", () => {
       path: "models",
     } as unknown as ProviderModelDiscoverySpec)).toContain("mutually exclusive");
     expect(providerModelDiscoverySpecError({ maxModels: 25 })).toBeNull();
+    expect(providerModelDiscoverySpecError({ envelopeKey: " models ", idField: "slug" }))
+      .toContain("envelopeKey");
+    expect(providerModelDiscoverySpecError({ envelopeKey: "models", idField: "" }))
+      .toContain("idField");
+  });
+
+  test("zai uses its provider-specific discovery endpoint and response shape (#4822)", () => {
+    const entry = PROVIDER_REGISTRY.find(row => row.id === "zai");
+    if (!entry?.modelDiscovery) throw new Error("zai must declare modelDiscovery");
+    const seed = providerConfigSeed(entry);
+    const canonical = "https://api.z.ai/api/v1/models";
+
+    expect(resolveProviderModelDiscoveryUrl(
+      entry.id,
+      seed,
+      entry.baseUrl,
+      providerModelsUrl(entry.baseUrl),
+    )).toBe(canonical);
+    expect(isRegistryModelDiscoveryUrl(entry.id, canonical)).toBe(true);
+    expect(isRegistryModelDiscoveryUrl(entry.id, "https://api.z.ai/models")).toBe(false);
+
+    const discovery = resolveProviderModelDiscovery(entry.id, seed);
+    expect(extractProviderModelItems({ models: [{ slug: "glm-5.3" }] }, discovery)).toEqual({
+      ok: true,
+      rawCount: 1,
+      items: [{ slug: "glm-5.3", id: "glm-5.3" }],
+    });
+    expect(extractProviderModelItems(
+      { models: [{ slug: "glm-5.3" }] },
+      { maxResponseBytes: discovery.maxResponseBytes, maxModels: discovery.maxModels },
+    )).toEqual({ ok: false, reason: "invalid_shape" });
+
+    expect(entry.baseUrl).toBe("https://api.z.ai");
+    expect(entry.responsesPath).toBe("/api/v1/responses");
+    expect(entry.chatCompletionsPath).toBe("/api/coding/paas/v4/chat/completions");
+    expect(entry.destinationAliases).toEqual([
+      { baseUrl: "https://api.z.ai/api/coding/paas/v4", adapter: "openai-chat" },
+    ]);
   });
 
   test("clears cached rows before applying a temporary registry discovery policy", async () => {
@@ -168,6 +259,20 @@ describe("registry-owned provider model discovery", () => {
 
       expect(await validateApiKey("together", KEY_LOGIN_PROVIDERS.together!, "secret")).toBe(true);
     });
+  });
+
+  test("normalizes a custom API-key validation discovery URL (#4724)", async () => {
+    globalThis.fetch = (async (input, init) => {
+      expect(String(input)).toBe("https://custom.example/api/openai/v1/models");
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer secret");
+      expect(init?.redirect).toBe("error");
+      return Response.json({ data: [] });
+    }) as typeof fetch;
+
+    expect(await validateApiKey("custom-gateway", {
+      ...KEY_LOGIN_PROVIDERS.together!,
+      baseUrl: "https://custom.example/api/openai/v1///",
+    }, "secret")).toBe(true);
   });
 
   test("pins fixed OAuth discovery before resolving relative and default endpoints", async () => {
@@ -542,8 +647,35 @@ describe("registry-owned provider model discovery", () => {
     });
     for (const id of [" padded/model", "model\nwith-control"]) {
       expect(extractProviderModelItems({ data: [{ id }] }, discovery))
-        .toEqual({ ok: false, reason: "invalid_shape" });
+        .toEqual({ ok: false, reason: "invalid_shape", diagnostic: "row 0 has an invalid id; 1 of 1 rows invalid" });
     }
+  });
+
+  test("rejects an invalid row with a safe index and reason (#7910)", () => {
+    const discovery = resolveProviderModelDiscovery("unknown-provider", {
+      adapter: "openai-chat", baseUrl: "https://example.test/v1",
+    });
+    expect(extractProviderModelItems({ data: [{ id: "", secret: "do-not-log" }, { id: "valid" }] }, discovery))
+      .toEqual({ ok: false, reason: "invalid_shape", diagnostic: "row 0 has an empty id; 1 of 2 rows invalid" });
+    expect(extractProviderModelItems({ data: [{ id: "valid" }, null] }, discovery))
+      .toEqual({ ok: false, reason: "invalid_shape", diagnostic: "row 1 is not an object; 1 of 2 rows invalid" });
+    expect(extractProviderModelItems({ data: [{ id: "valid" }, { id: 7 }] }, discovery))
+      .toEqual({ ok: false, reason: "invalid_shape", diagnostic: "row 1 has a non-string id; 1 of 2 rows invalid" });
+  });
+
+  test("catalog warns safely and retains configured fallback for invalid rows (#7910)", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    globalThis.fetch = (async () => Response.json({ data: [{ id: "", secret: "private-row-value" }, { id: "valid" }] })) as typeof fetch;
+    try {
+      const models = await gatherRoutedModels(togetherConfig({ models: ["fallback-model"], liveModels: true }));
+      expect(models.some(model => model.provider === "together" && model.id === "fallback-model")).toBe(true);
+      expect(models.some(model => model.provider === "together" && model.id === "valid")).toBe(false);
+      const message = warning.mock.calls.flat().join(" ");
+      expect(message).toContain("row 0 has an empty id");
+      expect(message).toContain("pending");
+      expect(message).toContain("liveModels: false");
+      expect(message).not.toContain("private-row-value");
+    } finally { warning.mockRestore(); }
   });
 
   test("cloudflare-workers-ai resolves official search from the /ai/v1 base", () => {
@@ -620,12 +752,6 @@ describe("registry-owned provider model discovery", () => {
     expect(gateway.liveModels).toBeUndefined();
   });
 
-  // CodeRabbit round 2 on PR #3489 (parity): `resolveProviderModelDiscoveryUrl`
-  // and `isRegistryModelDiscoveryUrl` resolve `url`/`path`/fixed-query
-  // independently, so drift between them would silently drop the TUN fake-IP
-  // exception for a canonical entry (blocked catalog) without any test naming
-  // the pair. Loop every registry entry that declares `modelDiscovery`:
-  // resolving its canonical discovery URL must always satisfy the proof.
   test("every canonical registry discovery URL satisfies the canonical proof", () => {
     const entries = PROVIDER_REGISTRY.filter(entry => entry.modelDiscovery);
     expect(entries.length).toBeGreaterThan(0);
@@ -639,6 +765,40 @@ describe("registry-owned provider model discovery", () => {
       );
       expect(isRegistryModelDiscoveryUrl(entry.id, resolved)).toBe(true);
     }
+  });
+
+  test("google-antigravity proves its own canonical CCA discovery RPC (#4261)", () => {
+    const entry = PROVIDER_REGISTRY.find(row => row.id === "google-antigravity");
+    if (!entry?.modelDiscovery) throw new Error("google-antigravity must declare modelDiscovery");
+    expect(providerModelDiscoverySpecError(entry.modelDiscovery)).toBeNull();
+
+    const seed = providerConfigSeed(entry);
+    const canonical = "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
+    expect(resolveProviderModelDiscoveryUrl(entry.id, seed, entry.baseUrl, canonical)).toBe(canonical);
+    expect(isRegistryModelDiscoveryUrl(entry.id, canonical)).toBe(true);
+    expect(buildModelsRequest(seed, "agy-access-token", entry.id)).toMatchObject({
+      method: "POST",
+      url: canonical,
+    });
+
+    // allowBaseUrlOverride is set on this row, so a custom base must stay custom
+    // and must NOT inherit the fake-IP exception.
+    const custom = resolveProviderModelDiscoveryUrl(
+      entry.id,
+      { ...seed, baseUrl: "https://custom.example/proxy" },
+      "https://custom.example/proxy",
+      "https://custom.example/proxy/v1internal:fetchAvailableModels",
+    );
+    expect(custom).toBe("https://custom.example/proxy/v1internal:fetchAvailableModels");
+    expect(isRegistryModelDiscoveryUrl(entry.id, custom)).toBe(false);
+
+    for (const url of [
+      "https://evil.example/v1internal:fetchAvailableModels",
+      `${canonical}?token=1`,
+      `${canonical}#frag`,
+      canonical.replace("https:", "http:"),
+      "https://daily-cloudcode-pa.googleapis.com/v1internal:other",
+    ]) expect(isRegistryModelDiscoveryUrl(entry.id, url)).toBe(false);
   });
 
   // The resolver accepts an effective (possibly custom) baseUrl while the proof
@@ -677,6 +837,32 @@ describe("registry-owned provider model discovery", () => {
     expect(renamedUrl).toBe("https://api.tokenfactory.nebius.com/v1/models?verbose=true");
     expect(isRegistryModelDiscoveryUrl("nebius-team", renamedUrl)).toBe(false);
     expect(isRegistryModelDiscoveryUrl("nebius", renamedUrl)).toBe(true);
+  });
+
+  // NanoGPT's default model catalog omits detailed metadata, including
+  // context window sizes and model capabilities. Ensure discovery requests
+  // include detailed=true so these properties are available for catalog import.
+  // Reference: https://nano-gpt.com/docs/api-reference/models
+  test("NanoGPT requests detailed model metadata", () => {
+    const request = buildModelsRequest({
+      adapter: "openai-chat",
+      baseUrl: "https://nano-gpt.com/api/v1",
+      authMode: "key",
+    }, "test-key", "nanogpt");
+
+    expect(request.url).toBe(
+      "https://nano-gpt.com/api/v1/models?detailed=true",
+    );
+    expect(isRegistryModelDiscoveryUrl("nanogpt", request.url)).toBe(true);
+  });
+
+  test("NanoGPT detailed discovery excludes paused models but keeps unspecified availability", () => {
+    const entry = PROVIDER_REGISTRY.find(row => row.id === "nanogpt")!;
+    const discovery = resolveProviderModelDiscovery(entry.id, providerConfigSeed(entry));
+    const active = { id: "TEE/active", available: true, context_length: 262144, capabilities: { tool_calling: true } };
+    const unspecified = { id: "ordinary" };
+    expect(extractProviderModelItems({ data: [active, { id: "TEE/paused", available: false }, unspecified] }, discovery))
+      .toEqual({ ok: true, rawCount: 3, items: [active, unspecified] });
   });
 });
 

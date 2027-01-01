@@ -1,28 +1,53 @@
+import { createAgyAcpAdapter } from "./agy-acp/adapter";
 import { createAnthropicAdapter } from "./anthropic";
+import { createWorkBuddyAdapter } from "./workbuddy";
+import { createDshAccountAdapter } from "./dsh-account";
 import { createAzureAdapter } from "./azure";
 import type { ProviderAdapter } from "./base";
+import { createClaudeCliAdapter } from "./claude-cli/adapter";
 import { withClinePassDeepSeekV4ToolReplayCompatibility } from "./cline-pass-deepseek-v4-tool-replay";
+import { withUniqueToolCallIds } from "./unique-tool-call-ids";
 import { createCodeBuddyAdapter } from "./codebuddy/adapter";
+import { createCodexAppServerAdapter } from "./codex-app-server/index";
 import { createQoderAdapter } from "./qoder/adapter";
+import { createStepCliAdapter } from "./step-cli/adapter";
 import { createCommandCodeAdapter } from "./command-code";
 import { createCursorAdapter } from "./cursor";
+import { createCursorAcpAdapter } from "./cursor-acp/adapter";
+import { createGrokAcpAdapter } from "./grok-acp/index";
+import { createVibeAcpAdapter } from "./vibe-acp/adapter";
+import { createDevinAdapter } from "./devin";
 import { createGoogleAdapter } from "./google";
-import { createKiroAdapter } from "./kiro";
+import { createKiroAdapter } from "./kiro/adapter";
 import { createMimoFreeAdapter } from "./mimo-free";
+import { createM365CopilotAdapter } from "./m365-copilot";
 import { createOpenAIChatAdapter } from "./openai-chat";
 import { createOllamaNativeAdapter } from "./ollama-native";
-import { createResponsesPassthroughAdapter } from "./openai-responses";
+import { createResponsesPassthroughAdapter } from "./openai-responses/passthrough";
+import { createZedAdapter } from "./zed";
 import type { OcxProviderConfig } from "../types";
 import { createAdapterTierMetadata } from "../providers/fastwire";
+import { withInputMediaGuard } from "./input-media-guard";
+import { withCommandCodeDecisionModelGuard } from "./command-code-decision-guard";
+import { withEmbeddingModelGuard } from "./embedding-model-guard";
+import { withProviderKillSwitch } from "../features/provider-kill-switch";
 
-export type AdapterCacheRetention = "none" | "short" | "long";
+type AdapterCacheRetention = "none" | "short" | "long";
 
 export interface AdapterFactoryContext {
   cacheRetention?: AdapterCacheRetention;
+  /**
+   * The configured provider row this adapter serves. Needed when one adapter backs two provider ids
+   * whose credentials differ: `devin` and `devin-cli` share a transport and a token format but sign
+   * in to different accounts and can sit on different Cognition tenants, and the tenant is recorded
+   * on the credential rather than in the registry.
+   */
+  providerId?: string;
 }
 
 export type AdapterWire =
   | "codebuddy"
+  | "step-cli"
   | "command-code"
   | "openai-chat"
   | "ollama-native"
@@ -30,9 +55,16 @@ export type AdapterWire =
   | "openai-responses"
   | "google"
   | "kiro"
-  | "cursor";
+  | "cursor"
+  | "cursor-acp"
+  | "codex-app-server"
+  | "grok-acp"
+  | "devin"
+  | "zed"
+  | "agy-acp"
+  | "vibe-acp";
 
-export type AdapterMutationContract =
+type AdapterMutationContract =
   | "codex-owned"
   | "codex-owned-with-gated-native-fallback";
 
@@ -56,6 +88,14 @@ type InheritedAdapterDefinition = {
 type AdapterDefinition = DirectAdapterDefinition | InheritedAdapterDefinition;
 
 export const ADAPTER_REGISTRY = {
+  "m365-copilot": {
+    contractParent: "openai-chat",
+    create: (provider: OcxProviderConfig) => withUniqueToolCallIds(createM365CopilotAdapter(provider)),
+  },
+  "workbuddy-ai": {
+    contractParent: "openai-chat",
+    create: (provider: OcxProviderConfig) => withUniqueToolCallIds(createWorkBuddyAdapter(provider)),
+  },
   codebuddy: {
     wire: "codebuddy",
     mutation: "codex-owned",
@@ -70,7 +110,7 @@ export const ADAPTER_REGISTRY = {
     wire: "openai-chat",
     mutation: "codex-owned",
     create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) =>
-      withClinePassDeepSeekV4ToolReplayCompatibility(createOpenAIChatAdapter(provider)),
+      withUniqueToolCallIds(withClinePassDeepSeekV4ToolReplayCompatibility(createOpenAIChatAdapter(provider))),
   },
   "ollama-native": {
     wire: "ollama-native",
@@ -112,6 +152,23 @@ export const ADAPTER_REGISTRY = {
     mutation: "codex-owned-with-gated-native-fallback",
     create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) => createCursorAdapter(provider),
   },
+  "cursor-acp": {
+    // The official Cursor CLI over the Agent Client Protocol (`cursor-agent --disable-auto-update acp`),
+    // keeping the existing Connect/protobuf `cursor` adapter intact.
+    wire: "cursor-acp",
+    mutation: "codex-owned",
+    create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) => createCursorAcpAdapter(provider),
+  },
+  devin: {
+    wire: "devin",
+    mutation: "codex-owned",
+    create: (provider: OcxProviderConfig, context: AdapterFactoryContext) => createDevinAdapter(provider, context),
+  },
+  zed: {
+    wire: "zed",
+    mutation: "codex-owned",
+    create: (provider: OcxProviderConfig, context: AdapterFactoryContext) => createZedAdapter(provider, context.cacheRetention),
+  },
   "mimo-free": {
     contractParent: "openai-chat",
     create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) => createMimoFreeAdapter(provider),
@@ -120,10 +177,59 @@ export const ADAPTER_REGISTRY = {
     contractParent: "codebuddy",
     create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) => createQoderAdapter(provider),
   },
+  "agy-acp": {
+    // The official Antigravity CLI over the Agent Client Protocol (`agy acp`): one local child per
+    // turn, the CLI owns its sign-in, and the adapter is runTurn-only (plan 080, #8480).
+    wire: "agy-acp",
+    mutation: "codex-owned",
+    create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) => createAgyAcpAdapter(provider),
+  },
+  "vibe-acp": {
+    // Mistral Vibe over the Agent Client Protocol (`vibe-acp`): one local child per turn, Vibe owns its
+    // sign-in, the child never receives a Mistral API key, and the adapter is runTurn-only.
+    wire: "vibe-acp",
+    mutation: "codex-owned",
+    create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) => createVibeAcpAdapter(provider),
+  },
+  "claude-cli": {
+    // Claude Code speaks the same stream-json contract this repo already parses for CodeBuddy and
+    // Qoder, so the contract is inherited rather than restated. The family owns its args and env,
+    // and the CLI owns the credential: the adapter stores and injects none.
+    contractParent: "codebuddy",
+    create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) => createClaudeCliAdapter(provider),
+  },
+  "step-cli": {
+    // StepCode's SDK stdio host speaks its own length-prefixed envelope rather than the Anthropic
+    // stream-json this repo parses for CodeBuddy, Qoder and Claude Code, so it states its own wire
+    // contract. The family owns its args, env and framing, and the CLI owns the credential: the
+    // adapter stores and injects none.
+    wire: "step-cli",
+    mutation: "codex-owned",
+    create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) => createStepCliAdapter(provider),
+  },
+  "dsh-account": {
+    contractParent: "anthropic",
+    create: (provider: OcxProviderConfig, context: AdapterFactoryContext) => createDshAccountAdapter(provider, context),
+  },
+  "codex-app-server": {
+    // Official `codex app-server` JSON-RPC over stdio as a standalone provider separate from `openai`
+    // (Codex OAuth): isolated named CODEX_HOME profiles, D8 SIWC no-rotation guard, and runTurn-only
+    // dispatch.
+    wire: "codex-app-server",
+    mutation: "codex-owned",
+    create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) => createCodexAppServerAdapter(provider),
+  },
+  "grok-acp": {
+    // Official Grok Build CLI (`grok`) over ACP v1 stdio with multi-profile GROK_HOME isolation,
+    // parked/live session reuse, and runTurn-only dispatch.
+    wire: "grok-acp",
+    mutation: "codex-owned",
+    create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) => createGrokAcpAdapter(provider),
+  },
 } as const satisfies Record<string, AdapterDefinition>;
 
 export type AdapterId = keyof typeof ADAPTER_REGISTRY;
-export type RegisteredAdapterDefinition = typeof ADAPTER_REGISTRY[AdapterId];
+type RegisteredAdapterDefinition = typeof ADAPTER_REGISTRY[AdapterId];
 
 export function adapterDefinitions(): Array<[AdapterId, RegisteredAdapterDefinition]> {
   return Object.entries(ADAPTER_REGISTRY) as Array<[AdapterId, RegisteredAdapterDefinition]>;
@@ -163,6 +269,13 @@ export function createRegisteredAdapter(
   const definition = getAdapterDefinition(provider.adapter);
   if (!definition) throw new Error(`Unknown adapter: ${provider.adapter}`);
   const adapter = definition.create(provider, context);
+  const wire = effectiveAdapterContract(provider.adapter).wire;
+  if (wire !== "openai-responses") {
+    withInputMediaGuard(adapter, wire, provider);
+  }
+  withCommandCodeDecisionModelGuard(adapter, provider);
+  withEmbeddingModelGuard(adapter, provider);
+  withProviderKillSwitch(adapter, provider.adapter);
   const buildRequest = adapter.buildRequest.bind(adapter);
   adapter.buildRequest = (parsed, incoming) => {
     const attachTierMetadata = (request: Awaited<ReturnType<ProviderAdapter["buildRequest"]>>) => {

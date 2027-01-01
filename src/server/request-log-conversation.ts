@@ -1,62 +1,25 @@
-/**
- * Best-effort chat/session correlation for Logs / usage.jsonl (#330).
- * Opaque ids only — never persist raw emails or Claude Desktop system-hash fallbacks.
- */
-import { createHash } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import type { OcxConfig } from "../types";
+import { resolveContextPrincipal, type DataPlaneAdmission } from "./auth-cors";
+import { principalScopedSessionId, safeCallerSessionId } from "./caller-session-identity";
+import {
+  claudeSessionUserId, LOG_CONVERSATION_ID_LEN, logConversationLookupKeys,
+  normalizeLogConversationId, sanitizeConversationIdInput,
+} from "../usage/log-conversation-id";
 
-/** Reject absurdly long client strings before hashing (DoS / JSONL bloat). */
-export const LOG_CONVERSATION_ID_INPUT_MAX = 4096;
-/** Persisted / filterable form is always a 32-char hex digest. */
-export const LOG_CONVERSATION_ID_LEN = 32;
+export {
+  claudeSessionUserId, LOG_CONVERSATION_ID_INPUT_MAX, normalizeLogConversationId, unwrapLogConversationQuery,
+} from "../usage/log-conversation-id";
 
-function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
+/** Match live rows using the same lookup keys as the history index. */
+export function matchesLogConversationId(stored: string | undefined, query: string | undefined | null): boolean {
+  if (!stored || typeof query !== "string") return false;
+  for (const key of logConversationLookupKeys(query)) {
+    if (stored === key) return true;
   }
   return false;
 }
 
-function sanitizeConversationIdInput(raw: string | undefined | null): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  // Reject control characters that would break JSONL / UI paste.
-  if (hasControlChars(trimmed)) return undefined;
-  if (trimmed.length > LOG_CONVERSATION_ID_INPUT_MAX) return undefined;
-  return trimmed;
-}
-
-/**
- * Cap / sanitize a correlation id for persistence.
- * Always hashes so client-controlled headers cannot land emails or short secrets in usage.jsonl.
- */
-export function normalizeLogConversationId(raw: string | undefined | null): string | undefined {
-  const trimmed = sanitizeConversationIdInput(raw);
-  if (!trimmed) return undefined;
-  return createHash("sha256").update(trimmed).digest("hex").slice(0, LOG_CONVERSATION_ID_LEN);
-}
-
-/**
- * Filter match: accept either the persisted digest or the original preimage
- * (so pasting from Logs detail or the client-facing session id both work).
- */
-export function matchesLogConversationId(
-  stored: string | undefined,
-  query: string | undefined | null,
-): boolean {
-  if (!stored) return false;
-  const trimmed = typeof query === "string" ? query.trim() : "";
-  if (!trimmed) return false;
-  if (stored === trimmed) return true;
-  const hashed = normalizeLogConversationId(trimmed);
-  return hashed !== undefined && stored === hashed;
-}
-
-/**
- * Codex/Claude/Cursor priority for Responses-shaped requests:
- * parent thread header > session_id / session-id > thread-id > cursor conversation id.
- */
 export function sessionIdHeaderFromRequest(headers: Headers): string | null {
   return headers.get("session_id") ?? headers.get("session-id");
 }
@@ -64,13 +27,16 @@ export function sessionIdHeaderFromRequest(headers: Headers): string | null {
 /**
  * Fixed-size logical turn lane (#820).
  *
- * A lane must be as SPECIFIC as the identity available, which is the opposite of what
- * `codexPoolAffinityKey` wants. Affinity deliberately prefers the parent thread so a whole
- * subagent fan-out pins to one account; a lane keyed that way would put every parallel
- * subagent of one parent into a single lane and reject all but the first with 503 — the
- * fan-out is the normal case, not an abuse.
+ * A lane must be as SPECIFIC as the identity available. `codexPoolAffinityKey` used to be the
+ * opposite: it preferred the parent thread, so a whole subagent fan-out shared one entry, and a
+ * lane keyed that way would have put every parallel subagent of one parent into a single lane
+ * and rejected all but the first with 503 — the fan-out is the normal case, not an abuse.
+ * Since #4546 affinity keys every thread as ITSELF and reads the parent only as a first-placement
+ * hint, so the two now agree on the unit. They still derive it differently: a lane is a digest an
+ * operator can match against what the client sent, while an affinity key is an opaque HMAC
+ * precisely so no caller-supplied identifier ends up in Pool state.
  *
- * So the parent is a QUALIFIER, never the lane on its own when a child thread exists: the
+ * The parent stays a QUALIFIER here, never the lane on its own when a child thread exists: the
  * pair separates siblings while still keeping one conversation's overlapping turns together.
  */
 export function sessionLaneIdFromRequest(headers: Headers): string | undefined {
@@ -80,6 +46,42 @@ export function sessionLaneIdFromRequest(headers: Headers): string | undefined {
   const specific = thread ?? session;
   if (parent && specific) return `${parent}\u0000${specific}`;
   return specific ?? parent;
+}
+
+/**
+ * The affinity lane a request binds under, derived once so every entry path agrees.
+ *
+ * `sessionLaneIdFromRequest` first (explicit thread/session/parent identity), then the
+ * explicit `x-opencode-session` header the Claude-Go handoff and
+ * `getOrAllocateRequestSessionLane` already treat as lane identity, then the log
+ * conversation id — except the Hermes digest, which is log correlation only and must
+ * never affect lanes or routing (#330). This expression used to be inlined at four
+ * entry paths and drifted: three of the four missed the `x-opencode-session` fallback
+ * until PR #7738 aligned them.
+ *
+ * Scope authenticated lanes to the admitted principal with a process-local HMAC. A translated
+ * request carries the principal captured before its caller credential was stripped. Loopback
+ * without a recognized credential retains the existing local lane; an authenticated admission
+ * without a principal cannot bind. The distinct prefix prevents local lanes from colliding.
+ */
+const AFFINITY_SCOPE_KEY = randomBytes(32);
+
+export function affinityLaneFromRequest(
+  req: Request,
+  slot: LogConversationSlot,
+  config: OcxConfig,
+  admission?: DataPlaneAdmission,
+  capturedPrincipal?: Readonly<{ clientPrincipalId: string | undefined }>,
+): string | undefined {
+  const lane = sessionLaneIdFromRequest(req.headers)
+    ?? normalizeLogConversationId(req.headers.get("x-opencode-session"))
+    ?? (slot.conversationIdIsHermesFallback ? undefined : normalizeLogConversationId(slot.conversationId));
+  if (!lane) return undefined;
+  const principal = capturedPrincipal ? capturedPrincipal.clientPrincipalId : resolveContextPrincipal(req, config, admission);
+  if (principal) return `principal:${createHmac("sha256", AFFINITY_SCOPE_KEY).update(JSON.stringify([principal, lane])).digest("hex")}`;
+  // An authenticated admission with no identity must not join any other caller's lane.
+  if (admission && admission.kind !== "loopback") return undefined;
+  return lane;
 }
 
 function firstSanitizedConversationId(
@@ -92,12 +94,7 @@ function firstSanitizedConversationId(
   return undefined;
 }
 
-/**
- * Conversation namespace for reasoning replay. Unlike the persisted log id, this stays the raw
- * sanitized identity so mixed headers that carry the same conversation still hit one serving
- * record. Do not hash, and do not prefer session_id over a true per-conversation thread/Cursor
- * identity: session_id can be synthesized from a shared prompt_cache_key.
- */
+/** Conversation namespace for reasoning replay. */
 export function reasoningReplayConversationIdFromResponsesRequest(input: {
   clientThreadId?: string;
   threadIdHeader?: string | null;
@@ -105,8 +102,8 @@ export function reasoningReplayConversationIdFromResponsesRequest(input: {
   sessionIdHeader?: string | null;
 }): string | undefined {
   return firstSanitizedConversationId(
-    input.clientThreadId,
     input.threadIdHeader,
+    input.clientThreadId,
     input.cursorConversationId,
     input.sessionIdHeader,
   );
@@ -126,15 +123,79 @@ export function conversationIdFromResponsesRequest(input: {
   );
 }
 
+export function promotePromptCacheKeySession(
+  headers: Headers,
+  body: unknown,
+  admission: DataPlaneAdmission | undefined,
+): string | undefined {
+  if (!admission || !body || typeof body !== "object" || Array.isArray(body)) return undefined;
+  if (["session_id", "session-id", "thread-id", "x-session-id"].some(name => headers.has(name))) return undefined;
+  const key = (body as { prompt_cache_key?: unknown }).prompt_cache_key;
+  const conversation = typeof key === "string" ? safeCallerSessionId(key) : undefined;
+  const sessionId = conversation ? principalScopedSessionId(conversation, admission) : undefined;
+  if (!sessionId) return undefined;
+  try {
+    headers.set("session_id", sessionId);
+  } catch {
+    return undefined;
+  }
+  return sessionId;
+}
+
+/**
+ * Hermes Agent session affinity header for log correlation (#330).
+ * Kept separate from runtime/session identities so it cannot affect lanes or routing.
+ */
+function conversationIdFromHermesHeader(headers: Headers): string | undefined {
+  return normalizeLogConversationId(headers.get("x-hermes-conversation-id"));
+}
+
+/**
+ * Validates and normalizes native header candidates in priority order for logging:
+ * parent-thread -> session_id -> session-id -> thread-id.
+ * Each candidate spelling is evaluated and normalized independently so an empty or
+ * whitespace-only candidate (e.g. empty session_id) cannot suppress a subsequent valid candidate.
+ */
+export function nativeLogConversationIdFromHeaders(headers: Headers): string | undefined {
+  return (
+    normalizeLogConversationId(headers.get("x-codex-parent-thread-id")) ??
+    normalizeLogConversationId(headers.get("session_id")) ??
+    normalizeLogConversationId(headers.get("session-id")) ??
+    normalizeLogConversationId(headers.get("thread-id"))
+  );
+}
+
+interface LogConversationSlot {
+  conversationId?: string;
+  conversationIdIsHermesFallback?: boolean;
+}
+
+export function assignNativeLogConversationId(slot: LogConversationSlot, nativeId: string | undefined): void {
+  if (!nativeId || (slot.conversationId && !slot.conversationIdIsHermesFallback)) return;
+  slot.conversationId = nativeId;
+  delete slot.conversationIdIsHermesFallback;
+}
+
+/** Fill an empty slot with the log-only Hermes digest, marked so any native id replaces it. */
+export function fillHermesLogConversationFallback(slot: LogConversationSlot, headers: Headers): void {
+  if (slot.conversationId) return;
+  const hermes = conversationIdFromHermesHeader(headers);
+  if (!hermes) return;
+  slot.conversationId = hermes;
+  slot.conversationIdIsHermesFallback = true;
+}
+
 /**
  * Claude Code metadata.user_id only — never the system-hash Desktop fallback.
- * Hashes the raw user_id once (same opacity goal as inbound prompt_cache_key).
+ * Hashes the session's user_id once (same opacity goal as inbound prompt_cache_key).
  */
 export function conversationIdFromClaudeMetadata(
   metadata: { user_id?: unknown } | null | undefined,
 ): string | undefined {
   if (!metadata || typeof metadata.user_id !== "string") return undefined;
-  return normalizeLogConversationId(metadata.user_id);
+  // No length guard before stripping tk: an oversized tk still leaves a valid session id,
+  // which also gates Claude routing identity (claude-messages.ts claudeNativeSessionId).
+  return normalizeLogConversationId(claudeSessionUserId(metadata.user_id));
 }
 
 /** @deprecated Prefer conversationIdFromClaudeMetadata; kept for call-site clarity. */
@@ -152,7 +213,7 @@ export function conversationIdFromClaudeCacheKey(
   return normalizeLogConversationId(trimmed);
 }
 
-export interface ConversationLogTotals {
+interface ConversationLogTotals {
   requests: number;
   totalTokens: number;
   estimatedCostUsd: number;
@@ -216,4 +277,31 @@ export function summarizeConversationLogs(entries: readonly TotalsSource[]): Con
     unpricedRequests,
     unmeteredRequests,
   };
+}
+
+/** Request-scoped Go affinity for requests that carry no conversation identity. */
+const requestAllocatedSessionLanes = new WeakMap<Request, string>();
+
+/**
+ * Resolve the session lane for a request: real conversation identity when the client supplied it,
+ * otherwise a per-request value allocated once and reused for retries on the same object.
+ */
+export function getOrAllocateRequestSessionLane(req: Request): string {
+  const explicit = sessionLaneIdFromRequest(req.headers)
+    ?? normalizeLogConversationId(req.headers.get("x-opencode-session"));
+  if (explicit) return explicit;
+
+  const existing = requestAllocatedSessionLanes.get(req);
+  if (existing) return existing;
+  const allocated = randomUUID();
+  requestAllocatedSessionLanes.set(req, allocated);
+  return allocated;
+}
+
+/**
+ * Carry a source request's lane onto a request the proxy built from it, so a rebuilt request keeps
+ * the conversation it belongs to instead of looking sessionless again.
+ */
+export function linkRequestSessionLane(sourceReq: Request, targetReq: Request): void {
+  requestAllocatedSessionLanes.set(targetReq, getOrAllocateRequestSessionLane(sourceReq));
 }

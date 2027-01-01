@@ -1,44 +1,79 @@
 import { parseResetCooldownMs } from "../codex/routing";
-import { classifyError, isCyberPolicyCode } from "../lib/errors";
 import type { OcxComboTarget } from "../types";
 import { targetKey } from "./types";
+import { PersistedCooldownMap } from "./cooldown-store";
+import {
+  MAX_COOLDOWN_MS,
+  parseRetryAfterMs,
+} from "./retry-after-delay";
+import { registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
+import { generationAlreadyReconciled, generationWriterIsStale } from "../lib/generation-fence";
+export { isOpenRouterWeightExceedsBudget, isStructuredExhaustionIdentity } from "./budget-exhaustion";
 import {
   captureConfigGeneration,
   sweepExpiredOnWrite,
   type GenerationContext,
 } from "../lib/state-store-sweeper";
+import { isDefiniteContextOverflow } from "../lib/context-overflow-verdict";
+// The verdict lives in a dependency-free leaf so the presentation classifier can share it.
+export { isDefiniteContextOverflow };
+export { parseRetryAfterMs };
+import {
+  isAccountWindowExhausted,
+  isTransientRequestRateLimit,
+  normalizedFailureCode,
+  PROVIDER_SCOPED_FAILURE_CODES,
+} from "./failure-verdict";
+export {
+  isTransientRequestRateLimit,
+  envelopeErrorRecord,
+  http400ErrorRecord,
+  envelopeRecordCode,
+  rootCodeStatesVerdict,
+  upstreamEnvelopeRootCode,
+  isMalformedResponseFormatRecord,
+  isMalformedResponseFormatRequest,
+  isOpenRouterOpaque400Record,
+  isOpenRouterOpaque400Envelope,
+  isOpenRouterOpaque400EnvelopeRoot,
+  isConfirmedComboExhaustion,
+  isUnofferedToolCallRefusal,
+  isProviderModerationRefusal,
+  comboFailureCooldownScope,
+  isProviderIntakeRefusalBody,
+  hasConflictingCodexModelRefusalEnvelopes,
+  codexAccountModelRefusalPayload,
+  codexAccountModelRefusalHardStopCode,
+  codexAccountModelRefusal,
+  comboFailureDecision,
+} from "./failure-verdict";
+export type {
+  CodexAccountModelRefusal,
+  ComboFailureCooldownScope,
+  ComboFailureDecision,
+} from "./failure-verdict";
+
 
 interface TargetCooldown {
   cooldownUntil: number;
+  revision: number;
+  status?: number;
+  quotaExhausted?: true;
+  exhaustionOnly?: true;
+  /** Process-local credential binding. Cooldown files carry the advisory marker only. */
+  quotaBinding?: string;
 }
 
 const DEFAULT_COOLDOWN_MS = 60_000;
-const MAX_COOLDOWN_MS = 10 * 60_000;
 /** Short cooldown for request-rate 429s (for example provider code 1302) that omit Retry-After. */
 export const COMBO_REQUEST_RATE_COOLDOWN_MS = 5_000;
 
-const QUOTA_LIMIT_CODES = new Set([
-  "1308",
-  "1310",
-  "1316",
-  "1317",
-  "1318",
-  "1319",
-  "1320",
-  "1321",
-  "insufficient_quota",
-]);
-const TRANSIENT_REQUEST_RATE_CODES = new Set(["1302", "1305"]);
-const IMF_FIXDATE_RE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/i;
-const RFC850_DATE_RE = /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/i;
-const ASCTIME_DATE_RE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ( \d|\d{2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/i;
-const HTTP_MONTH_INDEX: Record<string, number> = {
-  jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
-  jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11,
-};
-
 /** Map<`${comboId}\0${provider/model}`, TargetCooldown> */
-const targetCooldowns = new Map<string, TargetCooldown>();
+// Never reset: an in-flight reservation may still refer to an entry cleared from the map.
+let nextCooldownRevision = 0;
+// Disk-backed (combo-cooldowns.json): a restart keeps every live, reset-aware cooldown.
+const targetCooldowns = new PersistedCooldownMap<TargetCooldown>(() => ++nextCooldownRevision);
+registerOptionalShutdownHook("combo-target-cooldowns", () => targetCooldowns.flushForShutdown());
 let lastReconciledGeneration = 0;
 let liveComboTargets = new Set<string>();
 
@@ -47,94 +82,6 @@ function cooldownMapKey(
   target: Pick<OcxComboTarget, "provider" | "model">,
 ): string {
   return `${comboId}\0${targetKey(target)}`;
-}
-
-function parseUtcDateParts(
-  year: number,
-  monthName: string,
-  day: number,
-  hour: number,
-  minute: number,
-  second: number,
-): number | undefined {
-  const month = HTTP_MONTH_INDEX[monthName.toLowerCase()];
-  if (month === undefined) return undefined;
-  const timestamp = Date.UTC(year, month, day, hour, minute, second);
-  const parsed = new Date(timestamp);
-  return parsed.getUTCFullYear() === year
-    && parsed.getUTCMonth() === month
-    && parsed.getUTCDate() === day
-    && parsed.getUTCHours() === hour
-    && parsed.getUTCMinutes() === minute
-    && parsed.getUTCSeconds() === second
-    ? timestamp
-    : undefined;
-}
-
-function parseHttpDate(value: string, now: number): number | undefined {
-  const imf = IMF_FIXDATE_RE.exec(value);
-  if (imf) {
-    return parseUtcDateParts(
-      Number(imf[3]), imf[2]!, Number(imf[1]),
-      Number(imf[4]), Number(imf[5]), Number(imf[6]),
-    );
-  }
-  const rfc850 = RFC850_DATE_RE.exec(value);
-  if (rfc850) {
-    const current = new Date(now);
-    const currentYear = current.getUTCFullYear();
-    const month = HTTP_MONTH_INDEX[rfc850[2]!.toLowerCase()];
-    if (month === undefined) return undefined;
-    let year = Math.floor(currentYear / 100) * 100 + Number(rfc850[3]);
-    const yearDelta = year - currentYear;
-    const candidateTimeOfYear = Date.UTC(
-      2000, month, Number(rfc850[1]),
-      Number(rfc850[4]), Number(rfc850[5]), Number(rfc850[6]),
-    );
-    const currentTimeOfYear = Date.UTC(
-      2000, current.getUTCMonth(), current.getUTCDate(),
-      current.getUTCHours(), current.getUTCMinutes(), current.getUTCSeconds(),
-      current.getUTCMilliseconds(),
-    );
-    if (yearDelta < -50 || (yearDelta === -50 && candidateTimeOfYear < currentTimeOfYear)) {
-      year += 100;
-    } else if (yearDelta > 50 || (yearDelta === 50 && candidateTimeOfYear > currentTimeOfYear)) {
-      year -= 100;
-    }
-    return parseUtcDateParts(
-      year, rfc850[2]!, Number(rfc850[1]),
-      Number(rfc850[4]), Number(rfc850[5]), Number(rfc850[6]),
-    );
-  }
-  const asctime = ASCTIME_DATE_RE.exec(value);
-  if (!asctime) return undefined;
-  return parseUtcDateParts(
-    Number(asctime[6]), asctime[1]!, Number(asctime[2]),
-    Number(asctime[3]), Number(asctime[4]), Number(asctime[5]),
-  );
-}
-
-export function parseRetryAfterMs(
-  value: string | null | undefined,
-  now = Date.now(),
-  options?: { preserveImmediate?: boolean },
-): number | undefined {
-  const text = value?.trim();
-  if (!text) return undefined;
-  if (/^\d+(?:\.\d+)?$/.test(text)) {
-    const seconds = Number(text);
-    if (
-      Number.isFinite(seconds)
-      && (seconds > 0 || (options?.preserveImmediate && seconds === 0))
-    ) {
-      return Math.min(Math.max(Math.ceil(seconds * 1000), 1), MAX_COOLDOWN_MS);
-    }
-  }
-  const timestamp = parseHttpDate(text, now);
-  if (timestamp === undefined) return undefined;
-  const delay = timestamp - now;
-  if (delay > 0) return Math.min(delay, MAX_COOLDOWN_MS);
-  return options?.preserveImmediate ? 1 : undefined;
 }
 
 export function isComboTargetInCooldown(
@@ -146,30 +93,75 @@ export function isComboTargetInCooldown(
   const entry = targetCooldowns.get(key);
   if (!entry) return false;
   if (entry.cooldownUntil <= now) {
-    targetCooldowns.delete(key);
+    targetCooldowns.dropLocal(key);
     return false;
   }
   return true;
 }
 
-export function isTransientRequestRateLimit(input: {
-  status?: number;
-  code?: string | null;
-  message?: string;
-}): boolean {
-  if (isProviderScopedQuotaCap(input.status, input.message ?? "", input.code)) return false;
-  const code = (input.code ?? "").trim().toLowerCase().replaceAll("-", "_");
-  if (QUOTA_LIMIT_CODES.has(code)) return false;
-  if (TRANSIENT_REQUEST_RATE_CODES.has(code)) return true;
-  const text = (input.message ?? "").toLowerCase();
-  if (
-    text.includes("usage limit reached")
-    || text.includes("insufficient_quota")
-    || text.includes("quota exhausted")
-  ) {
-    return false;
+/** The live cooldown expiry for one target, or undefined once it is absent or elapsed. */
+export function comboTargetCooldownExpiry(
+  comboId: string,
+  target: Pick<OcxComboTarget, "provider" | "model">,
+  now = Date.now(),
+): number | undefined {
+  const key = cooldownMapKey(comboId, target);
+  const entry = targetCooldowns.get(key);
+  if (!entry) return undefined;
+  if (entry.cooldownUntil <= now) {
+    targetCooldowns.dropLocal(key);
+    return undefined;
   }
-  return text.includes("rate limit reached for requests");
+  return entry.cooldownUntil;
+}
+
+/** HTTP status recorded with the target's live cooldown, when the cooling failure had one. */
+export function comboTargetCooldownStatus(
+  comboId: string,
+  target: Pick<OcxComboTarget, "provider" | "model">,
+  now = Date.now(),
+): number | undefined {
+  return isComboTargetInCooldown(comboId, target, now)
+    ? targetCooldowns.get(cooldownMapKey(comboId, target))?.status : undefined;
+}
+
+export function strictComboTargetCooldown(
+  comboId: string,
+  target: Pick<OcxComboTarget, "provider" | "model">,
+  activeBinding: string | undefined,
+  now: number,
+): "quota exhausted" | "cooldown" | undefined {
+  if (!isComboTargetInCooldown(comboId, target, now)) return undefined;
+  const entry = targetCooldowns.get(cooldownMapKey(comboId, target))!;
+  if (!entry.quotaExhausted) return "cooldown";
+  if (activeBinding && entry.quotaBinding === activeBinding) return "quota exhausted";
+  // A replaced key or a cooldown loaded from disk has to be checked afresh.
+  return undefined;
+}
+
+export function comboTargetCooldownIsExhaustionOnly(comboId: string, target: Pick<OcxComboTarget, "provider" | "model">, now = Date.now()): boolean {
+  const entry = isComboTargetInCooldown(comboId, target, now) ? targetCooldowns.get(cooldownMapKey(comboId, target)) : undefined;
+  return entry?.exhaustionOnly === true;
+}
+
+/** Identity of the current live write, independent of its possibly repeated expiry. */
+export function comboTargetCooldownRevision(
+  comboId: string,
+  target: Pick<OcxComboTarget, "provider" | "model">,
+  now = Date.now(),
+): number | undefined {
+  return isComboTargetInCooldown(comboId, target, now)
+    ? targetCooldowns.get(cooldownMapKey(comboId, target))?.revision : undefined;
+}
+
+/** Lift only the reserved write; a replacement with even the same expiry survives. */
+export function clearComboTargetCooldownIfUnchanged(
+  comboId: string,
+  target: Pick<OcxComboTarget, "provider" | "model">,
+  expectedRevision: number,
+): void {
+  const key = cooldownMapKey(comboId, target);
+  if (targetCooldowns.get(key)?.revision === expectedRevision) targetCooldowns.dropLocal(key);
 }
 
 export function remainingComboCooldownMs(comboId: string, now = Date.now()): number | undefined {
@@ -179,12 +171,29 @@ export function remainingComboCooldownMs(comboId: string, now = Date.now()): num
     if (!key.startsWith(prefix)) continue;
     const remaining = cooldown.cooldownUntil - now;
     if (remaining <= 0) {
-      targetCooldowns.delete(key);
+      targetCooldowns.dropLocal(key);
       continue;
     }
     if (soonest === undefined || remaining < soonest) soonest = remaining;
   }
   return soonest;
+}
+
+/** Snapshot active quota cooldowns without inspecting request eligibility or changing state. */
+export function snapshotComboQuotaCooldowns<T extends Pick<OcxComboTarget, "provider" | "model">>(
+  comboId: string,
+  targets: Iterable<T>,
+  now = Date.now(),
+): Array<{ target: T; cooldownUntil: number }> {
+  const snapshot: Array<{ target: T; cooldownUntil: number }> = [];
+  for (const target of targets) {
+    const key = cooldownMapKey(comboId, target);
+    const cooldown = targetCooldowns.get(key);
+    if (!cooldown || cooldown.cooldownUntil <= now) continue;
+    if (cooldown.status !== 429 && cooldown.status !== 402) continue;
+    snapshot.push({ target, cooldownUntil: cooldown.cooldownUntil });
+  }
+  return snapshot;
 }
 
 export function comboCooldownRetryAfterSeconds(comboId: string, now = Date.now()): string | undefined {
@@ -193,6 +202,7 @@ export function comboCooldownRetryAfterSeconds(comboId: string, now = Date.now()
   return String(Math.max(1, Math.ceil(remainingMs / 1000)));
 }
 
+/** Record a combo target cooldown, preferring bounded upstream retry evidence. */
 export function coolComboTarget(
   comboId: string,
   target: Pick<OcxComboTarget, "provider" | "model">,
@@ -205,27 +215,121 @@ export function coolComboTarget(
     status?: number;
     code?: string | null;
     message?: string;
+    quotaBinding?: string;
+    exhaustionOnly?: boolean;
   },
-): void {
+): boolean {
   const now = options?.now ?? Date.now();
   const writerGeneration = options?.writerGeneration ?? captureConfigGeneration();
   const ownerKey = `${comboId}::${targetKey(target)}`;
-  if (writerGeneration < lastReconciledGeneration && !liveComboTargets.has(ownerKey)) return;
+  if (generationWriterIsStale(writerGeneration, lastReconciledGeneration, () => liveComboTargets.has(ownerKey))) return false;
   // A server-provided Retry-After is authoritative, including an immediate `0` directive.
   // A quota reset is the next-most-specific signal (#3256); configured and default cooldowns
   // are only fallbacks when upstream supplied neither usable value.
-  const cooldownMs = parseRetryAfterMs(options?.retryAfter, now, { preserveImmediate: true })
+  const serverDelayMs = parseRetryAfterMs(options?.retryAfter, now, {
+    preserveImmediate: true,
+    preserveServerDelay: true,
+  });
+  const cooldownMs = serverDelayMs
     ?? parseResetCooldownMs(options?.resetAt, now)
     ?? options?.cooldownMs
-    ?? (isTransientRequestRateLimit({
-      status: options?.status,
-      code: options?.code,
-      message: options?.message,
-    }) ? COMBO_REQUEST_RATE_COOLDOWN_MS : DEFAULT_COOLDOWN_MS);
+    // A spent account window or an unpaid/rejected credential does not turn over in a minute,
+    // so the 60s default would re-offer a target that cannot succeed. Only the duration
+    // changes; the scope and hop decisions are untouched.
+    ?? (isAccountWindowExhausted(options?.message ?? "", options?.code, options?.status)
+      || PROVIDER_SCOPED_FAILURE_CODES.has(normalizedFailureCode(options?.code))
+      ? MAX_COOLDOWN_MS
+      : isTransientRequestRateLimit({
+        status: options?.status,
+        code: options?.code,
+        message: options?.message,
+      }) ? COMBO_REQUEST_RATE_COOLDOWN_MS : DEFAULT_COOLDOWN_MS);
   targetCooldowns.set(cooldownMapKey(comboId, target), {
-    cooldownUntil: now + Math.min(Math.max(cooldownMs, 1), MAX_COOLDOWN_MS),
+    revision: ++nextCooldownRevision,
+    // Local fallbacks are capped at ten minutes; explicit server delays at one day.
+    cooldownUntil: now + (serverDelayMs ?? Math.min(Math.max(cooldownMs, 1), MAX_COOLDOWN_MS)),
+    status: options?.status,
+    ...(options?.quotaBinding ? { quotaExhausted: true, quotaBinding: options.quotaBinding } : {}),
+    ...(options?.exhaustionOnly ? { quotaExhausted: true, exhaustionOnly: true } : {}),
   });
   sweepExpiredOnWrite(now);
+  return true;
+}
+
+/**
+ * failureDetail codes that cool a combo target after a COMMITTED terminal.
+ * Pre-commit failures already cool through the hop path; these are the
+ * post-commit `incomplete` terminals that path never sees, so without this
+ * the next request picks the same target and burns the same budget again.
+ */
+export type CommittedIncompleteReason = "max_output_tokens" | "upstream_stall_timeout";
+
+const COMMITTED_TERMINAL_COOLDOWN_MS: Readonly<Record<CommittedIncompleteReason, number>> = {
+  // The target cannot emit more than its output ceiling; a request that
+  // exhausted it will exhaust it again, so this uses the local cooldown cap.
+  max_output_tokens: MAX_COOLDOWN_MS,
+  // Upstream went silent mid-stream after committing output — a health
+  // signal, but transient, so the standard short cooldown applies.
+  upstream_stall_timeout: DEFAULT_COOLDOWN_MS,
+};
+
+export interface CommittedTerminalServingAttempt {
+  provider: string;
+  model: string;
+  status: number;
+  locallyAnswered?: boolean;
+}
+
+export interface CommittedTerminalCooldownFacts {
+  comboId?: string;
+  quotaOnlyFallback?: boolean;
+  terminalStatus?: string;
+  terminalReason?: CommittedIncompleteReason;
+  servingAttempt?: CommittedTerminalServingAttempt;
+  httpStatus?: number;
+  target?: Pick<OcxComboTarget, "provider" | "model">;
+  writerGeneration?: number;
+  outputTokens?: number;
+  outputCeiling?: number | null;
+  isPaused?: boolean;
+}
+
+/**
+ * Record a bounded cooldown when a combo child commits output and then ends
+ * `incomplete` for a target-capacity or upstream-silence reason. The response
+ * is already delivered — this only shapes the NEXT pick, so the caller's
+ * effort and context configuration stay untouched.
+ */
+export function coolComboTargetForCommittedTerminal(facts: CommittedTerminalCooldownFacts): void {
+  if (!facts.comboId || facts.quotaOnlyFallback || facts.terminalStatus !== "incomplete") return;
+  const cooldownMs = facts.terminalReason === undefined
+    ? undefined
+    : COMMITTED_TERMINAL_COOLDOWN_MS[facts.terminalReason];
+  if (cooldownMs === undefined) return;
+  if (facts.terminalReason === "max_output_tokens") {
+    // Reaching the caller's own allowance (routine for Claude Code) or an Anthropic pause_turn
+    // must not cool a healthy target. Cool only when the turn was unpaused, the target's own
+    // ceiling is known, and the output actually reached that ceiling.
+    if (facts.isPaused === true) return;
+    if (facts.outputCeiling == null || (facts.outputTokens ?? 0) < facts.outputCeiling) return;
+  }
+  const attempt = facts.servingAttempt;
+  // The incomplete terminal is itself proof the target ran: a late stall surfaces to
+  // the client as a 5xx attempt status, so gating on status < 400 would silence exactly
+  // the case this cooldown exists for.
+  if (!attempt || attempt.locallyAnswered === true) return;
+  // Combo selection evaluates cooldowns against pick.target (which preserves any alias selector
+  // the combo named); fall back to the routed physical attempt only when facts omits the target.
+  const target = facts.target ?? { provider: attempt.provider, model: attempt.model };
+  // A shorter committed-terminal cooldown must not shorten a longer live one — a
+  // server Retry-After or reset already recorded for this target stays authoritative.
+  const existing = targetCooldowns.get(cooldownMapKey(facts.comboId, target));
+  if (existing && existing.cooldownUntil > Date.now() + cooldownMs) return;
+  coolComboTarget(facts.comboId, target, {
+    cooldownMs,
+    status: facts.httpStatus,
+    writerGeneration: facts.writerGeneration,
+  });
 }
 
 export function earliestComboCooldown(
@@ -255,7 +359,7 @@ export function earliestComboCooldownExpiry(
 }
 
 export function reconcileComboTargetCooldowns(context: GenerationContext): number {
-  if (context.generation <= lastReconciledGeneration) return 0;
+  if (generationAlreadyReconciled(context.generation, lastReconciledGeneration)) return 0;
   liveComboTargets = new Set(context.comboTargets);
   lastReconciledGeneration = context.generation;
   return 0;
@@ -265,220 +369,24 @@ export function sweepExpiredComboTargetCooldowns(now = Date.now()): number {
   let removed = 0;
   for (const [key, cooldown] of targetCooldowns) {
     if (cooldown.cooldownUntil > now) continue;
-    targetCooldowns.delete(key);
+    targetCooldowns.dropLocal(key);
     removed += 1;
   }
   return removed;
 }
 
-export function clearComboTargetCooldowns(comboId?: string): void {
+/** Clear all cooldowns, one combo, or only the supplied target keys within that combo. */
+export function clearComboTargetCooldowns(comboId?: string, targetKeys?: Iterable<string>): void {
   if (comboId === undefined) {
-    targetCooldowns.clear();
+    targetCooldowns.clearAllPersisted();
     liveComboTargets.clear();
     lastReconciledGeneration = 0;
     return;
   }
   const prefix = `${comboId}\0`;
-  for (const key of targetCooldowns.keys()) {
-    if (key.startsWith(prefix)) targetCooldowns.delete(key);
+  if (targetKeys !== undefined) {
+    targetCooldowns.clearPersisted([...targetKeys].map(key => `${prefix}${key}`));
+    return;
   }
-}
-
-export type ComboFailureDecision = "hop" | "stop";
-export type ComboFailureCooldownScope = "none" | "target" | "provider";
-
-function normalizedFailureCode(code?: string | null): string {
-  return code?.trim().toLowerCase().replaceAll("-", "_") ?? "";
-}
-
-function isProviderScopedQuotaCap(
-  status: number | undefined,
-  message: string,
-  code?: string | null,
-): boolean {
-  const normalizedCode = normalizedFailureCode(code);
-  const text = message.toLowerCase();
-  if (
-    status === 429
-    && (normalizedCode === "gousagelimiterror" || text.includes("monthly usage limit reached"))
-  ) {
-    return true;
-  }
-  return text.includes("err_free_prompt_cap")
-    || (text.includes("free tier") && text.includes("single request"));
-}
-
-/**
- * A free-tier cap the upstream evaluates PER REQUEST rather than per account window. These
- * needles used to reach only `isProviderScopedQuotaCap`, so a single oversized free-tier prompt
- * cooled the whole provider for every other combo — including the shorter requests that same
- * provider would still have served. `free_rate_limited` also left the provider-scoped predicate
- * for the same reason; it stays a hop signal, but stops recording provider-wide evidence.
- */
-function isRequestLocalFreePromptCap(
-  status: number | undefined,
-  message: string,
-  code?: string | null,
-): boolean {
-  if (status !== 400) return false;
-  const text = message.toLowerCase();
-  if (normalizedFailureCode(code) === "free_rate_limited") return true;
-  if (text.includes("err_free_prompt_cap")) return true;
-  return text.includes("free tier") && (text.includes("single request") || text.includes("prompt"));
-}
-
-/**
- * Failures that describe the SHAPE of this request rather than the health of the target.
- * Cooling anything for these is wrong twice over: the target is fine, and the next request
- * (shorter prompt, smaller tool catalog) would have succeeded against it.
- */
-const REQUEST_SHAPE_FAILURE_CODES = new Set([
-  "input_admission_refused",
-  "context_length_exceeded",
-  "tool_catalog_too_large",
-  "cursor_root_envelope_limit",
-  "target_incompatible",
-]);
-
-/** Credential/billing failures that every target sharing the provider inherits. */
-const PROVIDER_SCOPED_FAILURE_CODES = new Set([
-  "invalid_api_key",
-  "insufficient_quota",
-  "subscription_required",
-  "payment_required",
-  "billing_error",
-  "insufficient_balance",
-]);
-
-export function comboFailureCooldownScope(
-  status: number,
-  message: string,
-  options?: { code?: string | null },
-): ComboFailureCooldownScope {
-  const code = normalizedFailureCode(options?.code);
-  // Request-shape refusals first: an oversized request must not cool a healthy target.
-  if (
-    status === 413
-    || REQUEST_SHAPE_FAILURE_CODES.has(code)
-    || isRequestLocalFreePromptCap(status, message, options?.code)
-    || isProviderTargetContextOverflow(status, message, options?.code)
-  ) return "none";
-  if (isProviderScopedQuotaCap(status, message, options?.code)) return "provider";
-  // A rejected or unpaid credential is provider-wide evidence: every target that routes
-  // through the same provider row carries the same key and will fail identically.
-  if (status === 401 || status === 402 || status === 403) return "provider";
-  if (PROVIDER_SCOPED_FAILURE_CODES.has(code)) return "provider";
-  return "target";
-}
-
-function isModelLifecycleGone(
-  status: number,
-  message: string,
-  code?: string | null,
-): boolean {
-  if (status !== 410) return false;
-  const normalizedCode = code?.trim().toLowerCase().replaceAll("-", "_");
-  if ([
-    "model_deprecated",
-    "model_end_of_life",
-    "model_eol",
-    "model_not_found",
-    "model_retired",
-  ].includes(normalizedCode ?? "")) return true;
-  const text = message.toLowerCase();
-  return /\bmodel\b/.test(text) && (
-    /\bend[ -]of[ -]life\b/.test(text)
-    || /\bno longer available\b/.test(text)
-    || /\b(?:deprecated|retired|retirement|sunset|decommissioned)\b/.test(text)
-  );
-}
-
-function isProviderTargetContextOverflow(
-  status: number,
-  message: string,
-  code?: string | null,
-): boolean {
-  if (status !== 400) return false;
-  const normalizedCode = normalizedFailureCode(code);
-  const text = message.toLowerCase();
-  if (text.includes("invalid_request_prompt_too_long")) return true;
-  return normalizedCode === "5059"
-    && /\bprompt\s+\d+\s*>\s*\d+\s+maximum context length\b/i.test(message);
-}
-
-export function comboFailureDecision(
-  status: number,
-  message: string,
-  options?: { code?: string | null },
-): ComboFailureDecision {
-  if (status === 499) return "stop";
-  if (message.toLowerCase().includes("origin_rejected")) return "stop";
-  // Cyber policy is a hard non-retryable refusal — honor structured code even when
-  // classificationText was truncated before the JSON code field.
-  if (isCyberPolicyCode(options?.code)) return "stop";
-  // HTTP 410 is normally terminal. A model-specific lifecycle verdict is target-local,
-  // however: another provider/model in the declared combo can still serve the request.
-  // Require structured lifecycle code or explicit model+lifecycle prose so unrelated
-  // application-level 410 responses remain fail-closed.
-  if (isModelLifecycleGone(status, message, options?.code)) return "hop";
-  const error = classifyError(status, "upstream_error", message);
-  if (isCyberPolicyCode(error.code)) return "stop";
-  // A provider can expose its own target hard cap with a non-semantic vendor code
-  // (for example 5059 + invalid_request_prompt_too_long). That is evidence that this
-  // target is too small, not that every later combo target is incapable of serving it.
-  if (isProviderTargetContextOverflow(status, message, options?.code)) return "hop";
-  // A local input-admission refusal (#1524) says "this candidate cannot fit the request",
-  // not "the request is impossible": the next candidate may have a larger context window.
-  //
-  // This MUST be tested before the generic stop list below. Our own refusal message says
-  // "context window" -- that is what it refuses on -- and the classifier remaps that phrase,
-  // so checking the stop list first swallowed the signal and ended the chain. An UPSTREAM
-  // `context_length_exceeded` carries no admission code and still falls through to stop.
-  //
-  // Matched on the STRUCTURED code only, which classifyError now preserves for our own
-  // refusal. A raw substring test would additionally let any upstream override a terminal
-  // verdict by echoing the token in prose we do not control.
-  //
-  // Precise about what this is NOT: an upstream can still SET this code deliberately, since
-  // both extractors read the upstream error object. That is bounded rather than dangerous --
-  // an upstream already controls other hop signals (429, 5xx), and traversal is finite: policy
-  // tries each candidate once via `tried`, and combo excludes each attempted target. So this is
-  // structured-code-only, not provably local.
-  if (options?.code === "input_admission_refused" || error.code === "input_admission_refused") {
-    return "hop";
-  }
-  if (isProviderScopedQuotaCap(status, message, options?.code || error.code)) {
-    return "hop";
-  }
-  // A model-scoped rejection is target-local: this provider does not serve THIS model, which
-  // says nothing about the next combo target. Structured code only, plus the explicit prose
-  // form upstreams emit when they carry no code, so an unrelated 400 stays terminal.
-  const failureCode = normalizedFailureCode(options?.code || error.code);
-  if (["model_not_found", "model_unavailable", "unsupported_model"].includes(failureCode)) {
-    return "hop";
-  }
-  // `free_rate_limited` no longer routes through `isProviderScopedQuotaCap` (it is a
-  // per-request cap, not provider-wide evidence), so keep its hop verdict explicit here.
-  if (failureCode === "free_rate_limited") return "hop";
-  if (["origin_rejected", "context_length_exceeded", "invalid_request_error"].includes(error.code ?? "")) {
-    return "stop";
-  }
-  // 402 (payment required) and 425 (too early) are provider-state signals, not verdicts about
-  // the request: another combo target can still serve it.
-  if ([401, 402, 403, 404, 408, 425, 429].includes(status) || status >= 500) return "hop";
-  if ([
-    "permission_denied",
-    "subscription_required",
-    "invalid_api_key",
-    "insufficient_quota",
-    "payment_required",
-    "billing_error",
-    "insufficient_balance",
-    "rate_limit_exceeded",
-    "server_is_overloaded",
-    "upstream_server_error",
-  ].includes(error.code ?? "")) {
-    return "hop";
-  }
-  return "stop";
+  targetCooldowns.clearPrefixPersisted(prefix);
 }

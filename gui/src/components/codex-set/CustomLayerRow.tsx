@@ -1,13 +1,7 @@
-import { useT } from "../../i18n/shared";
+import { useT } from "../../i18n/translation-context";
+import { utf8Length } from "./custom-layer-state";
 import type { CustomLayerDto } from "../../pages/codex-set-prompt";
 
-/**
- * One custom layer row: switch, edit, delete, and keyboard-reachable reorder.
- *
- * All three actions, unlike built-in rows which never get delete (ask item 6).
- * Reorder has up/down buttons rather than a drag handle alone - a drag-only
- * affordance is not reachable.
- */
 export default function CustomLayerRow({
   layer,
   index,
@@ -55,6 +49,20 @@ export default function CustomLayerRow({
       <button type="button" className="link-btn codex-set-prompt__name" onClick={() => onEdit(layer.id)}>
         {layer.title}
       </button>
+
+      {/*
+        The same byte budget the built-in rows get. A custom layer is composed
+        text like any other, so hiding its size here asked the user to guess what
+        their own layer costs.
+      */}
+      <span
+        className="codex-set-prompt__bytes"
+        title={t("codexSet.dialog.sourceBytes", { bytes: utf8Length(layer.body) })}
+      >
+        {utf8Length(layer.body) >= 1024
+          ? Math.round(utf8Length(layer.body) / 1024) + " KB"
+          : utf8Length(layer.body) + " B"}
+      </span>
 
       <span className="codex-set-custom__reorder">
         <button

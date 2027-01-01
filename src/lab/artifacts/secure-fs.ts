@@ -19,8 +19,10 @@ import {
   unlinkSync,
   writeSync,
   type Stats,
+  type BigIntStats,
 } from "node:fs";
 import { join } from "node:path";
+import { fileIdentityKey, sameFileIdentity, type FileIdentity } from "../../lib/file-identity";
 import {
   ARTIFACT_FILENAME_EXT,
   MAX_BYTES_PER_ARTIFACT,
@@ -36,7 +38,7 @@ export class ArtifactFsError extends Error {
   }
 }
 
-export function harnessFailure(message: string, code = "harness_failure"): never {
+function harnessFailure(message: string, code = "harness_failure"): never {
   throw new ArtifactFsError(code, message);
 }
 
@@ -51,7 +53,7 @@ type ArtifactIoMode = "dirfd" | "win32_pinned";
 
 let artifactIoMode: ArtifactIoMode | null = null;
 
-export function assertDigestName(digest: string): string {
+function assertDigestName(digest: string): string {
   if (!isSha256Hex(digest)) harnessFailure("artifact digest must be lowercase sha256 hex");
   if (digest.includes("/") || digest.includes("\\") || digest.includes(":") || digest.includes("..")) {
     harnessFailure("artifact digest must not contain path separators");
@@ -72,7 +74,7 @@ function openFlags(base: number, noFollow: boolean): number {
   return base;
 }
 
-function assertRegularFileStats(stats: Stats, label: string): void {
+function assertRegularFileStats(stats: Stats | BigIntStats, label: string): void {
   if (
     !stats.isFile() ||
     stats.isSymbolicLink() ||
@@ -84,19 +86,19 @@ function assertRegularFileStats(stats: Stats, label: string): void {
   ) {
     harnessFailure(`${label}: not a regular file`, "artifact_unsafe_target");
   }
-  if (stats.nlink !== 1) {
+  if (Number(stats.nlink) !== 1) {
     harnessFailure(`${label}: hard links prohibited (nlink=${stats.nlink})`, "artifact_unsafe_target");
   }
 }
 
-function assertDirectoryStats(stats: Stats, label: string): void {
+function assertDirectoryStats(stats: Stats | BigIntStats, label: string): void {
   if (!stats.isDirectory() || stats.isSymbolicLink()) {
     harnessFailure(`${label}: must be a real directory (no symlink/reparse redirection)`, "artifact_unsafe_target");
   }
 }
 
-function identityOf(stats: Stats): string {
-  return `${stats.dev}:${stats.ino}`;
+function identityOf(stats: FileIdentity): string {
+  return fileIdentityKey(stats);
 }
 
 function assertRelativeName(name: string): void {
@@ -154,14 +156,13 @@ function childPath(dir: TrustedArtifactDir, name: string): string {
 
 function assertOpenedPathMatchesDescriptor(dir: TrustedArtifactDir, name: string, fd: number): void {
   if (detectArtifactIoMode(dir) !== "win32_pinned") return;
-  const opened = fstatSync(fd);
+  const opened = fstatSync(fd, { bigint: true });
   assertRegularFileStats(opened, "artifact fd");
-  const pathEntry = lstatSync(childPath(dir, name));
+  const pathEntry = lstatSync(childPath(dir, name), { bigint: true });
   if (
     !pathEntry.isFile() ||
     pathEntry.isSymbolicLink() ||
-    pathEntry.dev !== opened.dev ||
-    pathEntry.ino !== opened.ino
+    !sameFileIdentity(pathEntry, opened)
   ) {
     closeSync(fd);
     harnessFailure("artifact path identity mismatch after open", "artifact_unsafe_target");
@@ -202,7 +203,7 @@ function unlinkAtDir(dir: TrustedArtifactDir, name: string): void {
 }
 
 function revalidateDir(dir: TrustedArtifactDir): void {
-  const stats = fstatSync(dir.fd);
+  const stats = fstatSync(dir.fd, { bigint: true });
   assertDirectoryStats(stats, "artifacts dir");
   if (identityOf(stats) !== dir.identity) {
     harnessFailure("artifacts directory identity changed", "artifact_unsafe_target");
@@ -225,7 +226,7 @@ export function openTrustedArtifactDir(artifactsDir: string): TrustedArtifactDir
     fd = openSync(abs, O_RDONLY);
   }
 
-  const stats = fstatSync(fd);
+  const stats = fstatSync(fd, { bigint: true });
   assertDirectoryStats(stats, "artifacts dir");
   const trusted = { path: abs, fd, identity: identityOf(stats) };
   detectArtifactIoMode(trusted);
@@ -240,13 +241,13 @@ export function closeTrustedArtifactDir(dir: TrustedArtifactDir): void {
   }
 }
 
-export interface StoredArtifactBytes {
+interface StoredArtifactBytes {
   digest: string;
   bytes: Uint8Array;
   byteCount: number;
 }
 
-export interface ReadArtifactOptions {
+interface ReadArtifactOptions {
   expectedByteCount?: number;
   contentDigest?: (bytes: Uint8Array) => string;
 }
@@ -452,24 +453,5 @@ export function deleteArtifactBytes(dir: TrustedArtifactDir, digest: string): vo
     if (isRawMissingError(err)) return;
     if (err instanceof ArtifactFsError) throw err;
     harnessFailure(`artifact delete failed: ${err instanceof Error ? err.message : String(err)}`);
-  }
-}
-
-export function artifactExists(dir: TrustedArtifactDir, digest: string): boolean {
-  revalidateDir(dir);
-  assertDigestName(digest);
-  try {
-    const fd = openAtDir(dir, digestFileName(digest), openFlags(O_RDONLY, true));
-    try {
-      const stats = fstatSync(fd);
-      assertRegularFileStats(stats, "artifact exists");
-      return true;
-    } finally {
-      closeSync(fd);
-    }
-  } catch (err) {
-    if (isMissingArtifactError(err)) return false;
-    if (err instanceof ArtifactFsError) throw err;
-    harnessFailure(`artifact exists check failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 }

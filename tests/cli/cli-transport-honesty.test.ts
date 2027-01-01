@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { RuntimeApiError, runtimeRequest } from "../../src/cli/runtime-api";
+import { handleModelsRuntimeCommand } from "../../src/cli/models-runtime";
 import { apiError, apiJson, proxyUnreachable } from "../../src/cli/account-api";
 import { assertNotAdminToken, assertServiceAuthEnvironment } from "../../src/service";
 import { dataPlaneCredentialCollisionCheck } from "../../src/cli/doctor";
@@ -18,6 +19,7 @@ import { repoPath } from "../helpers/repo-root";
  */
 
 const DISPATCH_SOURCE = readFileSync(repoPath("src", "cli", "dispatch.ts"), "utf8");
+const SYNC_SOURCE = readFileSync(repoPath("src", "cli", "sync-command.ts"), "utf8");
 
 /**
  * Matches `await someHandler(...); return 0;` — the shape that silently discards a
@@ -106,6 +108,7 @@ describe("#2697 dispatch runners preserve handler exit codes", () => {
   test("no runner discards a handler exit code outside the allowlist", () => {
     const offenders = swallowingRunners(DISPATCH_SOURCE).filter(name => !CANNOT_FAIL_ALLOWLIST.has(name));
     expect(offenders).toEqual([]);
+    expect(SYNC_SOURCE.match(SWALLOWED_EXIT_CODE) ?? []).toEqual([]);
   });
 
   test("provider and models return process.exitCode rather than a literal 0", () => {
@@ -149,8 +152,6 @@ describe("#2698 the status mapping and transport cause are actually reachable", 
         if (!line.includes("transportError")) bare.push(line.trim());
       }
     }
-    // One site used to be allowed to call proxyUnreachable() bare on a quota-report
-    // shape; that path now forwards transportError too.
     expect(bare).toEqual([]);
   });
 });
@@ -190,9 +191,9 @@ describe("#2696 doctor names the credential collision", () => {
 });
 
 describe("#2698 management errors carry reason and hint", () => {
-  async function messageFor(body: unknown, status: number): Promise<string> {
+  async function messageFor(body: unknown, status: number, path = "/api/config"): Promise<string> {
     try {
-      await runtimeRequest("/api/config", {}, {
+      await runtimeRequest(path, {}, {
         baseUrl: "http://127.0.0.1:10100",
         fetchImpl: async () => Response.json(body, { status }),
       });
@@ -202,6 +203,38 @@ describe("#2698 management errors carry reason and hint", () => {
     }
     throw new Error("expected a RuntimeApiError");
   }
+
+  test.each(["write_failed", "unsafe", "conflict"])("integration %s refusals render fixed guidance and never echo writer prose", async reason => {
+    const writer = "PRIVATE_CANARY Content-Disposition: form-data; name=\"authorization\"\r\n\r\nopaque /Users/Jane Doe/config";
+    const message = await messageFor({ error: "integration mutation failed", message: writer,
+      reason, snapshotPath: "/fixture/backup.json", residual: true }, 500, "/api/client-integrations/hermes");
+    const detail = message.split("\n").find(line => line.startsWith("Details: "))!;
+    expect(detail).toContain("ocx integration client status");
+    for (const leaked of ["PRIVATE_CANARY", "opaque", "Jane", "Doe"]) expect(message).not.toContain(leaked);
+    expect(message).toContain("Backup: /fixture/backup.json"); expect(message).toContain("Automatic recovery did not finish");
+  });
+
+  test("an unknown integration reason adds no writer detail", async () => {
+    const message = await messageFor({ error: "integration mutation failed", message: "PRIVATE_CANARY", reason: "novel_reason" },
+      500, "/api/client-integrations/hermes");
+    expect(message).not.toContain("PRIVATE_CANARY"); expect(message).not.toContain("Details:");
+  });
+
+  test("integration structured recovery reasons use fixed guidance instead of arbitrary writer text", async () => {
+    const message = await messageFor({ error: "integration mutation failed", message: "PRIVATE_CANARY",
+      reason: "superseded_store" }, 500, "/api/client-integrations/hermes");
+    expect(message).toContain("ocx integration client status"); expect(message).toContain("disable and enable");
+    expect(message).not.toContain("PRIVATE_CANARY");
+  });
+
+  test.each(["/api/config", "/api/client-integrations-other/hermes", "/api/settings?next=/api/client-integrations/hermes", "/api/client-integrations/../settings", "/api/client-integrations/%2e%2e/settings"])("distinct writer messages stay excluded outside integration routes: %s", async path => {
+    expect(await messageFor({ error: "refused", message: "PRIVATE_CANARY" }, 500, path)).not.toContain("PRIVATE_CANARY");
+  });
+
+  test("identical integration writer and primary messages are not repeated", async () => {
+    const message = await messageFor({ error: "refused", message: "refused" }, 500, "/api/client-integrations/hermes");
+    expect(message).toBe("refused");
+  });
 
   test("a 503 renders the primary message, the reason and the hint", async () => {
     const message = await messageFor(
@@ -275,8 +308,6 @@ describe("#2696 a management token is refused as the data-plane secret", () => {
   });
 
   test("assertServiceAuthEnvironment refuses the collision even on loopback", () => {
-    // The loopback short-circuit used to return before any token check, which is how
-    // an install could produce a service whose management plane was fenced closed.
     const previous = process.env.OPENCODEX_API_AUTH_TOKEN;
     try {
       process.env.OPENCODEX_API_AUTH_TOKEN = ADMIN;
@@ -295,5 +326,121 @@ describe("#2696 a management token is refused as the data-plane secret", () => {
   test("familyFailure forwards the transport cause", () => {
     const source = readFileSync(repoPath("src", "cli", "account-extended.ts"), "utf8");
     expect(source).toMatch(/networkDown\) return proxyUnreachable\(result\.transportError\)/);
+  });
+});
+
+describe("#4662 a client-role listener is refused instead of misreported", () => {
+  const CLIENT_PROXY = { pid: 4242, port: 10100, source: "config" as const, version: "2.6.17", role: "client" };
+  const STANDALONE_PROXY = { pid: 4242, port: 10100, source: "config" as const, version: "2.6.17" };
+
+  async function refusalFor(live: typeof CLIENT_PROXY): Promise<{ error: RuntimeApiError; sent: number }> {
+    let sent = 0;
+    try {
+      await runtimeRequest("/api/custom-models/2f6f", { method: "PUT" }, {
+        findLiveProxy: async () => live,
+        fetchImpl: async () => { sent += 1; return Response.json({ ok: true }); },
+      });
+    } catch (error) {
+      if (error instanceof RuntimeApiError) return { error, sent };
+      throw error;
+    }
+    throw new Error("expected a RuntimeApiError");
+  }
+
+  async function captureStderr(run: () => Promise<number | null>): Promise<{ code: number | null; text: string }> {
+    const original = console.error;
+    const lines: string[] = [];
+    console.error = (...args: unknown[]) => { lines.push(args.map(value => String(value)).join(" ")); };
+    try {
+      return { code: await run(), text: lines.join("\n") };
+    } finally {
+      console.error = original;
+    }
+  }
+
+  test("the request is refused before it is sent, and says why and what to do", async () => {
+    const { error, sent } = await refusalFor(CLIENT_PROXY);
+    expect(sent).toBe(0);
+    // 503 (management plane unavailable), never 404: runCliAction maps 404 to exit 4, which
+    // tells a script "no such custom model" about a machine that has no management API at all.
+    expect(error.status).toBe(503);
+    expect(error.message).toContain("port 10100");
+    expect(error.message).toContain("client role");
+    expect(error.message).toContain("/api/machine/*");
+    expect(error.message).toContain("hub");
+    expect(error.message).toContain("ocx sync");
+  });
+
+  test("a listener that reports no role is still used: only the client role is refused", async () => {
+    let sent = 0;
+    const body = await runtimeRequest("/api/custom-models/2f6f", { method: "PUT" }, {
+      findLiveProxy: async () => STANDALONE_PROXY,
+      fetchImpl: async () => { sent += 1; return Response.json({ ok: true }); },
+    });
+    expect(sent).toBe(1);
+    expect(body).toEqual({ ok: true });
+  });
+
+  test("a 404 that names a method and path reads as a routing refusal, not a missing record", async () => {
+    try {
+      await runtimeRequest("/api/custom-models/2f6f", { method: "PUT" }, {
+        baseUrl: "http://127.0.0.1:10100",
+        fetchImpl: async () => Response.json(
+          { error: "not_found", method: "PUT", path: "/api/custom-models/2f6f" },
+          { status: 404 },
+        ),
+      });
+    } catch (error) {
+      const message = (error as RuntimeApiError).message;
+      expect(message).toContain("PUT /api/custom-models/2f6f");
+      expect(message).toContain("does not serve");
+      expect(message).not.toBe("not_found");
+      return;
+    }
+    throw new Error("expected a RuntimeApiError");
+  });
+
+  test("ocx models edit on a connected client exits 1 with the refusal, not 4", async () => {
+    const { code, text } = await captureStderr(() => handleModelsRuntimeCommand(
+      "edit",
+      ["2f6f", "--display-name", "Renamed"],
+      {
+        findLiveProxy: async () => CLIENT_PROXY,
+        fetchImpl: async () => { throw new Error("the refusal must happen before any request"); },
+      },
+    ));
+    expect(code).toBe(1);
+    expect(text).toContain("client role");
+  });
+
+  test("the real handler's unknown-id 404 still names the id and where to find the right one", async () => {
+    const { code, text } = await captureStderr(() => handleModelsRuntimeCommand(
+      "edit",
+      ["2f6f", "--display-name", "Renamed"],
+      {
+        baseUrl: "http://127.0.0.1:10100",
+        fetchImpl: async () => Response.json({ error: "not found" }, { status: 404 }),
+      },
+    ));
+    expect(code).toBe(4);
+    expect(text).toContain("2f6f");
+    expect(text).toContain("ocx models list-custom");
+  });
+
+  test("a not-served-here 404 is not relabelled as a missing custom model", async () => {
+    const { code, text } = await captureStderr(() => handleModelsRuntimeCommand(
+      "edit",
+      ["2f6f", "--display-name", "Renamed"],
+      {
+        baseUrl: "http://127.0.0.1:10100",
+        fetchImpl: async () => Response.json(
+          { error: "not_found", method: "PUT", path: "/api/custom-models/2f6f" },
+          { status: 404 },
+        ),
+      },
+    ));
+    expect(code).toBe(4);
+    expect(text).toContain("does not serve");
+    expect(text).not.toContain("ocx models list-custom");
   });
 });

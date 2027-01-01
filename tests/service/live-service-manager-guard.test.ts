@@ -65,7 +65,7 @@ describe("live service-manager guard", () => {
   });
 
   test("is inert in production, where the guard is not armed", () => {
-    delete process.env[GUARD_ENV];
+    process.env[GUARD_ENV] = "0";
     expect(() =>
       assertLiveServiceManagerAllowed("systemctl --user stop opencodex-proxy.service"),
     ).not.toThrow();

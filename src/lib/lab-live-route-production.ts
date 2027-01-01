@@ -1,13 +1,3 @@
-/**
- * Production host integration for CL-03 trusted exact-route execution.
- *
- * Issues a host-recognized `TrustedLabRouteExecutor` that routes provider traffic
- * through the CL-03 credential lease, pinned transport, and observation normalization
- * pipeline. Secret material stays outside Lab modules.
- *
- * @internal host integration only
- */
-import { resolveEnvValue } from "../config";
 import { resolveProviderApiKey } from "../providers/key-store";
 import {
   getValidAccessTokenSnapshot,
@@ -15,6 +5,7 @@ import {
   UnsupportedOAuthProviderError,
 } from "../oauth";
 import type { OcxConfig } from "../types";
+import { configuredAnthropicInstance, isAnthropicOAuthInstance } from "../providers/anthropic-instance";
 import { createCredentialLease } from "../lab/live/credential-lease";
 import {
   liveUpstreamRequestPath,
@@ -26,15 +17,17 @@ import type { LabRouteContext } from "../lab/live/types";
 import { createLabAuthorizedPinnedSender } from "./lab-live-pinned-sender";
 import { createHostIssuedLabRouteExecutor } from "./lab-live-host";
 import type { TrustedLabRouteExecutor } from "../lab/live/types";
+import { resolveProviderHeaders } from "../providers/provider-header-resolve";
 
 const CREDENTIAL_HEADER = /(authorization|api[-_]?key|token|secret|credential|cookie)/i;
 
-export interface ProductionLabRouteExecutorDeps {
+interface ProductionLabRouteExecutorDeps {
   configDir?: string;
   loadConfig: () => OcxConfig;
 }
 
-async function buildLabProviderAuthHeaders(
+/** @internal exported for the Pool 2 ownership regression test. */
+export async function buildLabProviderAuthHeaders(
   routeContext: LabRouteContext,
   config: OcxConfig,
 ): Promise<Record<string, string>> {
@@ -64,6 +57,17 @@ async function buildLabProviderAuthHeaders(
     if (protocol !== "https:") {
       throw new TransportError("auth_blocked", "OAuth lab probes require HTTPS");
     }
+    // The Pool 2 credential namespace belongs to the marked builtin row only; an unmarked or
+    // orphaned `anthropic2` OAuth row must never obtain its bearer through this generic path.
+    if (isAnthropicOAuthInstance(routeContext.providerId)
+      && configuredAnthropicInstance(config, routeContext.providerId) !== routeContext.providerId) {
+      throw new TransportError("auth_blocked", "anthropic instance unavailable");
+    }
+    // The DSH account token is sent only by its own adapter to its pinned endpoint; the generic
+    // probe transport would use another endpoint and auth scheme.
+    if (routeContext.providerId === "dsh-account") {
+      throw new TransportError("auth_blocked", "dsh-account probes are not supported");
+    }
     try {
       const snapshot = await getValidAccessTokenSnapshot(routeContext.providerId);
       headers.Authorization = `Bearer ${snapshot.accessToken}`;
@@ -86,17 +90,15 @@ async function buildLabProviderAuthHeaders(
   }
 
   if (provider.headers) {
-    for (const [name, value] of Object.entries(provider.headers)) {
+    for (const [name, value] of Object.entries(resolveProviderHeaders(provider.headers))) {
       if (CREDENTIAL_HEADER.test(name)) continue;
-      const resolved = resolveEnvValue(value);
-      headers[name] = typeof resolved === "string" ? resolved : value;
+      headers[name] = value;
     }
   }
 
   return headers;
 }
 
-/** Create the process-local trusted CL-03 route executor for Lab automation dispatch. */
 export function createProductionLabRouteExecutor(
   deps: ProductionLabRouteExecutorDeps,
 ): TrustedLabRouteExecutor {

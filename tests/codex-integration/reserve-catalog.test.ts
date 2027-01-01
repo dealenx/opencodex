@@ -14,19 +14,19 @@ import {
   observedReserveCatalogSource,
   upstreamNativeEntry,
 } from "../../src/codex/catalog/metadata";
-import {
-  buildCatalogEntriesFromObservedState,
-  finishUpstreamNativeEntry,
-  mergeCatalogEntriesFromObservedState,
-  type ObservedCatalogEntryBuildInput,
-  type ObservedCatalogMergeInput,
-} from "../../src/codex/catalog/sync";
+import { buildCatalogEntriesFromObservedState, mergeCatalogEntriesFromObservedState, type ObservedCatalogEntryBuildInput, type ObservedCatalogMergeInput } from "../../src/codex/catalog/build-entries";
+import { finishUpstreamNativeEntry } from "../../src/codex/catalog/derive-entry";
 import {
   createReserveCatalogProjection,
   isReserveCatalogProjection,
   RESERVE_METADATA_SOURCE_FIELD,
   RESERVE_LUNA_METADATA_SOURCE,
 } from "../../src/codex/catalog/reserve";
+import {
+  reserveCatalogSuppressionReason,
+  resetReserveSuppressionWarningsForTests,
+  warnReserveSuppressedOnce,
+} from "../../src/codex/catalog/reserve-warn";
 import { findSupportedNativeTemplate, type RawEntry } from "../../src/codex/catalog/parsing";
 import { clampCatalogModelsToObservedCodexSupport } from "../../src/codex/catalog/effort";
 
@@ -161,6 +161,14 @@ describe("Reserve catalog metadata is not permission", () => {
     expect(createReserveCatalogProjection(config(), [], null, luna())).toBeUndefined();
   });
 
+  test("Reserve never inherits a native soft budget restoration record from Luna", () => {
+    const source = { ...luna(), opencodex_native_compaction: { slug: RESERVE_LUNA_METADATA_SOURCE } };
+    const projection = createReserveCatalogProjection(config(), ["personal"], null, source);
+    expect(projection).toBeDefined();
+    expect(projection!.source).not.toHaveProperty("opencodex_native_compaction");
+    expect(source).toHaveProperty("opencodex_native_compaction");
+  });
+
   test("a real hidden Reserve source wins without mutating its metadata", () => {
     const original = actualReserve();
     const before = structuredClone(original);
@@ -249,6 +257,30 @@ describe("Reserve catalog metadata is not permission", () => {
     expect(diagnostic.removedEfforts).toContain("xhigh");
   });
 
+  test("a Reserve row whose sole survivors would be max/ultra is kept, not spliced out", () => {
+    const rows = merge(build(config(), [actualReserve({
+      supported_reasoning_levels: [
+        { effort: "max", description: "Source max" },
+        { effort: "ultra", description: "Source ultra" },
+      ],
+      default_reasoning_level: "ultra",
+    })]));
+    const diagnostic = clampCatalogModelsToObservedCodexSupport(rows, new Set(["medium"]));
+    // max/ultra are exempt from the observed-runtime intersection, so the ladder never
+    // empties and the omission branch never fires.
+    expect(rows.map(row => row.slug)).toContain("personal/gpt-reserve");
+    expect(rows.find(isReserveCatalogProjection)).toMatchObject({
+      supported_reasoning_levels: [
+        { effort: "max", description: "Source max" },
+        { effort: "ultra", description: "Source ultra" },
+      ],
+      default_reasoning_level: "ultra",
+    });
+    expect(diagnostic.removedEfforts).not.toContain("max");
+    expect(diagnostic.removedEfforts).not.toContain("ultra");
+    expect(diagnostic.affectedModels).not.toContain("personal/gpt-reserve");
+  });
+
   test("partial effort intersection keeps only source efforts and a surviving default", () => {
     const rows = merge(build(config(), [actualReserve({
       supported_reasoning_levels: [
@@ -263,5 +295,70 @@ describe("Reserve catalog metadata is not permission", () => {
       supported_reasoning_levels: [{ effort: "high", description: "Source high" }],
       default_reasoning_level: "high",
     });
+  });
+});
+
+describe("reserve catalog suppression reason", () => {
+  const selectors = { mainSelectors: [], includeAccountBoundNativeOpenAi: true } as const;
+
+  test("a fresh authless install with no account namespaces is told why the row is missing", () => {
+    expect(reserveCatalogSuppressionReason(
+      config({ codexAccountPickerEnabled: undefined, codexAccountNamespaces: undefined }),
+      selectors,
+    )).toBe("no-account-namespaces");
+  });
+
+  test("an explicitly disabled picker is named ahead of the empty selector map", () => {
+    expect(reserveCatalogSuppressionReason(
+      config({ codexAccountPickerEnabled: false, codexAccountNamespaces: undefined }),
+      selectors,
+    )).toBe("account-picker-disabled");
+  });
+
+  test("selectors that exist but never target the main account are distinguished", () => {
+    expect(reserveCatalogSuppressionReason(
+      config({ codexAccountNamespaces: { second: "pool-account" } }),
+      selectors,
+    )).toBe("no-main-account-selector");
+  });
+
+  test("an absent canonical OpenAI provider is reported before the selector map", () => {
+    expect(reserveCatalogSuppressionReason(
+      config({ codexAccountNamespaces: undefined }),
+      { mainSelectors: [], includeAccountBoundNativeOpenAi: false },
+    )).toBe("no-canonical-openai-provider");
+  });
+
+  test("a main selector means the projection is written, so nothing is reported", () => {
+    expect(reserveCatalogSuppressionReason(
+      config(),
+      { mainSelectors: ["personal"], includeAccountBoundNativeOpenAi: true },
+    )).toBeUndefined();
+  });
+
+  test("an install that never opted into authless routing is never warned", () => {
+    expect(reserveCatalogSuppressionReason(
+      config({ codexDesktopAuthless: undefined, codexAccountNamespaces: undefined }),
+      selectors,
+    )).toBeUndefined();
+  });
+
+  test("the warning names the cause and its action exactly once per reason", () => {
+    resetReserveSuppressionWarningsForTests();
+    const lines: string[] = [];
+    const original = console.warn;
+    console.warn = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+    try {
+      warnReserveSuppressedOnce("no-account-namespaces");
+      warnReserveSuppressedOnce("no-account-namespaces");
+      warnReserveSuppressedOnce("account-picker-disabled");
+    } finally {
+      console.warn = original;
+      resetReserveSuppressionWarningsForTests();
+    }
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain("codexAccountNamespaces is empty");
+    expect(lines[0]).toContain(NATIVE_RESERVE_MODEL);
+    expect(lines[1]).toContain("codexAccountPickerEnabled is false");
   });
 });

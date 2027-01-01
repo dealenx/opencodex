@@ -1,0 +1,665 @@
+//! Coordinated exit and runtime-drain state machine.
+//!
+//! Window close and platform quit gestures hide when a tray is available; only explicit Quit,
+//! no-tray close, or coordinated update restart drains the app-owned runtime through bundled
+//! `ocx stop`. Failed drains allow Quit to proceed but refuse coordinated update restarts.
+
+use crate::{
+    proxy::ProxyClient, runtime_stop, sidecar, tray_availability::TrayAvailability, update_drain,
+    window, AppState,
+};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use tauri::{AppHandle, ExitRequestApi, Manager};
+use tokio::time::Instant;
+
+/// Why the process has been asked to end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitReason {
+    /// The tray's Quit item, or a window close on a session with no tray to hide into.
+    UserQuit,
+    /// An installed update restarting the app. It drains exactly as a quit does and then comes
+    /// back, which is why it is a coordinated restart rather than an exception to the quit rule.
+    CoordinatedRestart,
+}
+
+/// How far the one drain sequence has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitPhase {
+    /// Nothing is in flight.
+    Idle,
+    /// A runtime is being started. An exit arriving now is held until the child exists and is
+    /// recorded, because the alternative is a process nobody owns and nobody will stop.
+    Spawning,
+    /// The runtime is being stopped without ending the app: the tray's Stop.
+    Stopping,
+    /// The drain that ends the app is running.
+    Draining,
+    /// The runtime this app owned is confirmed stopped, or was never ours to stop.
+    Drained,
+    /// The stop was refused, or the runtime still answered after the deadline.
+    DrainFailed,
+    /// Who owns the runtime could not be established, so nothing was stopped and nothing may be
+    /// replaced on the assumption that it was.
+    OwnershipUnknown,
+}
+
+/// What the event loop should do with an exit request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitDecision {
+    /// Nothing asked the app to end and there is a tray to come back from: hide instead.
+    Hide,
+    /// Hold the exit and drain for this reason; the exit is requested again when the drain reports.
+    Drain(ExitReason),
+    /// Something else is already draining. Hold the exit and let that one finish.
+    Wait,
+    /// The drain has reported success. Let the process end.
+    Proceed,
+    /// The drain did not complete, and this reason is one that may not proceed on that.
+    Refuse,
+}
+
+/// What a drain established.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrainVerdict {
+    /// The runtime this app owned is gone, or there was never one of ours to stop.
+    Drained,
+    /// The stop was refused, or the endpoint still answered; carries its bounded UI category.
+    Failed(runtime_stop::StopFailureCategory),
+    /// The process answering could not be identified, so nothing was stopped.
+    OwnershipUnknown,
+}
+
+/// Whether an update may start replacing files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartReadiness {
+    /// The runtime is confirmed stopped. The install may proceed.
+    Ready,
+    /// The drain did not complete, so the install must not start.
+    DrainFailed(runtime_stop::StopFailureCategory),
+    /// The runtime drained, but the service check, resume record or stop failed.
+    ServicePreparationFailed,
+    /// Who owns the runtime could not be established.
+    OwnershipUnknown,
+    /// Something else is already ending or stopping the runtime.
+    Busy,
+}
+
+impl RestartReadiness {
+    fn after_drain(drained: DrainVerdict, verdict: DrainVerdict) -> Self {
+        match (drained, verdict) {
+            (DrainVerdict::Drained, DrainVerdict::Drained) => Self::Ready,
+            (DrainVerdict::Drained, DrainVerdict::Failed(_)) => Self::ServicePreparationFailed,
+            (DrainVerdict::OwnershipUnknown, _) | (_, DrainVerdict::OwnershipUnknown) => {
+                Self::OwnershipUnknown
+            }
+            (DrainVerdict::Failed(category), _) => Self::DrainFailed(category),
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Ready => "the runtime is stopped",
+            Self::DrainFailed(category) => category.describe(),
+            Self::ServicePreparationFailed => "background service preparation failed",
+            Self::OwnershipUnknown => "the running proxy could not be identified",
+            Self::Busy => "the app is already stopping its runtime",
+        }
+    }
+
+    /// Recovery hint for the update page when a drain failed and a tray Stop action exists.
+    pub fn recovery(self, tray_available: bool) -> Option<&'static str> {
+        match self {
+            Self::DrainFailed(_) if tray_available => {
+                Some("Choose Stop proxy in the tray menu, then select Install update again.")
+            }
+            Self::DrainFailed(_)
+            | Self::Ready
+            | Self::ServicePreparationFailed
+            | Self::OwnershipUnknown
+            | Self::Busy => None,
+        }
+    }
+}
+
+/// Decide how to handle an exit request (`reason` is `None` for bare window/quit gestures).
+pub fn decide(phase: ExitPhase, reason: Option<ExitReason>, hides_to_tray: bool) -> ExitDecision {
+    match phase {
+        ExitPhase::Spawning | ExitPhase::Stopping | ExitPhase::Draining => ExitDecision::Wait,
+        ExitPhase::Drained => ExitDecision::Proceed,
+        // A quit that could not drain still closes the app: refusing to close is the worse answer
+        // and the runtime is recoverable. A restart is a different judgement — it would come back
+        // attached to a runtime that was never stopped, under a user who believes they upgraded.
+        ExitPhase::DrainFailed | ExitPhase::OwnershipUnknown => match reason {
+            Some(ExitReason::CoordinatedRestart) => ExitDecision::Refuse,
+            _ => ExitDecision::Proceed,
+        },
+        ExitPhase::Idle => match reason {
+            Some(reason) => ExitDecision::Drain(reason),
+            None if hides_to_tray => ExitDecision::Hide,
+            None => ExitDecision::Drain(ExitReason::UserQuit),
+        },
+    }
+}
+
+/// What the runtime supervisor needs to know before it brings a runtime back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Supervision {
+    pub phase: ExitPhase,
+    /// Whether the app still wants a runtime. True from launch; the tray's Stop, a quit's drain and
+    /// an update's drain clear it before the runtime's exit can arrive, so the supervisor never
+    /// undoes any of them.
+    pub wanted: bool,
+    /// Something has claimed the app's ending: a quit or a restart.
+    pub reason_set: bool,
+}
+
+/// State restored when an update's coordinated restart is abandoned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AbortedRestart {
+    pub phase: ExitPhase,
+    /// Whether the person wanted a runtime before the drain or requested one while it ran.
+    pub runtime_was_wanted: bool,
+}
+
+impl Supervision {
+    /// Nothing is in flight, nobody asked for the runtime to stop, and the app is not ending.
+    pub fn allowed(self) -> bool {
+        self.phase == ExitPhase::Idle && self.wanted && !self.reason_set
+    }
+}
+
+struct Inner {
+    phase: ExitPhase,
+    reason: Option<ExitReason>,
+    hides_to_tray: bool,
+    /// An exit that arrived while a runtime was being started or stopped, and still has to happen.
+    deferred: bool,
+    /// See [`Supervision::wanted`]. Sticky: finishing a stop does not restore it.
+    wanted: bool,
+    /// The intent an update temporarily replaced with `wanted=false`; consumed if it aborts.
+    restart_wanted: Option<bool>,
+}
+
+fn remember_restart_intent(inner: &mut Inner, reason: ExitReason, prior_wanted: bool) {
+    if reason == ExitReason::CoordinatedRestart {
+        inner.restart_wanted.get_or_insert(prior_wanted);
+    }
+}
+
+/// The exit sequence's state, managed by the app.
+pub struct ExitCoordinator {
+    inner: Mutex<Inner>,
+}
+
+impl ExitCoordinator {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                phase: ExitPhase::Idle,
+                reason: None,
+                // Until the probe answers, assume only what the platform guarantees. Assuming a
+                // tray that turns out not to exist is the exact failure D6 is about.
+                hides_to_tray: TrayAvailability::assumed().hides_to_tray(),
+                deferred: false,
+                wanted: true,
+                restart_wanted: None,
+            }),
+        }
+    }
+
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Record the session's tray verdict once the probe has answered and an icon exists.
+    pub fn set_tray(&self, tray: TrayAvailability) {
+        self.inner().hides_to_tray = tray.hides_to_tray();
+    }
+
+    pub fn decision(&self) -> ExitDecision {
+        let inner = self.inner();
+        decide(inner.phase, inner.reason, inner.hides_to_tray)
+    }
+
+    /// Record why the app is ending, without starting anything. The first reason wins.
+    pub fn claim(&self, reason: ExitReason) {
+        let mut inner = self.inner();
+        inner.reason.get_or_insert(reason);
+    }
+
+    /// Atomically claim the ending reason and move into `Draining` (or defer across spawn/stop).
+    pub fn claim_drain(&self, fallback: ExitReason) -> Option<ExitReason> {
+        self.claim_drain_with(fallback, true)
+    }
+
+    /// Update drain claim: fails as busy during spawn/stop instead of deferring a bare restart.
+    pub fn claim_restart_drain(&self) -> Option<ExitReason> {
+        self.claim_drain_with(ExitReason::CoordinatedRestart, false)
+    }
+
+    fn claim_drain_with(&self, fallback: ExitReason, wait_for_runtime: bool) -> Option<ExitReason> {
+        let mut inner = self.inner();
+        if !wait_for_runtime && matches!(inner.phase, ExitPhase::Spawning | ExitPhase::Stopping) {
+            return None;
+        }
+        let prior_wanted = inner.wanted;
+        // A quit or an update is on its way, whoever ends up running the drain: the runtime it
+        // stops is not one to bring back.
+        inner.wanted = false;
+        match inner.phase {
+            ExitPhase::Idle => {
+                let reason = *inner.reason.get_or_insert(fallback);
+                remember_restart_intent(&mut inner, reason, prior_wanted);
+                inner.phase = ExitPhase::Draining;
+                Some(reason)
+            }
+            ExitPhase::Spawning | ExitPhase::Stopping => {
+                let reason = *inner.reason.get_or_insert(fallback);
+                remember_restart_intent(&mut inner, reason, prior_wanted);
+                inner.deferred = true;
+                None
+            }
+            // A failed drain is a terminal failure, not work in flight, and retrying it is the
+            // recovery: the update stayed pending, so the next attempt runs the stop again. Without
+            // this the first refusal would be permanent until the app was restarted by hand — which
+            // is the one thing a user with a runtime that would not stop cannot easily do.
+            ExitPhase::DrainFailed | ExitPhase::OwnershipUnknown => {
+                let reason = *inner.reason.get_or_insert(fallback);
+                remember_restart_intent(&mut inner, reason, prior_wanted);
+                inner.phase = ExitPhase::Draining;
+                Some(reason)
+            }
+            ExitPhase::Draining | ExitPhase::Drained => None,
+        }
+    }
+
+    /// Record what the drain established. A failure is not a drain.
+    pub fn finish_drain(&self, verdict: DrainVerdict) {
+        self.inner().phase = match verdict {
+            DrainVerdict::Drained => ExitPhase::Drained,
+            DrainVerdict::Failed(_) => ExitPhase::DrainFailed,
+            DrainVerdict::OwnershipUnknown => ExitPhase::OwnershipUnknown,
+        };
+    }
+
+    /// Return a settled coordinated restart to `Idle` and restore prior/newer runtime intent.
+    /// Never aborts a `UserQuit` or an in-flight drain.
+    pub fn abort_restart(&self) -> Option<AbortedRestart> {
+        let mut inner = self.inner();
+        let left = inner.phase;
+        let restart = inner.reason == Some(ExitReason::CoordinatedRestart);
+        let settled = matches!(
+            left,
+            ExitPhase::Drained | ExitPhase::DrainFailed | ExitPhase::OwnershipUnknown
+        );
+        if !restart || !settled {
+            return None;
+        }
+        inner.phase = ExitPhase::Idle;
+        inner.reason = None;
+        inner.deferred = false;
+        // `resume` can arrive after the update captured its original intent. Preserve that newer
+        // request as well as the older snapshot; otherwise the abort races the startup retry and
+        // can leave a runtime stopped even though the person just asked for it.
+        let runtime_was_wanted = inner.wanted || inner.restart_wanted.take().unwrap_or(false);
+        inner.wanted = runtime_was_wanted;
+        Some(AbortedRestart {
+            phase: left,
+            runtime_was_wanted,
+        })
+    }
+
+    /// What the runtime supervisor reads before it acts.
+    pub fn supervision(&self) -> Supervision {
+        let inner = self.inner();
+        Supervision {
+            phase: inner.phase,
+            wanted: inner.wanted,
+            reason_set: inner.reason.is_some(),
+        }
+    }
+
+    pub fn supervision_allowed(&self) -> bool {
+        self.supervision().allowed()
+    }
+
+    /// A person asked for a runtime again (the startup page's retry).
+    pub fn resume(&self) {
+        let mut inner = self.inner();
+        inner.wanted = true;
+        // A pending update snapshot must learn about the request too. A retried install that finds
+        // the drain already settled clears `wanted` again without replacing the snapshot, so a
+        // retry recorded only in `wanted` would be lost when that install fails and aborts.
+        if let Some(snapshot) = inner.restart_wanted.as_mut() {
+            *snapshot = true;
+        }
+    }
+
+    /// Reserve spawn without holding the mutex across process creation; concurrent quits defer.
+    pub fn begin_spawn(&self) -> bool {
+        self.begin(ExitPhase::Spawning)
+    }
+
+    /// Release the spawn reservation, returning any exit reason deferred while spawning.
+    pub fn finish_spawn(&self) -> Option<ExitReason> {
+        self.finish(ExitPhase::Spawning)
+    }
+
+    /// Reserve the runtime for a non-exiting stop and clear `wanted` atomically.
+    pub fn begin_stop(&self) -> bool {
+        let mut inner = self.inner();
+        if inner.phase != ExitPhase::Idle {
+            return false;
+        }
+        inner.phase = ExitPhase::Stopping;
+        inner.wanted = false;
+        true
+    }
+
+    /// Release the stop, handing back a reason that arrived meanwhile.
+    pub fn finish_stop(&self) -> Option<ExitReason> {
+        self.finish(ExitPhase::Stopping)
+    }
+
+    fn begin(&self, phase: ExitPhase) -> bool {
+        let mut inner = self.inner();
+        if inner.phase != ExitPhase::Idle {
+            return false;
+        }
+        inner.phase = phase;
+        true
+    }
+
+    fn finish(&self, phase: ExitPhase) -> Option<ExitReason> {
+        let mut inner = self.inner();
+        if inner.phase != phase {
+            return None;
+        }
+        if inner.deferred {
+            let reason = *inner.reason.get_or_insert(ExitReason::UserQuit);
+            inner.phase = ExitPhase::Draining;
+            inner.deferred = false;
+            return Some(reason);
+        }
+        inner.phase = ExitPhase::Idle;
+        None
+    }
+
+    #[cfg(test)]
+    fn phase(&self) -> ExitPhase {
+        self.inner().phase
+    }
+
+    pub fn hides_to_tray(&self) -> bool {
+        self.inner().hides_to_tray
+    }
+}
+
+impl Default for ExitCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Handle a window close or platform quit gesture: hide to tray, or drain when no tray exists.
+pub fn gesture(app: &AppHandle) {
+    let Some(coordinator) = app.try_state::<ExitCoordinator>() else {
+        return;
+    };
+    match coordinator.decision() {
+        ExitDecision::Hide => hide_windows(app),
+        ExitDecision::Drain(reason) => start_drain(app, reason),
+        ExitDecision::Wait | ExitDecision::Proceed | ExitDecision::Refuse => {}
+    }
+}
+
+/// Ask the app to end for a stated reason. This is the only way the shell ends itself.
+pub fn request(app: &AppHandle, reason: ExitReason) {
+    if let Some(coordinator) = app.try_state::<ExitCoordinator>() {
+        coordinator.claim(reason);
+    }
+    app.exit(0);
+}
+
+/// Stop the runtime without ending the app, serialized through the coordinator.
+pub fn request_stop(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(claimed) = app
+            .try_state::<ExitCoordinator>()
+            .map(|coordinator| coordinator.begin_stop())
+        else {
+            return;
+        };
+        if !claimed {
+            return;
+        }
+        let verdict = drain_current(&app, false).await;
+        if verdict == DrainVerdict::Drained {
+            if let Some(state) = app.try_state::<AppState>() {
+                state.release();
+            }
+            crate::tray::set_owned(&app, false);
+        } else {
+            crate::logging::log_once("the runtime could not be stopped", verdict.describe());
+        }
+        let deferred = app
+            .try_state::<ExitCoordinator>()
+            .and_then(|coordinator| coordinator.finish_stop());
+        if let Some(reason) = deferred {
+            drain_now(&app, reason);
+        }
+    });
+}
+
+impl DrainVerdict {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Drained => "the runtime is stopped",
+            Self::Failed(category) => category.describe(),
+            Self::OwnershipUnknown => "the running proxy could not be identified",
+        }
+    }
+}
+
+/// Handle `RunEvent::ExitRequested`.
+pub fn on_exit_requested(app: &AppHandle, code: Option<i32>, api: &ExitRequestApi) {
+    // `AppHandle::restart` documents that `prevent_exit` is ignored for its own exit code, so a
+    // restart cannot be held here even to drain. The update path therefore drains before it
+    // restarts, and this branch only records the reason so nothing reads the restart as a quit.
+    if code == Some(tauri::RESTART_EXIT_CODE) {
+        if let Some(coordinator) = app.try_state::<ExitCoordinator>() {
+            coordinator.claim(ExitReason::CoordinatedRestart);
+        }
+        return;
+    }
+    let Some(coordinator) = app.try_state::<ExitCoordinator>() else {
+        return;
+    };
+    match coordinator.decision() {
+        ExitDecision::Hide => {
+            api.prevent_exit();
+            hide_windows(app);
+        }
+        ExitDecision::Wait => api.prevent_exit(),
+        ExitDecision::Refuse => api.prevent_exit(),
+        ExitDecision::Drain(reason) => {
+            api.prevent_exit();
+            start_drain(app, reason);
+        }
+        ExitDecision::Proceed => {}
+    }
+}
+
+/// Drain and then ask to end again.
+pub fn start_drain(app: &AppHandle, reason: ExitReason) {
+    let Some(coordinator) = app.try_state::<ExitCoordinator>() else {
+        return;
+    };
+    let Some(reason) = coordinator.claim_drain(reason) else {
+        return;
+    };
+    drain_now(app, reason);
+}
+
+/// Run the drain for a reason the coordinator has already moved to draining for.
+pub fn drain_now(app: &AppHandle, reason: ExitReason) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        finish_and_exit_after(&app, reason).await;
+    });
+}
+
+async fn finish_and_exit_after(app: &AppHandle, reason: ExitReason) {
+    let verdict = drain_current(app, false).await;
+    if let Some(coordinator) = app.try_state::<ExitCoordinator>() {
+        coordinator.finish_drain(verdict);
+    }
+    match (reason, verdict) {
+        (ExitReason::UserQuit, _) => app.exit(0),
+        (ExitReason::CoordinatedRestart, DrainVerdict::Drained) => {
+            crate::process_spawn::with_launcher(|| app.restart());
+        }
+        (ExitReason::CoordinatedRestart, _) => {
+            crate::logging::log_once("the update restart was refused", verdict.describe());
+        }
+    }
+}
+
+/// Prepare for an update's restart: confirm ownership, drain, and confirm the child is gone.
+///
+/// Awaited, because the pinned updater's Windows install ends this process itself: the stop has to
+/// be finished before the installer is started at all.
+pub async fn prepare_restart(app: &AppHandle) -> RestartReadiness {
+    let Some(reason) = app
+        .try_state::<ExitCoordinator>()
+        .and_then(|coordinator| coordinator.claim_restart_drain())
+    else {
+        return RestartReadiness::Busy;
+    };
+    if reason != ExitReason::CoordinatedRestart {
+        // A quit claimed the exit first. It owns the drain now, and the update does not install
+        // into an app that is on its way out.
+        drain_now(app, reason);
+        return RestartReadiness::Busy;
+    }
+    let drained = drain_current(app, true).await;
+    let verdict = with_service_stopped(drained, || async {
+        let deadline = Instant::now() + runtime_stop::DEADLINE;
+        crate::service_resume::stop_for_update(app, deadline).await
+    })
+    .await;
+    if let Some(coordinator) = app.try_state::<ExitCoordinator>() {
+        coordinator.finish_drain(verdict);
+    }
+    RestartReadiness::after_drain(drained, verdict)
+}
+
+/// Stop any bundled background service after a successful drain so the updater never hits a locked binary.
+async fn with_service_stopped<F, Fut>(verdict: DrainVerdict, stop: F) -> DrainVerdict
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    if verdict != DrainVerdict::Drained {
+        return verdict;
+    }
+    match stop().await {
+        Ok(()) => DrainVerdict::Drained,
+        Err(reason) => {
+            crate::logging::log_once(
+                "the background service could not be stopped for the update",
+                &reason,
+            );
+            DrainVerdict::Failed(runtime_stop::StopFailureCategory::Unknown)
+        }
+    }
+}
+
+/// Come back, once the installer has finished and returned.
+pub fn complete_restart(app: &AppHandle) -> ! {
+    crate::process_spawn::with_launcher(|| app.restart())
+}
+
+/// Re-confirm live PID ownership, then gracefully stop the app-owned runtime via bundled `ocx stop`.
+async fn drain_current(app: &AppHandle, for_update: bool) -> DrainVerdict {
+    let Some((proxy, child_pid, watch)) = app
+        .try_state::<AppState>()
+        .map(|state| (state.proxy(), state.child_pid(), state.watch.clone()))
+    else {
+        return DrainVerdict::OwnershipUnknown;
+    };
+    let Some(proxy) = proxy else {
+        // Nothing resolved, so there is nothing of ours listening anywhere.
+        return DrainVerdict::Drained;
+    };
+    let Some(child_pid) = child_pid else {
+        // This app never started a runtime, so it does not stop one.
+        return DrainVerdict::Drained;
+    };
+    // A listener that is not the recorded child (a stale child record whose port a service took) is
+    // left alone and counts as drained; the update path then stops such a service (#8938).
+    match confirm(&proxy, child_pid, &watch).await {
+        Ownership::Gone => DrainVerdict::Drained,
+        Ownership::Foreign => DrainVerdict::Drained,
+        Ownership::Unknown => DrainVerdict::OwnershipUnknown,
+        Ownership::Ours => {
+            let deadline = Instant::now() + runtime_stop::DEADLINE;
+            let result = runtime_stop::run(app, deadline).await;
+            if result.is_stopped()
+                || (for_update && update_drain::settled(&result, &proxy, &watch, deadline).await)
+            {
+                DrainVerdict::Drained
+            } else {
+                // The CLI's own outcome and exit code, carried rather than reinterpreted. A stop
+                // that did not end in exit 0 with the runtime down is a stop that did not happen.
+                crate::logging::log_once("the bundled stop did not complete", &result.describe());
+                let category = result.failure_category().unwrap_or_default();
+                DrainVerdict::Failed(category)
+            }
+        }
+    }
+}
+
+enum Ownership {
+    /// The process answering is the child this app started.
+    Ours,
+    /// Something else holds the port.
+    Foreign,
+    /// Nothing is listening, and the child has reported its own exit.
+    Gone,
+    /// The listener could not be identified.
+    Unknown,
+}
+
+async fn confirm(proxy: &ProxyClient, child_pid: u32, watch: &sidecar::SidecarWatch) -> Ownership {
+    match proxy.identify().await {
+        Ok(identity) if identity.pid == child_pid => Ownership::Ours,
+        Ok(_) => Ownership::Foreign,
+        Err(error) if error.is_unreachable() => {
+            // Nothing is listening. That is only proof the child is gone if the child said so.
+            if watch.exit().is_some() {
+                Ownership::Gone
+            } else {
+                Ownership::Unknown
+            }
+        }
+        Err(_) => Ownership::Unknown,
+    }
+}
+
+fn hide_windows(app: &AppHandle) {
+    // Route the tray popup through `popup::hide` so its own visibility bridge and WebView2
+    // controller suspension run instead of bypassing `popup::set_visibility` (#9596).
+    crate::popup::hide(app);
+    for window in app.webview_windows().values() {
+        if window.label() == "usage-popup" {
+            continue;
+        }
+        window::hide(window);
+    }
+}
+
+#[cfg(test)]
+#[path = "exit_tests.rs"]
+mod tests;

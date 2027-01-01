@@ -8,6 +8,7 @@ import { describe, expect, test } from "bun:test";
 import {
   adapterEofIncompleteFrame,
   createSseInspector,
+  createSseTerminalOutputBoundary,
   doneFrame,
   MAX_TAIL_ERROR_MESSAGE_CHARS,
 } from "../../src/server/relay";
@@ -15,6 +16,10 @@ import { relaySseEagerBounded, type EagerRelayHooks } from "../../src/server/rel
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import type { RequestLogContext } from "../../src/server/request-log";
 import { MAX_CLIENT_SSE_FRAME_BYTES } from "../../src/server/sse-frame-buffer";
+import { createRoutedCustomToolRestoreBlockRewrite } from "../../src/server/responses-custom-tool-repair";
+import { relaySseWithFailedTail } from "../../src/server/relay";
+import { payloadRewriteAsBlockRewrite, relaySseWithBlockRewrite } from "../../src/server/sse-payload-rewrite";
+import { NON_REPLAYABLE_COMPLETION_MESSAGE, rewriteNonRetryableFailurePayload } from "../../src/server/responses/non-replayable-error";
 
 import { watchdogMs } from "../helpers/ci-watchdog";
 const enc = new TextEncoder();
@@ -26,6 +31,16 @@ function sse(event: string): Uint8Array {
 const COMPLETED = JSON.stringify({ type: "response.completed", response: { id: "resp_1", status: "completed", output: [] } });
 const DELTA = JSON.stringify({ type: "response.output_text.delta", delta: "hi" });
 const FAILED_EVENT_MARKER = "event: response.failed\ndata: ";
+
+test("a later bare replay veto cannot replace the status of a completed frame in the same chunk", () => {
+  const boundary = createSseTerminalOutputBoundary();
+  try {
+    const late = JSON.stringify({ type: "error", error: { cause: { code: "upstream_response_refused" } } });
+    const received = boundary.feed(enc.encode(`data: ${COMPLETED}\n\ndata: ${late}\n\ndata: [DONE]\n\n`));
+    expect(new TextDecoder().decode(received)).toBe(`data: ${COMPLETED}\n\ndata: [DONE]\n\n`);
+    expect(boundary.upstreamVerdict()).toBeUndefined();
+  } finally { boundary.dispose(); }
+});
 
 function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
@@ -71,7 +86,6 @@ function makeHooks(): { hooks: EagerRelayHooks; rec: Recorded; inspector: Return
   return { hooks, rec, inspector };
 }
 
-/** Upstream with externally controlled chunk release + pull counting. */
 function controlledUpstream(): {
   stream: ReadableStream<Uint8Array>;
   push: (chunk: Uint8Array) => void;
@@ -187,8 +201,6 @@ describe("relaySseEagerBounded — inline payload rewrite (#864)", () => {
     expect(text).toContain("RESTORED");
     expect(text).not.toContain("image_gen__gen");
     expect(text).toContain("response.completed");
-    // The protocol terminal ends the client stream; bytes produced after it
-    // belong to the gateway's retained connection and must not hold Codex open.
     expect(text).not.toContain("trailing-partial");
     expect(text.endsWith("data: [DONE]\n\n")).toBe(true);
   });
@@ -214,7 +226,6 @@ describe("relaySseEagerBounded — inline payload rewrite (#864)", () => {
     expect(text).toBe(
       new TextDecoder().decode(joinBytes([first, enc.encode(second)])) + "data: [DONE]\n\n",
     );
-    // The rewrite actually ran — this is what makes the test red pre-fix.
     expect(rewriteCalls).toBeGreaterThan(0);
   });
 
@@ -279,7 +290,7 @@ describe("relaySseEagerBounded — inline payload rewrite (#864)", () => {
     expect(countOccurrences(text, "data: [DONE]")).toBe(1);
   });
 
-  test("terminal framing keeps partial blocks out of the rewrite budget", async () => {
+  test("a partial block the rewrite stage holds is charged and released on teardown", async () => {
     const budget = createTranslatorBudget();
     const up = controlledUpstream();
     const ac = new AbortController();
@@ -296,9 +307,10 @@ describe("relaySseEagerBounded — inline payload rewrite (#864)", () => {
       relaySseEagerBounded(up.stream, ac, hooks, { rewriteBudget: budget });
 
       up.push(enc.encode(`data: {"type":"unterminated"`));
-      // The shared terminal boundary now owns incomplete SSE framing, so the
-      // downstream rewrite stage never retains an unterminated block.
-      expect(budget.snapshot().currentBytes).toBe(0);
+      // Rewrites run before the terminal boundary, as on the tee relay, whose block buffer
+      // charges a pending block the same way. Teardown must return every byte.
+      await settle();
+      expect(budget.snapshot().currentBytes).toBeGreaterThan(0);
       ac.abort(new Error("test abort"));
       let timeout: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
@@ -334,7 +346,6 @@ describe("relaySseEagerBounded — inline payload rewrite (#864)", () => {
 
     const text = await reading;
     expect(text).toContain(": keepalive comment");
-    // Only the data-bearing block invoked the rewrite.
     expect(rewriteCalls).toBe(1);
   });
 });
@@ -635,9 +646,6 @@ describe("relaySseEagerBounded — side-effect parity", () => {
       },
     });
     const frameLimit = Math.ceil(MAX_CLIENT_SSE_FRAME_BYTES / 1024);
-    // The client framer derives its per-feed frame cap from the byte cap. The
-    // policy terminal is first, followed by a full cap of empty blocks, which used to
-    // turn the already-committed policy response into an upstream_reset 502.
     up.push(enc.encode(`event: error\ndata: ${policy}\n\n${"\n\n".repeat(frameLimit)}`));
     up.close();
 
@@ -906,6 +914,29 @@ describe("relaySseEagerBounded — side-effect parity", () => {
     expect(rec.dones).toBe(1);
   });
 
+  test("malformed progressive apply_patch fails before executable completion reaches the client", async () => {
+    const { hooks } = makeHooks();
+    hooks.rewriteBlocks = createRoutedCustomToolRestoreBlockRewrite(new Set(["apply_patch"]));
+    const first = '{"input":"*** Begin Patch\\n*** Add File: a\\n+x\\n*** End Patch",';
+    const second = '"input":"replacement"}';
+    const events = [
+      ["response.output_item.added", { output_index: 0, item: { type: "function_call", id: "fc_patch", call_id: "call_patch", name: "apply_patch", arguments: "", status: "in_progress" } }],
+      ["response.function_call_arguments.delta", { output_index: 0, item_id: "fc_patch", delta: first }],
+      ["response.function_call_arguments.delta", { output_index: 0, item_id: "fc_patch", delta: second }],
+      ["response.function_call_arguments.done", { output_index: 0, item_id: "fc_patch", arguments: first + second }],
+    ].map(([type, value]) => `event: ${type}\ndata: ${JSON.stringify({ type, ...(value as object) })}\n\n`).join("");
+    const up = controlledUpstream();
+    const relayed = relaySseEagerBounded(up.stream, new AbortController(), hooks);
+    up.push(enc.encode(events));
+    up.close();
+
+    const text = await readAll(relayed);
+    expect(text.match(/event: response\.failed/g)?.length).toBe(1);
+    expect(text).not.toContain("response.custom_tool_call_input.done");
+    expect(text).not.toContain("response.output_item.done");
+    expect(text).not.toContain("response.completed");
+  });
+
   test("terminal rewrite fallback aborts and cancels a still-open upstream", async () => {
     let sourceCancels = 0;
     let terminalSent = false;
@@ -1079,8 +1110,6 @@ describe("relaySseEagerBounded — bounded queue", () => {
       if (done) break;
       total += value.byteLength;
     }
-    // The unterminated client block is made dispatchable with one blank-line
-    // delimiter, then clean EOF adds exactly one adapter_eof terminal and DONE.
     expect(total).toBe(
       3 * chunk.byteLength
         + enc.encode("\n\n").byteLength
@@ -1215,7 +1244,6 @@ describe("relaySseEagerBounded — #44 cancel semantics", () => {
       inspectChunk: chunk => inspector.feed(chunk),
       finishInspection: () => inspector.finish(),
       disposeInspection: () => inspector.dispose(),
-      // Mirrors the no-onTerminal wiring in responses/core.ts.
       sawTerminal: () => inspector.terminalSeen(),
       onSynthetic: kind => { rec.synthetics.push(kind); },
       onClientCancel: () => { rec.cancels += 1; },
@@ -1303,7 +1331,6 @@ describe("relaySseEagerBounded — error paths", () => {
     expect(out).toContain(`\n\n${FAILED_EVENT_MARKER}`);
     expect(out.endsWith("data: [DONE]\n\n")).toBe(true);
     expect(failedPayload(out).response.error.message).toContain("socket reset");
-    // The synthetic tail is client-only; only the upstream DELTA reached inspection.
     expect(inspectedChunks).toBe(1);
     expect(rec.synthetics).toEqual(["failed"]);
     expect(rec.dones).toBe(1);
@@ -1619,10 +1646,6 @@ describe("relaySseEagerBounded — error paths", () => {
   });
 
   test("(090-13) bare upstream error event at clean EOF passes upstream_error reason to onSynthetic", async () => {
-    // A { type: "error" } bare error SSE frame arrives, then the upstream closes cleanly.
-    // The relay emits an upstreamErrorTailFrame rather than an adapterEofIncompleteFrame.
-    // onSynthetic must receive reason="upstream_error" so callers can distinguish a semantic
-    // upstream failure from a plain body-read reset (which carries no reason argument).
     const up = controlledUpstream();
     const syntheticCalls: Array<[string, string | undefined]> = [];
     const rec090 = { dones: 0 };
@@ -1683,6 +1706,21 @@ describe("createSseInspector — extraction locks (h)", () => {
     expect(terminals).toEqual(["completed"]);
   });
 
+  test("a bare replay veto closes continuation observation before a later completion", () => {
+    const completed: unknown[] = [];
+    const statuses: string[] = [];
+    const inspector = createSseInspector({
+      onTerminal: status => statuses.push(status), onCompletedResponse: response => completed.push(response),
+    });
+    try {
+      const veto = JSON.stringify({ type: "error", error: { cause: { retryable: false } } });
+      inspector.feed(enc.encode(`data: ${veto}\n\ndata: ${COMPLETED}\n\n`));
+      inspector.finish();
+      expect(statuses).toEqual(["failed"]);
+      expect(completed).toEqual([]);
+    } finally { inspector.dispose(); }
+  });
+
   test("per-block onCompletedResponse continues firing after reported", () => {
     const completed: unknown[] = [];
     const inspector = createSseInspector({
@@ -1702,4 +1740,93 @@ describe("createSseInspector — extraction locks (h)", () => {
     inspector.finish();
     expect(inspector.reported()).toBe(false);
   });
+});
+describe("eager relay rewrites before its terminal boundary, as the tee relay does", () => {
+  const veto = () => new Response(null, { headers: { "x-should-retry": "false" } });
+  const streamOf = (text: string): ReadableStream<Uint8Array> => new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(enc.encode(text)); controller.close(); },
+  });
+  const replayRewrite = (source?: Response) =>
+    payloadRewriteAsBlockRewrite(payload => rewriteNonRetryableFailurePayload(payload, false, value => value, undefined, source));
+  async function bothRelays(text: string, source?: Response): Promise<{ tee: string; eager: string }> {
+    const budget = createTranslatorBudget();
+    try {
+      const tee = await readAll(relaySseWithFailedTail(
+        relaySseWithBlockRewrite(streamOf(text), replayRewrite(source), budget), new AbortController()));
+      const { hooks } = makeHooks();
+      const eager = await readAll(relaySseEagerBounded(streamOf(text), new AbortController(), { ...hooks, rewriteBlocks: replayRewrite(source) }));
+      return { tee, eager };
+    } finally { budget.dispose(); }
+  }
+  const untypedPolicy = `data: ${JSON.stringify({ error: { code: "cyber_policy", message: "blocked by policy" } })}\n\n`;
+  const typedPolicy = `data: ${JSON.stringify({ type: "error", error: { code: "cyber_policy", message: "blocked by policy" } })}\n\n`;
+  const genuineVeto = `event: response.failed\ndata: ${JSON.stringify({ type: "response.failed",
+    response: { status: "failed", error: { code: "server_error", message: "upstream detail" }, retryable: false } })}\n\n`;
+  const genuineFailed = `event: response.failed\ndata: ${JSON.stringify({ type: "response.failed",
+    response: { status: "failed", error: { code: "server_error", message: "upstream detail" } } })}\n\n`;
+
+  test.each([
+    ["an untyped policy refusal", untypedPolicy, undefined],
+    ["an untyped policy refusal under a no-retry header", untypedPolicy, veto],
+    ["a typed policy error frame", typedPolicy, undefined],
+  ] as const)("%s keeps its guarded copy on both relays", async (_name, text, source) => {
+    const { tee, eager } = await bothRelays(text, source?.());
+    expect(eager).toBe(tee);
+    expect(failedPayload(eager).response.error.code).toBe("cyber_policy");
+    expect(eager).toContain("blocked by policy");
+    expect(eager).not.toContain(NON_REPLAYABLE_COMPLETION_MESSAGE);
+  });
+
+  test.each([
+    ["a body retryable:false", genuineVeto, undefined],
+    ["a no-retry header", genuineFailed, veto],
+  ] as const)("a genuine upstream terminal vetoed by %s gets the fixed diagnostic on both relays", async (_name, text, source) => {
+    const { tee, eager } = await bothRelays(text, source?.());
+    expect(eager).toBe(tee);
+    expect(failedPayload(eager).response.error.message).toBe(NON_REPLAYABLE_COMPLETION_MESSAGE);
+    expect(eager).not.toContain("upstream detail");
+  });
+
+  test("a rewrite that throws on a block coalesced after the terminal cannot replace the terminal", async () => {
+    const { hooks, rec } = makeHooks();
+    const rewritten: string[] = [];
+    hooks.rewriteBlocks = block => {
+      rewritten.push(block);
+      if (block.includes('"poison"')) throw new Error("poison rewrite");
+      return [block];
+    };
+    const out = await readAll(relaySseEagerBounded(streamOf(`data: ${COMPLETED}\n\ndata: {"type":"poison"}\n\n`), new AbortController(), hooks));
+    expect(out).toBe(`data: ${COMPLETED}\n\ndata: [DONE]\n\n`);
+    expect(rewritten.some(block => block.includes('"poison"'))).toBe(false);
+    expect(rec.synthetics).toEqual([]);
+  });
+});
+test("a late LF after a dropped CR-delimited block matches the tee relay byte for byte", async () => {
+  const chunks = ["data: drop\r\n\r", `\ndata: ${COMPLETED}\r\n\r\n`];
+  const dropRewrite = (block: string): readonly string[] => block.includes("drop") ? [] : [block];
+  const source = () => new ReadableStream<Uint8Array>({
+    start(controller) { for (const chunk of chunks) controller.enqueue(enc.encode(chunk)); controller.close(); },
+  });
+  const budget = createTranslatorBudget();
+  try {
+    const tee = await readAll(relaySseWithFailedTail(relaySseWithBlockRewrite(source(), dropRewrite, budget), new AbortController()));
+    const { hooks } = makeHooks();
+    const eager = await readAll(relaySseEagerBounded(source(), new AbortController(), { ...hooks, rewriteBlocks: dropRewrite }));
+    expect(eager).toBe(tee);
+    expect(eager.startsWith("data: ")).toBe(true);
+  } finally { budget.dispose(); }
+});
+test("the eager rewrite stage keeps the boundary's per-chunk frame cap", async () => {
+  const frames = 4097;
+  const chunk = `data: ${DELTA}\n\n`.repeat(frames);
+  const run = async (rewriteBlocks?: (block: string) => readonly string[]) => {
+    const { hooks } = makeHooks();
+    const body = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(enc.encode(chunk)); controller.close(); } });
+    return readAll(relaySseEagerBounded(body, new AbortController(), rewriteBlocks ? { ...hooks, rewriteBlocks } : hooks));
+  };
+  const unrewritten = await run();
+  const rewritten = await run(block => [block]);
+  expect(rewritten).toBe(unrewritten);
+  expect(failedPayload(rewritten).response.error.code).toBe("upstream_reset");
+  expect(rewritten).toContain("4096 frame limit");
 });

@@ -23,7 +23,7 @@ Codex がパススルーでないルーティングモデルにホスト型 `web
 1. ホスト型 `web_search` ツールを**削除し**、ルーティングモデルには合成 `web_search(query)` 関数ツールを
    公開します。元のホスト型ツールのオプションはサイドカー呼び出しにそのまま使います。
 2. ルーティングモデルを小さな**エージェントループ**で実行します。モデルが `web_search` を呼ぶと選んだ
-   バックエンドを使います。OpenAI はデフォルト `gpt-5.6-luna` でホスト型 `web_search` を実行し、
+   バックエンドを使います。OpenAI はデフォルト `gpt-6-luna` でホスト型 `web_search` を実行し、
    Anthropic はデフォルト `claude-sonnet-5` で `web_search_20250305` を実行します。xAI はデフォルト
    `grok-4.6` で hosted `web_search` を実行し、`xSearch.enabled` が true の場合は同じリクエストに
    `x_search` を追加します。ストリーミング回答と引用をパースした結果をツール結果として返します。
@@ -36,7 +36,9 @@ Codex がパススルーでないルーティングモデルにホスト型 `web
 header/status と 429 キーローテーションのみ先行取得します。したがって合成検索呼び出しと中間出力はクライアントに
 モデル出力として公開されません。
 
-注入結果は信頼できないデータ境界で囲んで長さを制限し、ソース URL 基準で重複を除去します。構造化出力ターン(`json_schema` / `json_object`)では散文ではなく簡潔な JSON で
+opencodex は検索結果を信頼できないデータとして扱い、長さを制限します。複数のクエリをまとめて処理すると、
+同じ URL が各クエリの結果に含まれることがあります。別途作成するバッチ単位の引用元一覧には、各 URL が一度だけ表示されます。
+構造化出力ターン(`json_schema` / `json_object`)では検索結果を簡潔な JSON で
 渡します。ルーティングモデルがテキスト専用なら検索モデルに関連画像を文字で説明しソース URL も
 含めるよう指示します。
 
@@ -72,12 +74,15 @@ stall は全体生成 timeout ではありません。SSE 開始前の失敗は 
 ルーティングモデルが該当プロバイダーの `noVisionModels` にある、またはそのモデルが
 `modelInputModalities` でテキスト専用と宣言され、リクエストに画像が来る場合、opencodex は利用可能な
 ビジョンサイドカー計画があるときに限り、メイン呼び出し**前に**各画像を説明したテキストに差し替えます。
-計画が利用できない場合は、生の画像をテキスト専用バックエンドへ転送せず削除します。モデルカタログは
-サイドカー対象の各モデルに画像入力を広告します。コンボは、すべてのメンバーがネイティブまたはサイドカーを
+計画が利用できない場合は、生の画像をテキスト専用バックエンドへ転送せず削除します。`visionSidecar.enabled: false` の場合、
+モデルカタログはカスタムの項目やコンボのメンバーを含むテキスト専用モデルに、サイドカーによる画像入力を追加しません。
+ネイティブの画像対応と明示的に設定された画像モダリティは維持されます。`enabled` を省略した場合、サイドカーによる
+画像入力の広告は引き続き有効です。カタログに表示されることは、サイドカーの認証情報や処理容量が利用可能であることを
+保証しません。コンボは、すべてのメンバーがネイティブまたは有効化されたサイドカーを
 通じて画像を受け入れ、かつコンボの `imageInput` 設定が無効でない場合にのみ画像入力を広告します。これにより
 Codex アプリなどのクライアントは、サイドカー実行前に添付をブロックせず許可できます。`visionSidecar.model` が未設定または空の場合、
-OpenAI 実行経路、ダッシュボード、管理 API は `gpt-5.4-mini` をフォールバックとして使います。起動時には
-明示的に保存された旧 `gpt-5.4-mini` 値を引き続き `gpt-5.6-luna` にマイグレーションしますが、この
+OpenAI 実行経路、ダッシュボード、管理 API は `gpt-6-luna` をフォールバックとして使います。起動時には
+明示的に保存された旧 `gpt-5.4-mini` 値を引き続き `gpt-6-luna` にマイグレーションしますが、この
 マイグレーションは保存済みの値だけが対象で、モデルフィールドがない場合には適用されません。
 
 - 画像はユーザー、developer、ツール結果メッセージから来ます。Codex の `view_image` 結果も
@@ -110,7 +115,7 @@ OpenAI 実行経路、ダッシュボード、管理 API は `gpt-5.4-mini` を�
   "visionSidecar": {
     "enabled": true,
     "backend": "openai",
-    "model": "gpt-5.6-luna",
+    "model": "gpt-6-luna",
     "reasoning": "medium",
     "maxDescriptionsPerTurn": 8,
     "timeoutMs": 45000
@@ -125,7 +130,7 @@ OpenAI 実行経路、ダッシュボード、管理 API は `gpt-5.4-mini` を�
   "providers": {
     "ollama-cloud": {
       "baseUrl": "https://ollama.com/v1",
-      "noVisionModels": ["glm-5.2", "gpt-oss", "qwen3-coder", "deepseek-v4-pro"]
+      "noVisionModels": ["glm-5.2", "gpt-oss", "qwen3-coder", "deepseek-v4-flash"]
     }
   }
 }
@@ -137,5 +142,16 @@ OpenAI 実行経路、ダッシュボード、管理 API は `gpt-5.4-mini` を�
 
 `PUT /api/sidecar-settings` は同じフィールドを受け付けます。部分更新では省略したキーをそのまま残します。`timeoutMs` はランタイムの整数範囲（1–2147483647 ms）を使います。
 
+`PUT /api/sidecar-settings` によりビジョンの実効的なオン/オフ状態が変わると、保存後に管理対象のカタログとキャッシュが更新されますが、`catalogRefreshPending=true` は更新が完了しなかったことを示し、クライアントによる受領確認を意味しません。
+
+Web 検索サイドカーのカードも同じ構成です。モデルピッカーの先頭行が **オフ (Off)** です。オフにすると
+OpenCodex は `web_search` への介入をやめ、Codex 統合は `~/.codex/config.toml` に
+`web_search = "disabled"` を書き込みます。Codex は自身のモードがそうなるまでネイティブの
+ホスト型 `web_search` ツールを広告し続けるためで、MCP 検索サーバーだけを検索経路にしたい
+場合に必要です。再びオンにするとこの行は削除され、Codex ジャーナルに記録されたオペレーター自身の
+ルート `web_search` 行が復元されます。この書き込みには管理対象の
+`~/.codex/config.toml`（`ocx sync`）が必要で、書き込みが行われなかった場合は
+ダッシュボードのカードが警告し、`ocx agent sidecar web --enabled off` が結果を報告します。
+
 ファイルを直接編集したい場合は、これまでどおり `config.json` で `enabled` を `false` にできます。Anthropic OAuth 検索と画像説明は既存の Claude Code OAuth fingerprint 先例に従いますが、実際のアカウントと作業量で十分 soak test するのが無難です。全
-フィールドは[設定リファレンス](/ja/reference/configuration/#sidecars)を参照してください。
+フィールドは[設定リファレンス](/ja/reference/configuration/server/#サイドカー)を参照してください。

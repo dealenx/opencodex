@@ -1,147 +1,98 @@
-import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import type { AdapterEvent, OcxParsedRequest, OcxProviderConfig } from "../../types";
-import { commandInvocation } from "../../lib/win-exec";
-import type { IncomingMeta } from "../base";
-import { buildConversationInput, CodingAgentProtocolError, mapStreamMessageToEvents, readJsonLines, type StreamParseState } from "./protocol";
-import { resolveCodingAgentBinary, resolveProfileByBaseUrl, type CodingAgentProviderProfile, type WhichFn } from "./profile";
+import { createChildShutdownHooks, spawnOwnedCli } from "../../runtime/owned-processes";
+import type { ChildProcess } from "node:child_process";
+import { rm } from "node:fs/promises";
+import type { AdapterEvent } from "../../types";
+import { SendBudgetExhaustedError } from "../../lib/upstream-retry";
+import type { SingleUseDispatchPermit } from "../../lib/request-execution-budget";
+import { killWindowsProcessTree } from "./process-tree";
+import { EXIT_DRAIN_MS, killOrphanedGroup, redactSecrets } from "./turn-support";
+import type { CodingAgentTurnInput } from "./turn-contract";
 
-/** Injectable spawn for tests; production uses node:child_process. */
-export type SpawnFn = (command: string, args: readonly string[], options: SpawnOptions) => ChildProcess;
+export { baseScopedEnv, codeBuddyMcpInvocation, EXIT_DRAIN_MS, killOrphanedGroup, redactSecrets } from "./turn-support";
+export type { CodingAgentDeps, CodingAgentFailure, CodingAgentToolBridgeInput, SpawnFn } from "./turn-contract";
+import { prepareHeadlessTurn } from "./headless-turn-setup";
+import { runHeadlessTurnStream } from "./headless-turn-stream";
+import { emitHeadlessTerminalOutcome } from "./headless-turn-finalize";
 
-/** Per-turn injectables: spawn/which seams for tests plus wall-clock ceilings for timeout, kill grace, and bounded reap. */
-export interface CodingAgentDeps {
-  spawn?: SpawnFn;
-  which?: WhichFn;
-  /** Overall wall-clock ceiling for one turn (ms). */
-  timeoutMs?: number;
-  /** Grace period between SIGTERM and SIGKILL (ms). */
-  killGraceMs?: number;
-  /** Maximum time to wait for a child that never reports close after termination (ms). */
-  reapTimeoutMs?: number;
-  /** Test seam for Windows command-shim invocation. */
-  platform?: NodeJS.Platform;
-}
-
+const shutdownHooks = createChildShutdownHooks();
 const DEFAULT_TIMEOUT_MS = 300_000;
 const DEFAULT_KILL_GRACE_MS = 2_000;
-/** Bound captured stderr so an error message can never carry an unbounded (or secret) payload. */
 const MAX_STDERR_BYTES = 8 * 1024;
 
-/** Env keys a CLI needs to run; everything else is dropped so the child env is scoped and deterministic. */
-const INHERITED_ENV_KEYS = [
-  "PATH", "HOME", "USERPROFILE", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TEMP", "TMP",
-  "SHELL", "SYSTEMROOT", "APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
-  "COMSPEC", "PATHEXT", "SYSTEMDRIVE", "USERNAME", "TZ",
-] as const;
-
-/**
- * Base scoped child-process environment (§六/§十四).
- *
- * Never mutates `process.env` (no cross-provider pollution under concurrency) and never inherits a
- * parent vendor variable, so a stray region switch in the host shell cannot flip a provider's
- * region: the profile is the sole authority. Family builders layer the credential + region vars on
- * top of this.
- */
-export function baseScopedEnv(): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const key of INHERITED_ENV_KEYS) {
-    const value = process.env[key];
-    if (typeof value === "string" && value.length > 0) env[key] = value;
+async function reapHeadlessChild(input: {
+  processLifecycle: Promise<void>;
+  setTimeoutFn: typeof setTimeout;
+  clearTimeoutFn: typeof clearTimeout;
+  reapTimeoutMs: number;
+  killGraceMs: number;
+  kill: () => void;
+  killTimer: () => ReturnType<typeof setTimeout> | undefined;
+  childClosed: () => boolean;
+  leaderExited: () => boolean;
+  platform: NodeJS.Platform;
+  child: ChildProcess;
+  signalChild: (signal: "SIGTERM" | "SIGKILL") => void;
+  killWindowsProcessTree: (pid: number) => void;
+}): Promise<void> {
+  const graceTimer = input.setTimeoutFn(() => input.kill(), input.killGraceMs);
+  let reapTimer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    input.processLifecycle,
+    new Promise<void>(resolve => { reapTimer = input.setTimeoutFn(resolve, input.reapTimeoutMs); }),
+  ]);
+  input.clearTimeoutFn(graceTimer);
+  if (reapTimer) input.clearTimeoutFn(reapTimer);
+  const killTimer = input.killTimer();
+  if (killTimer) input.clearTimeoutFn(killTimer);
+  if (!input.childClosed() && !input.leaderExited()) {
+    if (input.platform === "win32" && input.child.pid !== undefined) {
+      try { input.killWindowsProcessTree(input.child.pid); } catch { input.signalChild("SIGKILL"); }
+    } else {
+      input.signalChild("SIGKILL");
+    }
   }
-  return env;
 }
 
-/** Redact the profile's credential and common secret shapes before surfacing diagnostics. */
-export function redactSecrets(text: string, tokenEnv: string, credential?: string): string {
-  const escaped = tokenEnv.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  let redacted = text;
-  if (credential) redacted = redacted.split(credential).join("[redacted]");
-  return redacted
-    .replace(new RegExp(`(${escaped}\\s*[:=]\\s*)\\S+`, "gi"), "$1[redacted]")
-    .replace(/(authorization\s*[:=]\s*)\S+/gi, "$1[redacted]")
-    .replace(/\b(sk-[A-Za-z0-9_-]{6,})\b/g, "[redacted]");
-}
-
-/** Inputs for one headless CLI turn: region profiles, request context, and family-specific arg/env builders. */
-export interface CodingAgentTurnInput {
-  /** Region profiles for this family; the turn fails closed if the base URL matches none. */
-  profiles: readonly CodingAgentProviderProfile[];
-  provider: OcxProviderConfig;
-  parsed: OcxParsedRequest;
-  incoming: IncomingMeta;
-  emit: (event: AdapterEvent) => void;
-  /** Family-specific headless argument builder (tools disabled, model, reasoning, system prompt). */
-  buildArgs: (profile: CodingAgentProviderProfile, parsed: OcxParsedRequest, provider: OcxProviderConfig) => string[];
-  /** Family-specific scoped env builder (credential + region switch on top of baseScopedEnv). */
-  buildEnv: (profile: CodingAgentProviderProfile, apiKey: string) => Record<string, string>;
-  deps: CodingAgentDeps;
-}
-
-/**
- * Run one headless coding-agent CLI turn as an OpenCodex `runTurn` (§七/§三十).
- *
- * Single transport for every official coding-agent CLI provider: fail closed on a non-canonical
- * destination, pre-flight the credential and binary, spawn with a scoped env and tools disabled, feed
- * the replayed conversation over stream-json, map the vendor's Anthropic-aligned frames to
- * AdapterEvents, and always reap the process. Codex retains tool ownership: the CLI runs with its own
- * tools disabled, so this turn yields text/reasoning (the control-protocol tool bridge is a
- * documented fast-follow).
- */
 export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<void> {
-  const { profiles, provider, parsed, incoming, emit, buildArgs, buildEnv, deps } = input;
-  const spawnFn = deps.spawn ?? nodeSpawn;
-  const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const killGraceMs = deps.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
-  const reapTimeoutMs = deps.reapTimeoutMs ?? (killGraceMs * 2 + 250);
-
+  const { provider, parsed, incoming, emit, deps, toolBridge } = input;
   if (incoming.abortSignal?.aborted) {
     emit({ type: "error", message: "Coding-agent turn was aborted before start." });
     return;
   }
-
-  // Fail closed on a non-canonical destination BEFORE any credential is placed in an env (§十六).
-  const profile = resolveProfileByBaseUrl(profiles, provider.baseUrl);
-  if (!profile) {
-    emit({
-      type: "error",
-      message: "Provider base URL is not a canonical region destination; the credential was not sent.",
-      status: 400,
-      errorType: "invalid_request_error",
-      code: "non_canonical_destination",
-      retryable: false,
-    });
+  const setup = await prepareHeadlessTurn(input);
+  if (!setup.ok) {
+    emit(setup.error);
     return;
   }
-  const apiKey = provider.apiKey;
-  if (!apiKey) {
-    emit({
-      type: "error",
-      message: `${profile.label} credential missing — add an API key for this provider (${profile.tokenEnv}).`,
-      status: 401,
-      errorType: "authentication_error",
-      code: "missing_credential",
-      retryable: false,
-    });
+  const { profile, apiKey, env, invocation, platform, toolBridgeDir, wireToolNames } = setup;
+  const spawnFn = deps.spawn ?? spawnOwnedCli;
+  const timeoutMs = deps.timeoutMs ?? provider.turnTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const killGraceMs = deps.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
+  const reapTimeoutMs = deps.reapTimeoutMs ?? (killGraceMs * 2 + 250);
+  const setTimeoutFn = deps.setTimeout ?? setTimeout;
+  const clearTimeoutFn = deps.clearTimeout ?? clearTimeout;
+
+  // An opaque CLI invocation is one send. Its internal retries are not observable here;
+  // terminal usage still settles the complete amount, including usage above the estimate.
+  let producer: { close(): void } | undefined;
+  let permit: SingleUseDispatchPermit | undefined;
+  try {
+  if (incoming.abortSignal?.aborted) {
+    emit({ type: "error", message: "Coding-agent turn was aborted before start.", retryable: false });
     return;
   }
-  // Pre-flight binary discovery so a missing CLI is a clear error, not a mid-turn ENOENT (§二十六).
-  const binary = resolveCodingAgentBinary(profile, deps.which);
-  if (!binary) {
-    emit({
-      type: "error",
-      message: `${profile.label} CLI not found on PATH. Install it with: ${profile.installHint}`,
-      status: 500,
-      errorType: "upstream_error",
-      code: "cli_not_found",
-      retryable: false,
-    });
-    return;
-  }
-
-  const args = buildArgs(profile, parsed, provider);
-  const env = buildEnv(profile, apiKey);
-  const invocation = commandInvocation(binary, args, deps.platform ?? process.platform, { env });
-
+  producer = incoming.sendBudget?.beginSpendProducer?.();
+  const decision = incoming.sendBudget?.reserveDispatch({
+    sendClass: "initial", targetKey: `${provider.adapter}|${profile.canonicalBaseUrl}|${parsed.modelId}`,
+  });
+  if (decision && !decision.allowed) throw new SendBudgetExhaustedError();
+  permit = decision?.allowed ? decision.permit : undefined;
+  // Setup above awaits private catalog writes. Fence the actual CLI dispatch, outside
+  // spawn-error mapping so the selection owner can rebuild a refused turn.
+  incoming.beforePhysicalSend?.();
+  if (permit && !permit.use()) throw new SendBudgetExhaustedError();
+  incoming.onPhysicalSend?.({ ordinal: 1 });
+  const detached = platform !== "win32";
   let child: ChildProcess;
   try {
     child = spawnFn(invocation.file, invocation.args, {
@@ -149,6 +100,7 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
       env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      ...(detached ? { detached: true } : {}),
     });
   } catch (err) {
     emit({
@@ -162,15 +114,21 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
     return;
   }
 
+  if (!deps.spawn) shutdownHooks.track(child);
+  input.onChildSpawned?.(child);
+
   // `spawn()` reports launch failures such as ENOENT asynchronously through `error`; they are not
   // reliably thrown by the call above. Subscribe immediately and create the lifecycle promise now,
   // before stdout can end, so neither a fast close nor a launch failure can be missed by the reap step.
   let childProcessError: Error | undefined;
+  let childClosed = false;
+  let exitTimer: ReturnType<typeof setTimeout> | undefined;
+  let outputCutOff = false;
   const processLifecycle = new Promise<void>(resolve => {
-    let settled = false;
     const settle = (): void => {
-      if (settled) return;
-      settled = true;
+      if (childClosed) return;
+      childClosed = true;
+      if (exitTimer !== undefined) clearTimeoutFn(exitTimer);
       resolve();
     };
     child.once("error", err => {
@@ -181,25 +139,61 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
     child.once("close", settle);
     if (child.exitCode !== null) settle();
   });
+  // A helper of the CLI stays in its process group and can outlive it, also when it ignored the SIGTERM below.
+  // An injected spawn may report a made-up pid, so it is left alone.
+  let leaderExited = false;
+  child.once("exit", () => {
+    leaderExited = true;
+    if (detached && !deps.spawn && child.pid !== undefined) killOrphanedGroup(child.pid);
+    if (childClosed) return;
+    exitTimer = setTimeoutFn(() => {
+      outputCutOff = true;
+      try { child.stdout?.destroy(); } catch { /* already closed */ }
+      try { child.stderr?.destroy(); } catch { /* already closed */ }
+    }, EXIT_DRAIN_MS);
+  });
 
   let terminalEmitted = false;
-  const emitOnce = (event: AdapterEvent): void => {
+  const emitOnce = (event: AdapterEvent, cliOutputError?: string, rateLimitResetAt?: number): void => {
     if (event.type === "done" || event.type === "error" || event.type === "incomplete") {
       if (terminalEmitted) return;
       terminalEmitted = true;
     }
+    if (event.type === "error" && cliOutputError !== undefined) {
+      try {
+        input.onCliOutputError?.(cliOutputError, rateLimitResetAt);
+      } catch {
+        // An observer failure must never drop the client's terminal event or turn it into a rejection.
+      }
+    }
     emit(event);
   };
 
-  const stderrChunks: string[] = [];
+  let stderrTail = "";
   let killed = false;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
+  const signalChild = (signal: "SIGTERM" | "SIGKILL"): void => {
+    // Signal the POSIX process group first so grandchildren (capture MCP server, wrappers) cannot
+    // survive as orphans. Once the leader has exited, a delayed signal could hit a recycled PGID, and `close` can
+    // come much later than `exit` while another process holds a pipe.
+    if (detached && !leaderExited && !childClosed && typeof child.pid === "number" && child.pid > 0) {
+      try { process.kill(-child.pid, signal); } catch { /* group already gone or not leader */ }
+    }
+    try { child.kill(signal); } catch { /* already gone */ }
+  };
   const kill = (): void => {
-    if (killed || child.killed) return;
+    // The pid and the group id of a CLI that has exited may belong to somebody else by now.
+    if (killed || child.killed || leaderExited) return;
     killed = true;
-    try { child.kill("SIGTERM"); } catch { /* already gone */ }
-    killTimer = setTimeout(() => {
-      try { child.kill("SIGKILL"); } catch { /* already gone */ }
+    if (platform === "win32" && child.pid !== undefined) {
+      try {
+        (deps.killWindowsProcessTree ?? killWindowsProcessTree)(child.pid);
+        return;
+      } catch { /* fall back to terminating the direct child */ }
+    }
+    signalChild("SIGTERM");
+    killTimer = setTimeoutFn(() => {
+      if (!childClosed) signalChild("SIGKILL");
     }, killGraceMs);
   };
 
@@ -211,7 +205,7 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
     stopStream();
   };
   incoming.abortSignal?.addEventListener("abort", onAbort, { once: true });
-  const timeoutTimer = setTimeout(() => {
+  const timeoutTimer = timeoutMs === 0 ? undefined : setTimeoutFn(() => {
     kill();
     stopStream();
     emitOnce({ type: "error", message: `${profile.label} turn timed out.`, status: 504, errorType: "upstream_error", code: "timeout", retryable: true });
@@ -219,135 +213,74 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
 
   child.stderr?.setEncoding("utf8");
   child.stderr?.on("data", (chunk: string) => {
-    if (stderrChunks.join("").length < MAX_STDERR_BYTES) stderrChunks.push(chunk);
+    if (!chunk) return;
+    if (chunk.length >= MAX_STDERR_BYTES) {
+      stderrTail = chunk.slice(-MAX_STDERR_BYTES);
+      return;
+    }
+    stderrTail += chunk;
+    if (stderrTail.length > MAX_STDERR_BYTES) {
+      stderrTail = stderrTail.slice(-MAX_STDERR_BYTES);
+    }
   });
 
   const cleanup = (): void => {
-    clearTimeout(timeoutTimer);
+    if (timeoutTimer !== undefined) clearTimeoutFn(timeoutTimer);
     incoming.abortSignal?.removeEventListener("abort", onAbort);
     try { child.stdin?.destroy(); } catch { /* ignore */ }
     // Termination is owned by the reap step below, not here: killing in cleanup would set
     // `child.killed` and let the wait resolve before the process is actually reaped (§三十).
   };
 
-  let streamProtocolError: string | undefined;
-  let turnError: string | undefined;
-  const state: StreamParseState = {
-    sawPartialText: false,
-    sawPartialThinking: false,
-    sawTerminalResult: false,
-    openToolCallId: undefined,
-  };
+  const streamed = await runHeadlessTurnStream({
+    child,
+    input,
+    provider,
+    parsed,
+    incoming,
+    profile,
+    apiKey,
+    toolBridge,
+    wireToolNames,
+    emitOnce,
+    kill,
+    cleanup,
+    outputWasCutOff: () => outputCutOff,
+    isTerminalEmitted: () => terminalEmitted,
+  });
+  const { state, streamProtocolError, streamProtocolCode, turnError, deferredResultDone } = streamed;
+  const sawSelectedToolTurnStop = (): boolean => toolBridge?.toolTurnCompletionSignal === "assistant_tool_use_stop"
+    ? state.sawAssistantToolUseStop === true
+    : state.sawMessageStop === true;
 
-  try {
-    // Write the replayed conversation, then close stdin so a single-shot turn can complete.
-    const stdin = child.stdin;
-    if (stdin) {
-      stdin.on("error", () => { /* EPIPE if the CLI exits early; surfaced via close/stderr */ });
-      for (const line of buildConversationInput(parsed)) stdin.write(`${line}\n`);
-      stdin.end();
-    }
-    const stdout = child.stdout;
-    if (!stdout) throw new CodingAgentProtocolError(`${profile.label} CLI produced no stdout stream`);
-    try {
-      for await (const message of readJsonLines(stdout)) {
-        if (incoming.abortSignal?.aborted) break;
-        for (const event of mapStreamMessageToEvents(message, state)) {
-          emitOnce(event.type === "error"
-            ? { ...event, message: redactSecrets(event.message, profile.tokenEnv, apiKey) }
-            : event);
-        }
-        if (terminalEmitted) break;
-      }
-    } catch (err) {
-      kill();
-      streamProtocolError = err instanceof Error ? err.message : String(err);
-    }
-  } catch (err) {
-    kill();
-    turnError = err instanceof Error ? err.message : String(err);
+
+  await reapHeadlessChild({ processLifecycle, setTimeoutFn, clearTimeoutFn, reapTimeoutMs, killGraceMs, kill, killTimer: () => killTimer, childClosed: () => childClosed, leaderExited: () => leaderExited, platform, child, signalChild, killWindowsProcessTree: deps.killWindowsProcessTree ?? killWindowsProcessTree });
+
+  emitHeadlessTerminalOutcome({
+    emitOnce,
+    terminalEmitted,
+    incoming,
+    input,
+    profile,
+    apiKey,
+    child,
+    stderrTail,
+    childProcessError,
+    turnError,
+    streamProtocolError,
+    streamProtocolCode,
+    state,
+    toolBridge,
+    deferredResultDone,
+    sawSelectedToolTurnStop,
+  });
   } finally {
-    cleanup();
-  }
-
-  // Reap the process so no zombie is left behind (§三十): wait for the real `close`, and
-  // force-terminate only if it lingers past the grace window after the stream ended.
-  const graceTimer = setTimeout(() => { kill(); }, killGraceMs);
-  let reapTimer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([
-    processLifecycle,
-    new Promise<void>(resolve => {
-      reapTimer = setTimeout(resolve, reapTimeoutMs);
-    }),
-  ]);
-  clearTimeout(graceTimer);
-  if (reapTimer) clearTimeout(reapTimer);
-  if (killTimer) clearTimeout(killTimer);
-
-  if (!terminalEmitted) {
-    const stderr = redactSecrets(boundedStderr(stderrChunks), profile.tokenEnv, apiKey);
-    if (incoming.abortSignal?.aborted) {
-      emitOnce({ type: "error", message: `${profile.label} turn was aborted.`, retryable: false });
-    } else if (childProcessError) {
-      emitOnce({
-        type: "error",
-        message: `${profile.label} CLI failed to start: ${redactSecrets(childProcessError.message, profile.tokenEnv, apiKey)}`,
-        status: 500,
-        errorType: "upstream_error",
-        code: "cli_spawn_failed",
-        retryable: false,
-      });
-    } else if (turnError) {
-      emitOnce({
-        type: "error",
-        message: redactSecrets(turnError, profile.tokenEnv, apiKey),
-        status: 502,
-        errorType: "upstream_error",
-      });
-    } else if (streamProtocolError) {
-      emitOnce({
-        type: "error",
-        message: redactSecrets(streamProtocolError, profile.tokenEnv, apiKey),
-        status: 502,
-        errorType: "upstream_error",
-        code: "protocol_error",
-        retryable: false,
-      });
-    } else if (child.exitCode !== null && child.exitCode !== 0) {
-      const exitMsg = stderr
-        ? `${profile.label} CLI exited with code ${child.exitCode}: ${stderr}`
-        : `${profile.label} CLI exited with non-zero exit code ${child.exitCode}`;
-      emitOnce({
-        type: "error",
-        message: exitMsg,
-        status: 502,
-        errorType: "upstream_error",
-        code: "process_exit_error",
-        retryable: false,
-      });
-    } else if (!state.sawTerminalResult) {
-      const msg = stderr
-        ? `${profile.label} CLI ended without a terminal result frame: ${stderr}`
-        : `${profile.label} CLI ended without a terminal result frame`;
-      emitOnce({
-        type: "error",
-        message: msg,
-        status: 502,
-        errorType: "upstream_error",
-        code: "protocol_error",
-        retryable: false,
-      });
+    try { permit?.release(); }
+    finally {
+      try { producer?.close(); }
+      finally {
+        if (toolBridgeDir) await rm(toolBridgeDir, { recursive: true, force: true }).catch(() => undefined);
+      }
     }
   }
-}
-
-function boundedStderr(chunks: string[]): string {
-  let total = 0;
-  const kept: string[] = [];
-  for (const chunk of chunks) {
-    if (total >= MAX_STDERR_BYTES) break;
-    kept.push(chunk);
-    total += chunk.length;
-  }
-  return kept.join("").slice(0, MAX_STDERR_BYTES).trim();
 }

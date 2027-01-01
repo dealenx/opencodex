@@ -20,8 +20,9 @@ const {
   coderabbitOutsideDiffFindings,
   REVIEW_FINDINGS_BOT_LOGINS,
   READINESS_LATEST_DEV_BEHIND_MAX,
-  READINESS_STATE_VERSION
+  READINESS_STATE_VERSION,
 } = require("./pr-quality-state.cjs");
+const { parsePendingReattestation } = require("./pr-readiness-reattest.cjs");
 
 describe("enforcer state markers", () => {
   it("parses a valid enforcer state marker", () => {
@@ -202,7 +203,6 @@ describe("completionIsStale", () => {
       true,
     );
   });
-
 
   it("is not stale for maintainers or absent checklists", () => {
     assert.equal(
@@ -504,6 +504,24 @@ describe("gate state", () => {
     assert.deepEqual(parseGateState(gateStateMarker(state)), state);
   });
 
+  it("round-trips the pending re-attestation field through the gate marker", () => {
+    const pendingReattestation = {
+      version: 1,
+      headSha: "a".repeat(40),
+      baseRef: "dev",
+      generation: 2,
+      phase: "await-check",
+      checkpointAt: "2026-09-22T01:00:00.000Z",
+    };
+    const state = { ...defaultGateState(), pendingReattestation };
+    const parsed = parseGateState(gateStateMarker(state));
+    assert.deepEqual(parsed, state);
+    assert.deepEqual(parsePendingReattestation(parsed.pendingReattestation), {
+      kind: "valid",
+      value: pendingReattestation,
+    });
+  });
+
   it("returns null for markerless or unreadable gate state and warns", () => {
     assert.equal(parseGateState("plain comment"), null);
     assert.equal(parseGateState(null), null);
@@ -526,6 +544,7 @@ describe("gate state", () => {
       maintainersPinged: false,
       completedAtHeadSha: null,
       reviewReadyLabeled: false,
+      pendingReattestation: null,
     });
   });
 
@@ -569,3 +588,5 @@ describe("gate state", () => {
     assert.equal(onlyReadiness.maintainersPinged, true);
   });
 });
+
+require("./pr-quality-reattest.cases.cjs");

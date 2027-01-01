@@ -1,12 +1,13 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
+import { bindStoredCodexPoolRoutingForTests } from "../helpers/codex-pool-routing";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as authApi from "../../src/codex/auth-api";
 import { clearAccountNeedsReauth, markAccountNeedsReauth } from "../../src/codex/account-runtime-state";
-import { clearMainAccountInfoCache } from "../../src/codex/main-account-cache";
-import { clearAccountQuota, updateAccountQuota } from "../../src/codex/quota";
+import { captureMainAccountIdentityGeneration, clearMainAccountInfoCache } from "../../src/codex/main-account-cache";
+import { clearAccountQuota, updateAccountQuota, type StoredAccountQuota } from "../../src/codex/quota";
 import { clearCodexUpstreamHealth } from "../../src/codex/routing";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { saveCredential } from "../../src/oauth/store";
@@ -14,14 +15,18 @@ import {
   clearProviderQuotaCache,
   fetchProviderQuotaReports,
   isCanonicalAntigravityQuotaUrl,
-  parseOllamaCloudQuota,
   parseXaiCreditsResponse,
   QUOTA_RESPONSE_MAX_BYTES,
   readProviderQuotaJsonForTests,
+  publishKeyReportForTests,
   setAntigravityAccountQuotaTransportForTests,
   setProviderQuotaBeforePublishForTests,
 } from "../../src/providers/quota";
+import { cacheKeyWithAggregationState } from "../../src/providers/quota/report-cache";
 import type { OcxConfig } from "../../src/types";
+import { clearComboTargetCooldowns, coolComboTarget, pickComboTarget, pickComboTargetWithWait } from "../../src/combos";
+import { routedProviderConfig } from "../../src/router";
+import { buildOpenAIChatPassthroughRequest } from "../../src/adapters/openai-chat";
 import { PROXY_ENV_KEYS } from "../../src/lib/proxy-env";
 import { repoPath } from "../helpers/repo-root";
 const proxyKeys = PROXY_ENV_KEYS.flatMap(key => [key, key.toLowerCase()]);
@@ -83,6 +88,7 @@ beforeEach(() => {
   opencodexHome = mkdtempSync(join(tmpdir(), "ocx-quota-"));
   codexHome = mkdtempSync(join(tmpdir(), "codex-quota-"));
   process.env.OPENCODEX_HOME = opencodexHome;
+  bindStoredCodexPoolRoutingForTests();
   process.env.CODEX_HOME = codexHome;
   mkdirSync(codexHome, { recursive: true });
   writeFileSync(join(codexHome, "auth.json"), JSON.stringify({
@@ -95,6 +101,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setSystemTime();
+  clearComboTargetCooldowns();
   for (const key of proxyKeys) {
     if (originalProxyEnv[key] === undefined) delete process.env[key];
     else process.env[key] = originalProxyEnv[key];
@@ -113,9 +121,30 @@ afterEach(() => {
 });
 
 describe("fetchProviderQuotaReports", () => {
+  test("direct main omits unpublished usage but reports a published snapshot", async () => {
+    const config = testConfig();
+    config.providers = { openai: { ...config.providers.openai!, codexAccountMode: "direct" } };
+    const info = { email: null, plan: "plus", quota: { weeklyPercent: 64 } };
+    const snapshot = { info, mainIdentityGeneration: captureMainAccountIdentityGeneration() };
+    const probe = spyOn(authApi, "fetchMainAccountInfoSnapshot")
+      .mockImplementation(async () => snapshot);
+    try {
+      const published = await fetchProviderQuotaReports(config, true);
+      expect(published.reports.find(row => row.provider === "openai")?.quota.weeklyPercent).toBe(64);
+      probe.mockImplementation(async () => ({ ...snapshot, infoUnpublished: true as const }));
+      const stale = await fetchProviderQuotaReports(config, true);
+      expect(stale.reports.find(row => row.provider === "openai")).toBeUndefined();
+      probe.mockImplementation(async () => snapshot);
+      const refreshed = await fetchProviderQuotaReports(config, true);
+      expect(refreshed.reports.find(row => row.provider === "openai")?.quota.weeklyPercent).toBe(64);
+    } finally {
+      probe.mockRestore();
+    }
+  });
+
   test("provider quota probes have no direct Response.json calls", () => {
-    const source = readFileSync(repoPath("src/providers/quota.ts"), "utf8");
-    expect(source).not.toMatch(/\.\s*json\s*\(/);
+    // Probes live in leaves now; the facade alone no longer holds one.
+    for (const p of ["quota.ts", "quota/vendor-probes-key.ts", "quota/vendor-probes-oauth.ts", "quota/antigravity.ts"]) expect(readFileSync(repoPath(`src/providers/${p}`), "utf8")).not.toMatch(/\.\s*json\s*\(/);
   });
 
   test("quota JSON reading cancels a body that stalls before its first byte", async () => {
@@ -128,7 +157,51 @@ describe("fetchProviderQuotaReports", () => {
     expect(cancelCalls).toBe(1);
   });
 
-  test("Codex report exposes primary and weekly windows, and hides Spark by default", async () => {
+  test.each(["direct", "pool"] as const)("%s rejects Spark-only cached capacity and preserves mixed windows", async mode => {
+    const config = testConfig();
+    config.providers = { openai: { ...config.providers.openai!, codexAccountMode: mode } };
+    globalThis.fetch = (async () => Response.json({
+      plan_type: "plus", rate_limit: { primary_window: { used_percent: 11 } },
+    })) as typeof fetch;
+    clearMainAccountInfoCache();
+    const main = await authApi.fetchMainAccountInfoSnapshot(true);
+    const pool = await authApi.listCodexAuthAccountsSnapshot(config, true);
+    const retired = [{ label: "GPT-5.3-Codex-Spark Weekly", percent: 100 }];
+    let quota: StoredAccountQuota = { updatedAt: Date.now(), customWindows: retired };
+    const directSpy = spyOn(authApi, "fetchMainAccountInfoSnapshot").mockImplementation(async () => ({
+      ...main, info: { ...main.info, quota },
+    }));
+    const poolSpy = spyOn(authApi, "listCodexAuthAccountsSnapshot").mockImplementation(async () => ({
+      ...pool, accounts: pool.accounts.map(account => ({ ...account, quota })),
+    }));
+    try {
+      const empty = await fetchProviderQuotaReports(config, true);
+      if (mode === "direct") expect(empty.reports).toEqual([]);
+      else {
+        expect(empty.reports[0]?.aggregation).toMatchObject({
+          presentation: "coverage-only", includedAccounts: 0,
+        });
+        expect(empty.reports[0]?.aggregation?.currentAccount?.quota).toBeNull();
+      }
+      quota = { updatedAt: Date.now(), customWindows: retired, resetCredits: 2 };
+      const creditsOnly = await fetchProviderQuotaReports(config, true);
+      if (mode === "direct") expect(creditsOnly.reports).toEqual([]);
+      else expect(creditsOnly.reports[0]?.aggregation).toMatchObject({
+        presentation: "coverage-only", includedAccounts: 0,
+      });
+      quota = { updatedAt: Date.now(), customWindows: [...retired, { label: "Custom weekly", percent: 40 }] };
+      const mixed = await fetchProviderQuotaReports(config, true);
+      expect(mixed.reports[0]?.quota.customWindows).toEqual([
+        { label: "Custom weekly", percent: 40 },
+      ]);
+      if (mode === "pool") expect(mixed.reports[0]?.aggregation?.includedAccounts).toBe(1);
+    } finally {
+      directSpy.mockRestore();
+      poolSpy.mockRestore();
+    }
+  });
+
+  test("Codex report exposes primary and weekly windows, and omits retired Spark", async () => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       expect(String(input)).toBe("https://chatgpt.com/backend-api/wham/usage");
       return Response.json({
@@ -165,9 +238,6 @@ describe("fetchProviderQuotaReports", () => {
       weeklyPercent: 22,
       weeklyResetAt: 2,
     });
-    // Spark is a single-model window that reads 0% for most operators; it is hidden unless the
-    // operator opts in. The upstream payload above still CARRIES it, so this asserts the
-    // projection dropped it rather than the fixture omitting it.
     expect(result.reports[0]?.quota?.customWindows).toBeUndefined();
   });
 
@@ -198,8 +268,8 @@ describe("fetchProviderQuotaReports", () => {
     } as OcxConfig, true);
 
     expect(result.reports[0]?.quota).toMatchObject({
-      fiveHourPercent: 11,
-      weeklyPercent: 22,
+      fiveHourPercent: 44,
+      weeklyPercent: 55,
       customWindows: [{ label: "Fable", percent: 33, resetAt: Date.parse("2026-07-12T12:00:00Z") }],
     });
     expect(result.reports[0]?.quota.customWindows).toHaveLength(1);
@@ -313,17 +383,18 @@ describe("fetchProviderQuotaReports", () => {
     expect(byProvider.openai?.quota.weeklyPercent).toBe(34);
     expect(byProvider.xai?.quota.monthlyPercent).toBe(25);
     expect(byProvider.anthropic?.quota.weeklyPercent).toBe(72);
-    // Claude's 5-hour window is reported in the canonical fields (like the Codex login rows),
-    // so only the model-specific windows remain as custom entries.
     expect(byProvider.anthropic?.quota.fiveHourPercent).toBe(41.5);
     expect(byProvider.anthropic?.quota.fiveHourResetAt).toBe(Date.parse("2026-07-05T12:00:00Z"));
     expect(byProvider.anthropic?.quota.customWindows).toEqual([
-      { label: "Opus", percent: 88 },
-      { label: "Sonnet", percent: 19 },
+      { label: "Opus", scope: "model", percent: 88 },
+      { label: "Sonnet", scope: "model", percent: 19 },
     ]);
     expect(byProvider["google-antigravity"]?.quota.customWindows).toEqual([
       { label: "Gem", percent: 36, resetAt: Date.parse("2026-07-05T14:00:00Z") },
       { label: "Cla", percent: 79, resetAt: Date.parse("2026-07-05T15:00:00Z") },
+      { label: "gemini-3.6-flash-medium", modelId: "gemini-3.6-flash-medium", percent: 36, resetAt: Date.parse("2026-07-05T14:00:00Z") },
+      { label: "claude-sonnet-4.6 · sonnet", modelId: "claude-sonnet-4.6", percent: 79, resetAt: Date.parse("2026-07-05T15:00:00Z") },
+      { label: "autocomplete", modelId: "autocomplete", percent: 99, resetAt: Date.parse("2026-07-05T16:00:00Z") },
     ]);
     expect(byProvider.cursor?.source).toBe("cursor:period-usage");
     expect(byProvider.cursor?.reverseEngineered).toBe(true);
@@ -703,6 +774,240 @@ describe("fetchProviderQuotaReports", () => {
     } as OcxConfig;
   }
 
+  function quotaCombo(config: OcxConfig): OcxConfig {
+    const provider = config.defaultProvider;
+    return {
+      ...config,
+      providers: {
+        ...config.providers,
+        fallback: { adapter: "openai-chat", baseUrl: "https://fallback.example/v1", apiKey: "fallback-key" },
+      },
+      combos: { "quota-scope": { strategy: "failover", targets: [
+        { provider, model: "primary-model" }, { provider: "fallback", model: "fallback-model" },
+      ] } },
+    };
+  }
+
+  test("routing quota scope keeps Synthetic search exhaustion out of model selection", async () => {
+    globalThis.fetch = (async () => Response.json({
+      data: { rollingFiveHourLimit: 20, weeklyTokenLimit: 30, search: { hourly: 100 } },
+    })) as typeof fetch;
+    const config = quotaCombo(keyQuotaConfig("synthetic", "https://api.synthetic.new/v2"));
+    const reports = await fetchProviderQuotaReports(config, true);
+    expect(reports.reports[0]?.quota.customWindows?.[0]?.percent).toBe(100);
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("synthetic");
+  });
+
+  test("routing quota scope keeps ZAI legacy MCP exhaustion out of model selection", async () => {
+    globalThis.fetch = (async () => Response.json({
+      success: true, data: { fiveHourPercent: 20, weeklyPercent: 30, monthlyMCPUsage: 100 },
+    })) as typeof fetch;
+    const config = quotaCombo(keyQuotaConfig("zai", "https://api.z.ai/api/coding/paas/v4"));
+    const reports = await fetchProviderQuotaReports(config, true);
+    expect(reports.reports[0]?.quota.monthlyPercent).toBe(100);
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("zai");
+  });
+
+  test("routing quota scope keeps a key-bound display-only report out of model selection", async () => {
+    // MiniMax publishes its Token Plan windows through the display-only path. The provider
+    // is single-key `key` auth, so ownership alone would resolve a routing binding; without
+    // an inference projection the exhausted row must still not rank or veto the target.
+    globalThis.fetch = (async () => Response.json({
+      base_resp: { status_code: 0 }, model_remains: [{ model_name: "general", current_interval_remaining_percent: 0 }],
+    })) as typeof fetch;
+    const config = quotaCombo(keyQuotaConfig("minimax", "https://api.minimax.io/v1"));
+    const reports = await fetchProviderQuotaReports(config, true);
+    expect(reports.reports[0]?.quota.customWindows?.[0]?.percent).toBe(100);
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("minimax");
+  });
+
+  test("routing quota scope retains the OpenRouter single-key spending cap", async () => {
+    globalThis.fetch = (async () => Response.json({ data: { limit: 20, limit_remaining: 0 } })) as typeof fetch;
+    const config = quotaCombo(keyQuotaConfig("openrouter", "https://openrouter.ai/api/v1"));
+    await fetchProviderQuotaReports(config, true);
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("fallback");
+  });
+
+  test("keyReport publishes routing evidence only for an explicit inference projection", () => {
+    // The MiniMax case above rides the display-only `report()` path, so it would still pass if
+    // `keyReport`'s projection were quietly defaulted back to the display quota. This drives the
+    // credential-bound helper directly: the binding resolves for BOTH calls (same single-key
+    // provider and probed credential), so the only variable left is the projection itself.
+    const provider = keyQuotaConfig("openrouter", "https://openrouter.ai/api/v1").providers.openrouter!;
+    const exhausted = { monthlyPercent: 100, updatedAt: Date.now() };
+
+    const omitted = publishKeyReportForTests("openrouter", "openrouter:key-info", exhausted, provider, "openrouter-secret");
+    expect(omitted.report?.quota.monthlyPercent).toBe(100);
+    expect(omitted.routing).toBeUndefined();
+
+    const projected = { monthlyPercent: 100, updatedAt: Date.now() };
+    const explicit = publishKeyReportForTests(
+      "openrouter", "openrouter:key-info", exhausted, provider, "openrouter-secret", projected,
+    );
+    expect(explicit.routing?.quota).toBe(projected);
+    expect(typeof explicit.routing?.binding).toBe("string");
+  });
+
+  test("routing quota scope does not apply a probed key cap to an Authorization override", async () => {
+    const probeAuth: Array<string | null> = [];
+    globalThis.fetch = (async (_input, init) => {
+      probeAuth.push(new Headers(init?.headers).get("authorization"));
+      return Response.json({ data: { limit: 20, limit_remaining: 0 } });
+    }) as typeof fetch;
+    const config = quotaCombo(keyQuotaConfig("openrouter", "https://openrouter.ai/api/v1", "spent-A"));
+    config.providers.openrouter!.headers = { Authorization: "Bearer live-B" };
+    await fetchProviderQuotaReports(config, true);
+    const request = buildOpenAIChatPassthroughRequest(routedProviderConfig("openrouter", config.providers.openrouter!), {
+      messages: [{ role: "user", content: "synthetic" }],
+    }, "primary-model", false);
+    expect(probeAuth).toEqual(["Bearer spent-A"]);
+    expect(new Headers(request.headers).get("authorization")).toBe("Bearer live-B");
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("openrouter");
+
+    delete config.providers.openrouter!.headers;
+    await fetchProviderQuotaReports(config, true);
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("fallback");
+  });
+
+  test("routing quota scope rechecks an Authorization override added after publication", async () => {
+    globalThis.fetch = (async () => Response.json({ data: { limit: 20, limit_remaining: 0 } })) as typeof fetch;
+    const config = quotaCombo(keyQuotaConfig("openrouter", "https://openrouter.ai/api/v1", "spent-A"));
+    await fetchProviderQuotaReports(config, true);
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("fallback");
+    config.providers.openrouter!.headers = { aUtHoRiZaTiOn: "Bearer live-B" };
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("openrouter");
+    delete config.providers.openrouter!.headers;
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("fallback");
+  });
+
+  test("routing quota scope does not apply a probed key cap to an Anthropic x-api-key override", async () => {
+    const probeAuth: Array<string | null> = [];
+    globalThis.fetch = (async (_input, init) => {
+      probeAuth.push(new Headers(init?.headers).get("authorization"));
+      return Response.json({ usage: { limit: "100", used: "100" } });
+    }) as typeof fetch;
+    const config = quotaCombo(keyQuotaConfig("kimi-code", "https://api.kimi.com/coding/v1", "spent-A"));
+    config.providers["kimi-code"]!.adapter = "anthropic";
+    config.providers["kimi-code"]!.headers = { "x-api-key": "live-B" };
+    await fetchProviderQuotaReports(config, true);
+    expect(probeAuth).toEqual(["Bearer spent-A"]);
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("kimi-code");
+    delete config.providers["kimi-code"]!.headers;
+    await fetchProviderQuotaReports(config, true);
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("fallback");
+  });
+
+  test.each(["key", "omitted", "custom-key"])("routing quota scope follows effective Kimi authentication: %s", async mode => {
+    globalThis.fetch = (async () => Response.json({ usage: { limit: "100", used: "100" } })) as typeof fetch;
+    const name = mode === "custom-key" ? "kimi-code" : "kimi";
+    const config = quotaCombo(keyQuotaConfig(name, "https://api.kimi.com/coding/v1", "spent-A"));
+    if (mode === "omitted") delete config.providers[name]!.authMode;
+    expect(routedProviderConfig(name, config.providers[name]!).authMode).toBe(mode === "custom-key" ? "key" : "oauth");
+    const report = await fetchProviderQuotaReports(config, true);
+    expect(report.reports[0]?.quota.weeklyPercent).toBe(100);
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe(mode === "custom-key" ? "fallback" : "kimi");
+  });
+
+  test("routing quota scope keeps an exhausted Gemini group from vetoing an Antigravity Claude target", async () => {
+    await saveCredential("google-antigravity", {
+      access: "synthetic-agy-access", refresh: "synthetic-agy-refresh",
+      expires: Date.now() + 3600_000, projectId: "synthetic-project",
+    });
+    const resetTime = new Date(Date.now() + 3600_000).toISOString();
+    setAntigravityAccountQuotaTransportForTests({
+      resolveAddresses: async () => ({ hostname: "daily-cloudcode-pa.googleapis.com", addresses: [{ address: "142.250.0.1", family: 4 }], privateNetwork: false }),
+      pinnedPost: async url => {
+        expect(url.endsWith("retrieveUserQuotaSummary")).toBe(true);
+        return Response.json({ groups: [
+          { displayName: "Gemini Models", buckets: [{ window: "5h", remainingFraction: 0, resetTime }] },
+          { displayName: "Claude and GPT models", buckets: [{ window: "5h", remainingFraction: 1, resetTime }] },
+        ] });
+      },
+    });
+    const config = quotaCombo({ defaultProvider: "google-antigravity", providers: {
+      "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: "https://daily-cloudcode-pa.googleapis.com" },
+    } } as OcxConfig);
+    config.combos!["quota-scope"]!.targets[0]!.model = "claude-sonnet-4.6";
+    const report = await fetchProviderQuotaReports(config, true);
+    expect(report.reports[0]?.quota.customWindows).toEqual([
+      { label: "Gem", percent: 100, resetAt: Date.parse(resetTime) },
+      { label: "Cla", percent: 0, resetAt: Date.parse(resetTime) },
+    ]);
+    expect(pickComboTarget(config, "quota-scope")?.target).toMatchObject({ provider: "google-antigravity", model: "claude-sonnet-4.6" });
+  });
+
+  test("routing quota scope keeps an active Anthropic account report out of whole-provider selection", async () => {
+    await saveCredential("anthropic", {
+      access: "synthetic-claude-access", refresh: "synthetic-claude-refresh", expires: Date.now() + 3600_000,
+    });
+    globalThis.fetch = (async input => {
+      expect(String(input)).toBe("https://api.anthropic.com/api/oauth/usage");
+      return Response.json({ five_hour: { utilization: 100, resets_at: new Date(Date.now() + 3600_000).toISOString() } });
+    }) as typeof fetch;
+    const config = quotaCombo({ defaultProvider: "anthropic", providers: {
+      anthropic: { adapter: "anthropic", authMode: "oauth", baseUrl: "https://api.anthropic.com/v1" },
+    } } as OcxConfig);
+    const report = await fetchProviderQuotaReports(config, true);
+    expect(report.reports[0]?.quota.fiveHourPercent).toBe(100);
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("anthropic");
+    config.providers.fallback!.disabled = true;
+    const now = Date.now();
+    const waits: number[] = [];
+    coolComboTarget("quota-scope", config.combos!["quota-scope"]!.targets[0]!, { now, cooldownMs: 1_000 });
+    const afterWait = await pickComboTargetWithWait(config, "quota-scope", {
+      now, waitForCooldownMs: 1_000, sleep: async ms => { waits.push(ms); },
+    });
+    expect(waits).toEqual([1_000]);
+    expect(afterWait?.target.provider).toBe("anthropic");
+  });
+
+  test("routing quota scope retains a verified cap through a transient refresh failure", async () => {
+    let transient = false;
+    globalThis.fetch = (async () => transient
+      ? new Response("unavailable", { status: 503 })
+      : Response.json({ data: { limit: 20, limit_remaining: 0 } })) as typeof fetch;
+    const config = quotaCombo(keyQuotaConfig("openrouter", "https://openrouter.ai/api/v1"));
+    await fetchProviderQuotaReports(config, true);
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("fallback");
+    transient = true;
+    await fetchProviderQuotaReports(config, true);
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("fallback");
+  });
+
+  test("routing quota scope stops vetoing the provider when a second key is added", async () => {
+    globalThis.fetch = (async () => Response.json({ data: { limit: 20, limit_remaining: 0 } })) as typeof fetch;
+    const config = quotaCombo(keyQuotaConfig("openrouter", "https://openrouter.ai/api/v1"));
+    await fetchProviderQuotaReports(config, true);
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("fallback");
+    config.providers.openrouter!.apiKeyPool = [
+      { id: "old", key: "openrouter-secret" }, { id: "new", key: "second-key" },
+    ];
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("openrouter");
+  });
+
+  test("routing quota scope rejects a cached cap after the active key changes", async () => {
+    globalThis.fetch = (async () => Response.json({ data: { limit: 20, limit_remaining: 0 } })) as typeof fetch;
+    const config = quotaCombo(keyQuotaConfig("openrouter", "https://openrouter.ai/api/v1"));
+    await fetchProviderQuotaReports(config, true);
+    config.providers.openrouter!.apiKey = "replacement-key";
+    expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("openrouter");
+  });
+
+  test("routing quota scope rejects a cached cap after an env key resolves differently", async () => {
+    const previous = process.env.OCX_TEST_ROUTING_QUOTA_KEY;
+    try {
+      process.env.OCX_TEST_ROUTING_QUOTA_KEY = "first-key";
+      globalThis.fetch = (async () => Response.json({ data: { limit: 20, limit_remaining: 0 } })) as typeof fetch;
+      const config = quotaCombo(keyQuotaConfig("openrouter", "https://openrouter.ai/api/v1", "$OCX_TEST_ROUTING_QUOTA_KEY"));
+      await fetchProviderQuotaReports(config, true);
+      process.env.OCX_TEST_ROUTING_QUOTA_KEY = "replacement-key";
+      expect(pickComboTarget(config, "quota-scope")?.target.provider).toBe("openrouter");
+    } finally {
+      if (previous === undefined) delete process.env.OCX_TEST_ROUTING_QUOTA_KEY;
+      else process.env.OCX_TEST_ROUTING_QUOTA_KEY = previous;
+    }
+  });
+
   test("OpenRouter quota renders a credit window against the per-key cap", async () => {
     const seen: Array<{ url: string; authorization?: string; redirect?: RequestRedirect }> = [];
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -848,7 +1153,7 @@ describe("fetchProviderQuotaReports", () => {
     expect(result.reports).toHaveLength(1);
     expect(result.reports[0]?.source).toBe("deepseek:balance");
     expect(result.reports[0]?.quota.customWindows).toEqual([{
-      label: "API balance ($6.00 total, $4.00 granted)",
+      label: "API balance (¥6.00 total, ¥4.00 granted)",
       percent: 0,
     }]);
     expect(seen).toHaveLength(1);
@@ -1042,7 +1347,7 @@ describe("fetchProviderQuotaReports", () => {
     expect(window?.percent).toBe(2.22);
     expect(window?.label).toBe("Token Plan · 97.8% left");
     expect(seen).toHaveLength(1);
-    expect(seen[0]?.url).toBe("https://platform.xiaomimimo.com/api/v1/tokenPlan/usage");
+    expect(seen[0]?.url).toBe("https://mimo.mi.com/platform/api/v1/tokenPlan/usage");
     expect(seen[0]?.cookie).toBe("api-platform_serviceToken=abc; userId=1");
     expect(seen[0]?.redirect).toBe("error");
   });
@@ -1060,6 +1365,22 @@ describe("fetchProviderQuotaReports", () => {
 
     expect(result.reports).toEqual([]);
     expect(seen).toEqual([]);
+  });
+
+  test("MiMo quota cache changes when the platform session changes", async () => {
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const cookie = new Headers(init?.headers).get("cookie");
+      return Response.json({ data: { usage: { items: [
+        { name: "plan_total_token", used: cookie === "first" ? 1 : 8, limit: 10 },
+      ] } } });
+    }) as typeof fetch;
+    const config = mimoTokenPlanConfig();
+    config.providers["mimo-token-plan"].sessionCookie = "first";
+    const first = await fetchProviderQuotaReports(config);
+    config.providers["mimo-token-plan"].sessionCookie = "second";
+    const second = await fetchProviderQuotaReports(config);
+    expect(first.reports[0]?.quota.customWindows?.[0]?.percent).toBe(10);
+    expect(second.reports[0]?.quota.customWindows?.[0]?.percent).toBe(80);
   });
 
   test("MiMo Token Plan quota never sends the cookie to a non-canonical base URL", async () => {
@@ -1238,14 +1559,76 @@ describe("fetchProviderQuotaReports", () => {
       weeklyPercent: 52,
       weeklyResetAt: 1789600000000,
     });
-    // The TIME_LIMIT row is the MCP call allowance, not a model-token window, so it
-    // must not surface as monthly model quota (issue #1168).
     expect(result.reports[0]?.quota.monthlyPercent).toBeUndefined();
     expect(result.reports[0]?.quota.monthlyResetAt).toBeUndefined();
     expect(seen).toHaveLength(1);
     expect(seen[0]?.url).toBe("https://api.z.ai/api/monitor/usage/quota/limit");
     expect(seen[0]?.authorization).toBe("Bearer zai-secret");
     expect(seen[0]?.redirect).toBe("error");
+  });
+
+  test.each([
+    ["https://api.z.ai/api/anthropic", "anthropic"],
+    ["https://api.z.ai/api/v1", "openai-responses"],
+    ["https://API.Z.AI/api/anthropic/", "anthropic"],
+    ["https://api.z.ai/api/v1/", "openai-responses"],
+  ] as const)("Z.AI quota uses the international monitor for %s (%s)", async (baseUrl, adapter) => {
+    const seen: Array<{ url: string; authorization: string | null; redirect?: RequestRedirect }> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      seen.push({ url: String(input), authorization: new Headers(init?.headers).get("authorization"), redirect: init?.redirect });
+      return Response.json({ success: true, data: { limits: [
+        { type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: 25 },
+      ] } });
+    }) as typeof fetch;
+    const config = keyQuotaConfig("zai", baseUrl);
+    config.providers.zai!.adapter = adapter;
+
+    const result = await fetchProviderQuotaReports(config, true);
+
+    expect(result.reports).toHaveLength(1);
+    expect(result.reports[0]?.source).toBe("zai:quota-limit");
+    expect(result.reports[0]?.quota.fiveHourPercent).toBe(25);
+    expect(seen).toEqual([{
+      url: "https://api.z.ai/api/monitor/usage/quota/limit",
+      authorization: "Bearer zai-secret",
+      redirect: "error",
+    }]);
+  });
+
+  test.each([
+    "https://api.z.ai.example/api/anthropic",
+    "http://api.z.ai/api/anthropic",
+    "https://api.z.ai:8443/api/v1",
+    "https://api.z.ai/api/anthropic?region=cn",
+    "https://api.z.ai/api/v1#fragment",
+    "https://api.z.ai/api/anthropic/v1/messages",
+    "https://api.z.ai/api/v1/responses",
+    "https://api.z.ai/api/paas/v4",
+    "https://open.bigmodel.cn/api/anthropic",
+  ])("Z.AI quota does not probe unsupported base %s", async baseUrl => {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+
+    expect((await fetchProviderQuotaReports(keyQuotaConfig("zai", baseUrl), true)).reports).toEqual([]);
+    expect(calls).toBe(0);
+  });
+
+  test.each(["username", "password"] as const)("Z.AI quota rejects URL %s before probing", async field => {
+    // Construct dummy userinfo instead of embedding an email-shaped fixture in source.
+    // Keep this distinct from host/path rejection: the monitor host would otherwise match.
+    const url = new URL("https://api.z.ai/api/anthropic");
+    url[field] = "fixture";
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+
+    expect((await fetchProviderQuotaReports(keyQuotaConfig("zai", url.href), true)).reports).toEqual([]);
+    expect(calls).toBe(0);
   });
 
   test("Z.AI quota probes the BigModel region from the provider's own host", async () => {
@@ -1425,9 +1808,6 @@ describe("fetchProviderQuotaReports", () => {
 
     const result = await fetchProviderQuotaReports(keyQuotaConfig("zai", "https://api.z.ai/api/coding/paas/v4"), true);
 
-    // Neither token row matches a known window length and the TIME_LIMIT row is the MCP
-    // allowance, so there is no model-quota evidence at all. Reporting no quota is the
-    // honest outcome; previously the MCP row alone produced a monthly model bar.
     expect(result.reports).toEqual([]);
   });
 
@@ -1466,20 +1846,11 @@ describe("fetchProviderQuotaReports", () => {
       weeklyPercent: 20,
       weeklyResetAt: 1787641095989,
     });
-    // The MCP allowance is untouched here (percentage 0) while the five-hour model
-    // window is fully consumed. Reporting the MCP row as monthly model quota is what
-    // issue #1168 removes: headroomOf() takes the MAX across windows, so an exhausted
-    // MCP budget would otherwise be read as exhausted model capacity.
     expect(result.reports[0]?.quota.monthlyPercent).toBeUndefined();
     expect(result.reports[0]?.quota.monthlyResetAt).toBeUndefined();
   });
 
   test("a later MCP-only refresh clears the cached Z.AI model windows", async () => {
-    // Sequential forced refreshes. The first returns real token windows, so a last-good row
-    // exists; the second is a SUCCESSFUL response that authoritatively reports no model
-    // windows. Treating that as a transient failure would preserve the stale token windows
-    // for up to 30 minutes, so the dashboard and quota-aware routing would keep acting on a
-    // report the provider has already superseded.
     let call = 0;
     globalThis.fetch = (async () => {
       call += 1;
@@ -1505,11 +1876,6 @@ describe("fetchProviderQuotaReports", () => {
   });
 
   test("Z.AI quota reports no model window when the payload carries only an MCP TIME_LIMIT row", async () => {
-    // A BigModel V1 Lite plan whose MCP allowance is fully spent but whose model tokens
-    // are untouched. Before issue #1168 this produced monthlyPercent: 100, and because
-    // headroomOf() in src/oauth/account-quota-rank.ts takes the MAX across every window,
-    // the account ranked as having ZERO model headroom — a healthy account demoted, or
-    // skipped, over a spent web-search budget.
     globalThis.fetch = (async () => new Response(JSON.stringify({
       success: true,
       data: {
@@ -1530,9 +1896,6 @@ describe("fetchProviderQuotaReports", () => {
   });
 
   test("Z.AI quota omits absent windows rather than reporting them as zero", async () => {
-    // Real V1 Lite shape from issue #1168: one five-hour token window plus the MCP row.
-    // Weekly and monthly must be ABSENT, not 0 — a synthesized 0 would draw a
-    // full-capacity weekly bar for a plan that never reported one.
     globalThis.fetch = (async () => new Response(JSON.stringify({
       code: 200,
       msg: "操作成功",
@@ -1582,61 +1945,6 @@ describe("fetchProviderQuotaReports", () => {
     expect(result.reports[0]?.quota.monthlyPercent).toBeUndefined();
   });
 
-  test("MiniMax quota drops the row when the API omits the plan total after having it", async () => {
-    // A valid row (with total) exists; a later valid response omitting the
-    // total is a DELIBERATE contract change — the stale row must be dropped
-    // (terminal), not preserved as a transient last-good.
-    let withTotal = true;
-    const seen: Array<{ url: string; authorization?: string; redirect?: RequestRedirect }> = [];
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const headers = init?.headers as Record<string, string> | undefined;
-      seen.push({ url, authorization: headers?.Authorization, redirect: init?.redirect });
-      return new Response(JSON.stringify(withTotal
-        ? { success: true, data: { remains_time: 750_000_000, total_time: 1_000_000_000 } }
-        : { success: true, data: { remains_time: 1_000_000_000 } }), { status: 200 });
-    }) as typeof fetch;
-    const config = keyQuotaConfig("minimax", "https://api.minimax.io/v1");
-
-    const valid = await fetchProviderQuotaReports(config, true);
-    withTotal = false;
-    const noTotal = await fetchProviderQuotaReports(config, true);
-
-    expect(valid.reports).toHaveLength(1);
-    expect(noTotal.reports).toEqual([]);
-    expect(seen[0]?.url).toBe("https://www.minimax.io/v1/token_plan/remains");
-    expect(seen[0]?.authorization).toBe("Bearer minimax-secret");
-    expect(seen[0]?.redirect).toBe("error");
-  });
-
-  test("MiniMax quota derives a consumed share when the API reports the plan total", async () => {
-    globalThis.fetch = (async () => new Response(JSON.stringify({
-      success: true,
-      data: { remains_time: 750_000_000, total_time: 1_000_000_000 },
-    }), { status: 200 })) as typeof fetch;
-
-    const result = await fetchProviderQuotaReports(keyQuotaConfig("minimax", "https://api.minimax.io/v1"), true);
-
-    expect(result.reports).toHaveLength(1);
-    expect(result.reports[0]?.quota.customWindows?.[0]?.percent).toBe(25);
-  });
-
-  test("MiniMax CN quota probes the minimaxi.com host", async () => {
-    const seen: string[] = [];
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
-      seen.push(String(input));
-      return new Response(JSON.stringify({
-        success: true,
-        data: { remains_time: 750_000_000, total_time: 1_000_000_000 },
-      }), { status: 200 });
-    }) as typeof fetch;
-
-    const result = await fetchProviderQuotaReports(keyQuotaConfig("minimax-cn", "https://api.minimaxi.com/v1"), true);
-
-    expect(result.reports).toHaveLength(1);
-    expect(seen[0]).toBe("https://api.minimaxi.com/v1/token_plan/remains");
-  });
-
   test("MiniMax quota never sends the key to a non-canonical base URL", async () => {
     const seen: string[] = [];
     globalThis.fetch = (async (input: RequestInfo | URL) => {
@@ -1668,7 +1976,6 @@ describe("fetchProviderQuotaReports", () => {
 
     expect(result.reports).toHaveLength(1);
     expect(result.reports[0]?.source).toBe("moonshot:balance");
-    // Balance-only: no fabricated utilization percentage.
     expect(result.reports[0]?.quota.customWindows?.[0]).toMatchObject({
       label: "Balance ($8.00 USD available, $2.00 voucher)",
       percent: 0,
@@ -1730,10 +2037,38 @@ describe("fetchProviderQuotaReports", () => {
 
     expect(result.reports).toHaveLength(1);
     expect(result.reports[0]?.source).toBe("venice:billing-balance");
-    expect(result.reports[0]?.quota.customWindows?.[0]?.label).toContain("DIEM balance (250)");
+    expect(result.reports[0]?.quota.customWindows?.[0]?.label).toContain("DIEM balance (250.00)");
     expect(result.reports[0]?.quota.customWindows?.[0]?.percent).toBe(30);
     expect(seen[0]?.url).toBe("https://api.venice.ai/api/v1/billing/balance");
     expect(seen[0]?.authorization).toBe("Bearer venice-secret");
+  });
+
+  test("Venice quota supports custom aliases and rate_limits USD/DIEM balances", async () => {
+    const seen: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      seen.push(url);
+      if (url.endsWith("/billing/balance")) {
+        return new Response(JSON.stringify({ error: "admin key required" }), { status: 403 });
+      }
+      return new Response(JSON.stringify({
+        data: { balances: { USD: 25, DIEM: 90.5 } },
+      }), { status: 200 });
+    }) as typeof fetch;
+
+    const result = await fetchProviderQuotaReports(keyQuotaConfig("venice-custom", "https://api.venice.ai/api/v1"), true);
+
+    expect(result.reports).toHaveLength(1);
+    expect(result.reports[0]?.provider).toBe("venice-custom");
+    expect(result.reports[0]?.source).toBe("venice:rate-limits");
+    expect(result.reports[0]?.quota.customWindows).toEqual([
+      { label: "DIEM balance (90.50)", percent: 0 },
+      { label: "USD balance ($25.00)", percent: 0 },
+    ]);
+    expect(seen).toEqual([
+      "https://api.venice.ai/api/v1/billing/balance",
+      "https://api.venice.ai/api/v1/api_keys/rate_limits",
+    ]);
   });
 
   test("Synthetic quota maps rolling 5-hour and weekly token lanes", async () => {
@@ -1845,7 +2180,6 @@ describe("fetchProviderQuotaReports", () => {
     expect(result.reports).toHaveLength(1);
     expect(result.reports[0]?.source).toBe("neuralwatt:quota");
     expect(result.reports[0]?.quota.fiveHourPercent).toBe(25);
-    // Utilization is CONSUMED credits: (10 − 7) / 10 = 30%, not the 70% remaining.
     expect(result.reports[0]?.quota.customWindows?.[0]).toMatchObject({ label: "Prepaid credits", percent: 30 });
   });
 
@@ -2046,7 +2380,6 @@ describe("fetchProviderQuotaReports", () => {
       },
     } as OcxConfig, true);
 
-    // No probe at all: attributing the pool key's quota to the active slot would lie.
     expect(result.reports).toEqual([]);
     expect(seen).toEqual([]);
   });
@@ -2129,7 +2462,7 @@ describe("fetchProviderQuotaReports", () => {
 
     const result = await fetchProviderQuotaReports(config, true);
     const openai = result.reports.find(row => row.provider === "openai");
-    expect(openai?.quota.weeklyPercent).toBe(66);
+    expect(openai?.quota.weeklyPercent).toBeCloseTo(71, 8);
     expect(openai?.aggregation).toMatchObject({
       includedAccounts: 2,
       excludedAccounts: 0,
@@ -2139,15 +2472,6 @@ describe("fetchProviderQuotaReports", () => {
     expect(JSON.stringify(openai?.aggregation)).not.toMatch(/(?:total|consumed|remaining)Weight|projectedUsedPercent/i);
   });
 
-  // #3155 (PR #3198) changed what "tolerate" means here: an uncalibrated plan is counted at
-  // the baseline seat weight instead of being excluded (rationale on
-  // CODEX_DEFAULT_CAPACITY_WEIGHT in src/providers/codex-capacity.ts). Two distinct inputs
-  // converge on that weight by different routes: an unlisted plan NAME normalizes to a defined
-  // key that fails the weight-map lookup, while a malformed non-string like the
-  // `{ tier: "pro" }` below never reaches the aggregation at all — poolAccountDto strips it via
-  // codexPlanValue, so the aggregate sees an ABSENT plan. This test pins the second route end
-  // to end: baseline weight, `unknownPlanAccounts` flagged, and the malformed value kept out of
-  // the public report shape.
   test("pool reports count a malformed persisted plan at baseline and keep it out of the public shape", async () => {
     saveCodexAccountCredential("added", {
       accessToken: "added-access",
@@ -2187,21 +2511,14 @@ describe("fetchProviderQuotaReports", () => {
       excludedAccounts: 0,
       unknownPlanAccounts: 1,
       incomplete: false,
-      // The per-window flags are what the dashboard renders per bar; #3155 flipped them
-      // together with the top-level flag, so pin both.
       weekly: { includedAccounts: 2, excludedAccounts: 0, incomplete: false },
       currentAccount: { quota: { weeklyPercent: 77 } },
     });
     expect(openai?.aggregation?.currentAccount).not.toHaveProperty("plan");
-    // The malformed value must not escape into the public report shape anywhere, and the
-    // internal weight fields must not either (same guard as the sibling test above).
     expect(JSON.stringify(refreshed)).not.toContain("tier");
     expect(JSON.stringify(openai?.aggregation)).not.toMatch(/(?:total|consumed|remaining)Weight|projectedUsedPercent/i);
     expect(calls).toBe(2);
 
-    // The unforced path returns the cached response BY IDENTITY (no clone, no recompute), so
-    // re-asserting its fields would only re-read the object checked above. Pin the identity
-    // contract itself plus the call count; content is covered once, honestly, up there.
     const cached = await fetchProviderQuotaReports(config);
     expect(cached.reports[0]?.aggregation).toBe(openai?.aggregation);
     expect(calls).toBe(2);
@@ -2310,7 +2627,7 @@ describe("fetchProviderQuotaReports", () => {
         includedAccounts: 0,
         staleQuotaAccounts: 1,
         missingQuotaAccounts: 1,
-        unknownPlanAccounts: 1,
+        unknownPlanAccounts: 0, // A failed main read retains its previously observed Plus plan.
         incomplete: true,
         currentAccount: { plan: "prolite", quota: null },
       });
@@ -2339,7 +2656,7 @@ describe("fetchProviderQuotaReports", () => {
       }), { status: 200, headers: { "content-type": "application/json" } });
     }) as typeof fetch;
 
-    expect((await fetchProviderQuotaReports(config, true)).reports[0]?.quota.weeklyPercent).toBe(66);
+    expect((await fetchProviderQuotaReports(config, true)).reports[0]?.quota.weeklyPercent).toBeCloseTo(71, 8);
     config.pausedCodexAccountIds = ["added"];
     const paused = (await fetchProviderQuotaReports(config)).reports[0];
     expect(paused?.quota.weeklyPercent).toBe(11);
@@ -2369,6 +2686,105 @@ describe("fetchProviderQuotaReports", () => {
     expect((await fetchProviderQuotaReports(config)).reports[0]?.aggregation?.currentAccount).toMatchObject({ plan: "pro", quota: { weeklyPercent: 77 } });
     updateAccountQuota("added", 20, 1_999_000_000);
     expect((await fetchProviderQuotaReports(config)).reports[0]?.aggregation?.weekly?.usedPercent).toBeCloseTo((20 * 20 + 11) / 21, 8);
+  });
+
+  test("restamped pool observations keep the report cache and last-good rows (#7956)", async () => {
+    await saveCredential("anthropic", { access: "synthetic-claude-access", refresh: "synthetic-claude-refresh", expires: Date.now() + 3600_000 });
+    saveCodexAccountCredential("added", {
+      accessToken: "added-access", refreshToken: "added-refresh",
+      expiresAt: Date.now() + 3600_000, chatgptAccountId: "added-chatgpt-id",
+    });
+    const config = testConfig();
+    config.providers = { openai: config.providers.openai, anthropic: config.providers.anthropic };
+    config.codexAccounts = [{ id: "added", email: "a@example.test", plan: "pro", isMain: false }];
+    let anthropicCalls = 0;
+    let anthropicDown = false;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "https://api.anthropic.com/api/oauth/usage") {
+        anthropicCalls += 1;
+        if (anthropicDown) return new Response("unavailable", { status: 503 });
+        return Response.json({ five_hour: { utilization: 41, resets_at: new Date(Date.now() + 3600_000).toISOString() } });
+      }
+      const added = (init?.headers as Record<string, string> | undefined)?.["ChatGPT-Account-Id"] === "added-chatgpt-id";
+      return Response.json({ plan_type: added ? "pro" : "plus",
+        rate_limit: { secondary_window: { used_percent: added ? 30 : 11, reset_at: 1_999_000_000 } } });
+    }) as typeof fetch;
+
+    await fetchProviderQuotaReports(config, true);
+    expect(anthropicCalls).toBe(1);
+    // A proxied Codex response re-observes unchanged values with a new timestamp.
+    setSystemTime(new Date(Date.now() + 1_000));
+    updateAccountQuota("added", 30, 1_999_000_000);
+    const cached = await fetchProviderQuotaReports(config);
+    expect(anthropicCalls).toBe(1);
+    expect(cached.reports.map(report => report.provider).sort()).toEqual(["anthropic", "openai"]);
+
+    // A transient Anthropic failure on the next probe keeps its bounded last-good row.
+    anthropicDown = true;
+    setSystemTime(new Date(Date.now() + 1_000));
+    updateAccountQuota("added", 30, 1_999_000_000);
+    const refreshed = await fetchProviderQuotaReports(config, true);
+    expect(anthropicCalls).toBe(2);
+    expect(refreshed.reports.find(report => report.provider === "anthropic")?.quota.fiveHourPercent).toBe(41);
+  });
+
+  test("a restamp during an outstanding probe still lets that probe commit (#7956)", async () => {
+    await saveCredential("anthropic", { access: "synthetic-claude-access", refresh: "synthetic-claude-refresh", expires: Date.now() + 3600_000 });
+    saveCodexAccountCredential("added", {
+      accessToken: "added-access", refreshToken: "added-refresh",
+      expiresAt: Date.now() + 3600_000, chatgptAccountId: "added-chatgpt-id",
+    });
+    const config = testConfig();
+    config.providers = { openai: config.providers.openai, anthropic: config.providers.anthropic };
+    config.codexAccounts = [{ id: "added", email: "a@example.test", plan: "pro", isMain: false }];
+    let anthropicCalls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let probing!: () => void;
+    const started = new Promise<void>(resolve => { probing = resolve; });
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "https://api.anthropic.com/api/oauth/usage") {
+        anthropicCalls += 1;
+        probing();
+        await gate;
+        return Response.json({ five_hour: { utilization: 41, resets_at: new Date(Date.now() + 3600_000).toISOString() } });
+      }
+      const added = (init?.headers as Record<string, string> | undefined)?.["ChatGPT-Account-Id"] === "added-chatgpt-id";
+      return Response.json({ plan_type: added ? "pro" : "plus",
+        rate_limit: { secondary_window: { used_percent: added ? 30 : 11, reset_at: 1_999_000_000 } } });
+    }) as typeof fetch;
+
+    const first = fetchProviderQuotaReports(config, true);
+    await started;
+    setSystemTime(new Date(Date.now() + 1_000));
+    updateAccountQuota("added", 30, 1_999_000_000);
+    release();
+    await first;
+    const next = await fetchProviderQuotaReports(config);
+    expect(anthropicCalls).toBe(1);
+    expect(next.reports.map(report => report.provider).sort()).toEqual(["anthropic", "openai"]);
+  });
+
+  test("only an exhausted reset-less short window keeps its observation clock in the key (#7956)", async () => {
+    const config = testConfig();
+    config.providers = { openai: config.providers.openai };
+    let quota: Partial<StoredAccountQuota> = {};
+    const poolSpy = spyOn(authApi, "listCodexAuthAccountsSnapshot").mockImplementation(async () => ({
+      mainIdentityGeneration: captureMainAccountIdentityGeneration(),
+      accounts: [{ id: "__main__", isMain: true, paused: false, plan: "plus", quota }],
+    } as unknown as Awaited<ReturnType<typeof authApi.listCodexAuthAccountsSnapshot>>));
+    const keyFor = async (next: Partial<StoredAccountQuota>) => { quota = next; return await cacheKeyWithAggregationState(config); };
+    try {
+      const now = Date.now();
+      const withReset = { weeklyPercent: 20, shortPercent: 100, shortResetAt: Math.floor(now / 1000) + 3600 };
+      expect(await keyFor({ ...withReset, shortObservedAt: now, updatedAt: now }))
+        .toBe(await keyFor({ ...withReset, shortObservedAt: now + 5, updatedAt: now + 5 }));
+      const resetless = { weeklyPercent: 20, shortPercent: 100 };
+      expect(await keyFor({ ...resetless, shortObservedAt: now, updatedAt: now }))
+        .not.toBe(await keyFor({ ...resetless, shortObservedAt: now + 5, updatedAt: now + 5 }));
+    } finally {
+      poolSpy.mockRestore();
+    }
   });
 
   test("ordinary fetch reflects runtime reauthentication state", async () => {
@@ -2871,7 +3287,7 @@ describe("fetchProviderQuotaReports", () => {
         return new Response(JSON.stringify({
           config: {
             monthlyLimit: { val: 10_000 },
-            used: { val: 2_500 },
+            used: { val: 2_900 },
             billingPeriodEnd: "2026-08-31T00:00:00Z",
           },
         }), { status: 200, headers: { "content-type": "application/json" } });
@@ -2883,7 +3299,7 @@ describe("fetchProviderQuotaReports", () => {
       providers: { xai: { adapter: "openai-chat", authMode: "oauth", baseUrl: "https://api.x.ai/v1" } },
     } as OcxConfig, true);
     expect(monthly.reports[0]?.source).toBe("xai:grok-billing");
-    expect(monthly.reports[0]?.quota.monthlyPercent).toBe(25);
+    expect(monthly.reports[0]?.quota.monthlyPercent).toBe(29);
     expect(monthly.reports[0]?.quota.weeklyPercent).toBeUndefined();
     expect(seen.some(row => row.url.endsWith("format=credits"))).toBe(true);
     expect(seen.some(row => row.url === "https://cli-chat-proxy.grok.com/v1/billing")).toBe(true);
@@ -3305,7 +3721,6 @@ describe("fetchProviderQuotaReports", () => {
 
     expect(result.reports).toHaveLength(1);
     expect(result.reports[0]!.source).toBe("google-antigravity:retrieveUserQuotaSummary");
-    // Every bearer-carrying request went to Google's own host, not the configured loopback base.
     expect(seen.map(entry => entry.hostname)).toEqual(["daily-cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com"]);
     expect(seen.find(entry => entry.auth)?.url).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary");
     expect(seen.find(entry => entry.auth)?.auth).toBe("Bearer agy-pinned-access");
@@ -3342,7 +3757,6 @@ describe("fetchProviderQuotaReports", () => {
     } as unknown as OcxConfig, true);
 
     expect(result.reports).toEqual([]);
-    // The redirect short-circuits the summary probe; the redirect target is never fetched.
     expect(posted).toEqual(["https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"]);
   });
 
@@ -3419,7 +3833,10 @@ describe("fetchProviderQuotaReports", () => {
         expect(resolved).toEqual(urls.map(url => ({ url, benchmark: true, private: false, mihomo: true })));
         expect(posted).toEqual(urls.map(url => ({ url, address: "198.18.56.214", tls: true, auth: "Bearer agy-canonical-access", body: JSON.stringify({ project: "agy-canonical-project" }), signal: true })));
         expect(result.reports[0]?.source).toBe(fallback ? "google-antigravity:fetchAvailableModels" : "google-antigravity:retrieveUserQuotaSummary");
-        expect(result.reports[0]?.quota.customWindows).toEqual([{ label: "Gem", percent: fallback ? 25 : 40 }]);
+        expect(result.reports[0]?.quota.customWindows).toEqual([
+          { label: "Gem", percent: fallback ? 25 : 40 },
+          ...(fallback ? [{ label: "gemini", modelId: "gemini", percent: 25 }] : []),
+        ]);
         expect(plainFetchCalls).toEqual([]);
       });
     }
@@ -3439,7 +3856,10 @@ describe("fetchProviderQuotaReports", () => {
           },
         });
         const result = await fetchProviderQuotaReports(config(baseUrl), true);
-        expect(result.reports[0]?.quota.customWindows).toEqual([{ label: "Gem", percent: 25 }]);
+        expect(result.reports[0]?.quota.customWindows).toEqual([
+          { label: "Gem", percent: 25 },
+          { label: "gemini", modelId: "gemini", percent: 25 },
+        ]);
         expect(resolved).toEqual([{ url: summaryUrl, private: false }, { url: modelsUrl, private: false }]);
         expect(posted).toEqual([summaryUrl, modelsUrl]);
         expect(plainFetchCalls).toEqual([]);
@@ -3493,7 +3913,10 @@ describe("fetchProviderQuotaReports", () => {
           },
         });
         const result = await fetchProviderQuotaReports(config(), true);
-        expect(result.reports[0]?.quota.customWindows).toEqual([{ label: "Gem", percent: 25 }]);
+        expect(result.reports[0]?.quota.customWindows).toEqual([
+          { label: "Gem", percent: 25 },
+          { label: "gemini", modelId: "gemini", percent: 25 },
+        ]);
         expect(posted).toEqual([summaryUrl, modelsUrl]);
         expect(plainFetchCalls).toEqual([]);
       });
@@ -3523,7 +3946,7 @@ describe("fetchProviderQuotaReports", () => {
           pinnedPost: async url => { posted.push(url); return new Response(null, { status, headers: { location: modelsUrl } }); },
         });
         expect((await fetchProviderQuotaReports(config(), true)).reports).toEqual([]);
-        expect(posted).toEqual([summaryUrl]);
+        expect(posted).toEqual(status === 403 ? [summaryUrl, summaryUrl] : [summaryUrl]);
         expect(plainFetchCalls).toEqual([]);
       });
     }
@@ -3545,235 +3968,4 @@ describe("fetchProviderQuotaReports", () => {
     }
   });
 
-  test("Ollama Cloud maps 5-hour session and weekly windows from /api/usage (legacy plan)", async () => {
-    const seen: Array<{ url: string; authorization?: string; redirect?: RequestRedirect }> = [];
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const headers = init?.headers as Record<string, string> | undefined;
-      seen.push({ url, authorization: headers?.Authorization, redirect: init?.redirect });
-      if (url.endsWith("/api/me")) {
-        // The identity probe is fail-soft: a 500 keeps the usage bars and drops the plan row.
-        return new Response("unexpected", { status: 500 });
-      }
-      return new Response(JSON.stringify({
-        activity: { cost: "0.00000", period: { type: "last_4_weeks" }, models: [] },
-        limits: {
-          session: { usage: 0.091, models: [{ name: "glm-5.3-flash", request_count: 228 }] },
-          weekly: { usage: 0.592, models: [{ name: "glm-5.3", request_count: 2572 }] },
-        },
-      }), { status: 200 });
-    }) as typeof fetch;
-
-    const result = await fetchProviderQuotaReports(
-      keyQuotaConfig("ollama-cloud", "https://ollama.com/v1"),
-      true,
-    );
-
-    expect(result.reports).toHaveLength(1);
-    expect(result.reports[0]?.source).toBe("ollama-cloud:usage");
-    expect(result.reports[0]?.quota).toMatchObject({
-      fiveHourPercent: 9.1,
-      weeklyPercent: 59.2,
-    });
-    // Order is usage → balance → me; the balance probe is the new quota-truth read.
-    expect(seen).toHaveLength(3);
-    expect(seen.map(s => s.url)).toEqual(["https://ollama.com/api/usage", "https://ollama.com/api/balance", "https://ollama.com/api/me"]);
-    expect(seen[0]?.url).toBe("https://ollama.com/api/usage");
-    expect(seen[0]?.authorization).toBe("Bearer ollama-cloud-secret");
-    expect(seen[0]?.redirect).toBe("error");
-  });
-
-  test("Ollama Cloud maps monthly window from /api/usage (migrated plan)", async () => {
-    globalThis.fetch = (async () => {
-      return new Response(JSON.stringify({
-        activity: { cost: "1.68054", period: { type: "last_4_weeks" } },
-        limits: {
-          monthly: { usage: 0.004, models: [{ name: "glm-5.3-flash", request_count: 147 }] },
-        },
-      }), { status: 200 });
-    }) as typeof fetch;
-
-    const result = await fetchProviderQuotaReports(
-      keyQuotaConfig("ollama-cloud", "https://ollama.com/v1"),
-      true,
-    );
-
-    expect(result.reports).toHaveLength(1);
-    expect(result.reports[0]?.source).toBe("ollama-cloud:usage");
-    expect(result.reports[0]?.quota).toMatchObject({
-      monthlyPercent: 0.4,
-    });
-    expect(result.reports[0]?.quota.fiveHourPercent).toBeUndefined();
-    expect(result.reports[0]?.quota.weeklyPercent).toBeUndefined();
-  });
-
-  test("Ollama Cloud maps combined windows when both legacy and migrated limits exist", async () => {
-    globalThis.fetch = (async () => {
-      return new Response(JSON.stringify({
-        limits: {
-          session: { usage: 0.1 },
-          weekly: { usage: 0.2 },
-          monthly: { usage: 0.3 },
-        },
-      }), { status: 200 });
-    }) as typeof fetch;
-
-    const result = await fetchProviderQuotaReports(
-      keyQuotaConfig("ollama-cloud", "https://ollama.com/v1"),
-      true,
-    );
-
-    expect(result.reports).toHaveLength(1);
-    expect(result.reports[0]?.quota).toMatchObject({
-      fiveHourPercent: 10,
-      weeklyPercent: 20,
-      monthlyPercent: 30,
-    });
-  });
-
-  test("Ollama Cloud maps legacy balance shape (remaining_percent inverted to usage)", async () => {
-    const seen: string[] = [];
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      seen.push(url);
-      if (url.endsWith("/api/balance")) {
-        expect((init?.headers as Record<string, string>).Authorization).toBe("Bearer ollama-cloud-secret");
-        return new Response(JSON.stringify({
-          included: {
-            session: { remaining_percent: 55.74, resets_at: "2026-10-07T18:00:00Z" },
-            weekly: { remaining_percent: 36.27, resets_at: "2026-10-12T00:00:00Z" },
-          },
-          purchased: { balance_usd: 0 },
-        }), { status: 200 });
-      }
-      // /api/usage and /api/me fail-soft noise relative to the balance truth; a 200
-      // with an empty limits block keeps the usage probe short-circuit-free while
-      // contributing no windows itself.
-      return new Response(JSON.stringify({ activity: {}, limits: {} }), { status: 200 });
-    }) as typeof fetch;
-
-    const result = await fetchProviderQuotaReports(
-      keyQuotaConfig("ollama-cloud", "https://ollama.com/v1"),
-      true,
-    );
-
-    expect(result.reports).toHaveLength(1);
-    expect(result.reports[0]?.source).toBe("ollama-cloud:usage");
-    expect(result.reports[0]?.quota).toMatchObject({
-      fiveHourPercent: 44.26,
-      weeklyPercent: 63.73,
-      fiveHourResetAt: Date.parse("2026-10-07T18:00:00Z"),
-      weeklyResetAt: Date.parse("2026-10-12T00:00:00Z"),
-    });
-    expect(seen.some(url => url.endsWith("/api/balance"))).toBe(true);
-  });
-
-  test("Ollama Cloud maps monthly-credit balance shape with Included usage window", async () => {
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith("/api/balance")) {
-        return new Response(JSON.stringify({
-          included: {
-            balance_usd: 120.5,
-            allowance_usd: 300,
-            period: { from: "2026-10-01T06:43:25Z", until: "2026-11-01T06:43:25Z" },
-          },
-          purchased: { balance_usd: 25.75 },
-        }), { status: 200 });
-      }
-      // An empty limits block keeps the usage probe short-circuit-free while
-      // contributing no windows itself.
-      return new Response(JSON.stringify({ activity: {}, limits: {} }), { status: 200 });
-    }) as typeof fetch;
-
-    const result = await fetchProviderQuotaReports(
-      keyQuotaConfig("ollama-cloud", "https://ollama.com/v1"),
-      true,
-    );
-
-    expect(result.reports).toHaveLength(1);
-    expect(result.reports[0]?.source).toBe("ollama-cloud:usage");
-    expect(result.reports[0]?.quota).toMatchObject({
-      monthlyPercent: 59.83,
-      monthlyResetAt: Date.parse("2026-11-01T06:43:25Z"),
-    });
-    const window = result.reports[0]?.quota.customWindows?.find(w => w.label.startsWith("Included usage"));
-    expect(window).toEqual({
-      label: "Included usage ($179.50 of $300.00 used, $25.75 purchased remaining)",
-      percent: 59.83,
-    });
-  });
-
-  test("Ollama Cloud falls back to plan-only report when balance 404s and /api/me works", async () => {
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith("/api/balance")) return new Response("not found", { status: 404 });
-      if (url.endsWith("/api/me")) {
-        return new Response(JSON.stringify({ Plan: "max" }), { status: 200 });
-      }
-      // /api/usage must be a 200 with an empty limits block: any non-OK status would
-      // short-circuit the probe before the balance and plan requests are made.
-      return new Response(JSON.stringify({ activity: {}, limits: {} }), { status: 200 });
-    }) as typeof fetch;
-
-    const result = await fetchProviderQuotaReports(
-      keyQuotaConfig("ollama-cloud", "https://ollama.com/v1"),
-      true,
-    );
-
-    expect(result.reports).toHaveLength(1);
-    expect(result.reports[0]?.quota).toMatchObject({
-      customWindows: [{ label: "Plan: max", percent: 0 }],
-    });
-    expect(result.reports[0]?.quota.fiveHourPercent).toBeUndefined();
-    expect(result.reports[0]?.quota.weeklyPercent).toBeUndefined();
-    expect(result.reports[0]?.quota.monthlyPercent).toBeUndefined();
-  });
-
-  test("Ollama Cloud treats 404 as a no-report, not terminal", async () => {
-    globalThis.fetch = (async () => new Response("not found", { status: 404 })) as typeof fetch;
-    const config = keyQuotaConfig("ollama-cloud", "https://ollama.com/v1");
-
-    const result = await fetchProviderQuotaReports(config, true);
-    expect(result.reports).toEqual([]);
-  });
-
-  test("Ollama Cloud treats 401 as terminal failure (invalid key)", async () => {
-    globalThis.fetch = (async () => new Response(JSON.stringify({ error: "invalid credentials" }), { status: 401 })) as typeof fetch;
-    const config = keyQuotaConfig("ollama-cloud", "https://ollama.com/v1");
-
-    const result = await fetchProviderQuotaReports(config, true);
-    expect(result.reports).toEqual([]);
-  });
-
-  test("Ollama Cloud never sends the key to a non-canonical base URL", async () => {
-    const seen: string[] = [];
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
-      seen.push(String(input));
-      return new Response("unexpected", { status: 500 });
-    }) as typeof fetch;
-
-    const result = await fetchProviderQuotaReports(
-      keyQuotaConfig("ollama-cloud", "https://attacker.example/v1"),
-      true,
-    );
-
-    expect(result.reports).toEqual([]);
-    expect(seen).toEqual([]);
-  });
-
-  test("parseOllamaCloudQuota handles edge cases", () => {
-    expect(parseOllamaCloudQuota(null)).toBeNull();
-    expect(parseOllamaCloudQuota({})).toBeNull();
-    expect(parseOllamaCloudQuota({ limits: {} })).toBeNull();
-    expect(parseOllamaCloudQuota({ limits: { session: { usage: 0 } } })).toMatchObject({
-      fiveHourPercent: 0,
-    });
-    expect(parseOllamaCloudQuota({ limits: { session: { usage: 1 } } })).toMatchObject({
-      fiveHourPercent: 100,
-    });
-    expect(parseOllamaCloudQuota({ limits: { session: { usage: 1.25 } } })).toMatchObject({
-      fiveHourPercent: 100,
-    });
-  });
 });

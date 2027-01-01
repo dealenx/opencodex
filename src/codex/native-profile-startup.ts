@@ -1,8 +1,9 @@
 import { NativeProfileManager } from "./native-profile-manager";
 import { loadConfig } from "../config";
 import { initializeMainAccountPolicyBinding } from "./account-lifecycle";
+import { isMainAccountHardLockEnabled } from "./main-account-hard-lock";
 import { clearAccountNeedsReauth } from "./account-runtime-state";
-import { MAIN_CODEX_ACCOUNT_ID } from "./main-account";
+import { MAIN_CODEX_ACCOUNT_ID } from "./account-id";
 import {
   probeNativeProfileRecoveryState,
   resolveNativeProfileContext,
@@ -19,6 +20,7 @@ import { withNativeMainExclusiveClaim } from "./native-main-claim";
 import { scrubNativeMainAuthTempResidues } from "./native-main-auth-temp";
 import { NATIVE_STAGE_SWEEP_INTERVAL_MS } from "./native-profile-stage-store";
 import type { NativeCodexOwnership } from "../integrations/native/ownership-preflight";
+import { isPassiveRead } from "../lib/passive-read";
 
 export type NativeMainStartupGateSnapshot =
   | { status: "ready"; homeId: string | null }
@@ -41,7 +43,6 @@ export type NativeMainStartupBlockReason =
 
 export interface NativeMainStartupGateDeps {
   manager?: NativeProfileManager;
-  /** Test-only barrier used to prove admission stays closed while startup recovery is pending. */
   beforeRecovery?: () => void | Promise<void>;
   probeRecoveryState?: typeof probeNativeProfileRecoveryState;
   owner?: NativeMainOwnerOptions;
@@ -77,6 +78,8 @@ interface StartupEntry {
   recoveryStarted: boolean;
   policyBindingPending: boolean;
   settled: Promise<NativeMainStartupGateSnapshot>;
+  /** Publication provenance only; never substitutes for the live convergence drain. */
+  snapshotSettled?: Promise<NativeMainStartupGateSnapshot>;
   resolveAcquisition?: (value: NativeMainStartupGateSnapshot) => void;
   deps: NativeMainStartupGateDeps;
   manager: NativeProfileManager;
@@ -92,10 +95,6 @@ function ready(homeId: string | null): NativeMainStartupGateSnapshot {
   return { status: "ready", homeId };
 }
 
-/**
- * Arm the native-main gate synchronously, then converge the encrypted journal in the background.
- * No credential bytes are read here: journal/auth inspection remains inside NativeProfileManager.
- */
 export function initializeNativeMainStartupGate(
   deps: NativeMainStartupGateDeps = {},
 ): Promise<NativeMainStartupGateSnapshot> {
@@ -188,7 +187,7 @@ function scheduleStageSweep(entry: StartupEntry): void {
         || entry.epoch !== sweepEpoch || entry.policyBindingPending) return;
       if (!safe) snapshot = { status: "blocked", homeId: entry.homeId, reason: "stage-cleanup-required" };
       else if (snapshot.homeId === entry.homeId && snapshot.status === "blocked" && snapshot.reason === "stage-cleanup-required") {
-        if (loadConfig().codexMainAccountHardLock === true) rearmOwnedMainPolicyBinding(entry);
+        if (isMainAccountHardLockEnabled(loadConfig())) rearmOwnedMainPolicyBinding(entry);
         else snapshot = ready(entry.homeId);
       }
     })().finally(() => {
@@ -200,7 +199,7 @@ function scheduleStageSweep(entry: StartupEntry): void {
 }
 
 function convergeOwnedStartup(entry: StartupEntry): void {
-  if (entry.recoveryStarted) return;
+  if (entry.recoveryStarted || startupEntries.get(entry.homeId) !== entry) return;
   entry.recoveryStarted = true;
   const currentEpoch = entry.epoch;
   snapshot = { status: "blocked", homeId: entry.homeId, reason: "recovery-pending" };
@@ -225,7 +224,7 @@ function convergeOwnedStartup(entry: StartupEntry): void {
       ));
       const stageSweepSafe = recoveryState === "none" ? await runOwnedStageSweep(entry) : false;
       if (startupEntries.get(entry.homeId) === entry && entry.epoch === currentEpoch && recoveryState === "none" && stageSweepSafe) {
-        if (loadConfig().codexMainAccountHardLock === true) {
+        if (isMainAccountHardLockEnabled(loadConfig())) {
           await withNativeMainOwnerOperation(entry.manager.context, () => withNativeMainExclusiveClaim(
             entry.manager.context,
             async () => {
@@ -236,7 +235,7 @@ function convergeOwnedStartup(entry: StartupEntry): void {
               }
               // The HMAC is deliberately not persisted. Bind only the pinned owned home,
               // after recovery/cleanup, and before caller-owned admission can observe ready.
-              if (loadConfig().codexMainAccountHardLock === true) {
+              if (isMainAccountHardLockEnabled(loadConfig())) {
                 initializeMainAccountPolicyBinding(entry.manager.context.authPath);
               }
               clearAccountNeedsReauth(MAIN_CODEX_ACCOUNT_ID);
@@ -265,7 +264,6 @@ function convergeOwnedStartup(entry: StartupEntry): void {
   if (acquisitionWaiter) void entry.settled.then(acquisitionWaiter);
 }
 
-/** Join an active startup, or rearm its held owner before publishing another ready transition. */
 function rearmOwnedMainPolicyBinding(entry: StartupEntry): boolean {
   if (entry.sweepStopping || startupEntries.get(entry.homeId) !== entry) return false;
   const owner = entry.owner.snapshot();
@@ -305,9 +303,46 @@ function observeOwner(entry: StartupEntry, owner: NativeMainOwnerSnapshot): void
 }
 
 /**
- * Retain process ownership for one live server. The first reference acquires the
- * canonical-home SQLite lease and owns recovery; later same-process references share it.
+ * Releases nobody is awaiting.
+ *
+ * A release closes the native-main owner's SQLite lease and its stable lock file, both of which
+ * live under CODEX_HOME. The normal shutdown path awaits it: `server.stop` goes through
+ * `releaseNativeMainStartupLifecycle`, which awaits the flight. The FAILED-start path does not —
+ * `startServer` must stay synchronous, so its rollback can only fire `void lifecycle.release()`
+ * and rethrow. Nothing could then wait for those handles to close, and on Windows an open handle
+ * does not delay an unlink, it refuses it outright with EPERM.
+ *
+ * That is invisible in production, where a failed start is followed by exit rather than by
+ * deleting the home. It is not invisible to a test whose cleanup removes the home it just used:
+ * `tests/server/server-management-auth.test.ts` binds a management ingress on the fixed port
+ * 10101, which nine other test files also use, so a collision on the six-shard Windows leg turns
+ * a passing start into the rollback path. The failure followed that collision across shards 1, 2
+ * and 3 while staying on the same file and line, which is what a shard-independent trigger looks
+ * like.
+ *
+ * Tracking the flight here rather than at the call site keeps `startServer` synchronous and
+ * unchanged, and gives anyone who needs the handles closed something to await.
  */
+const pendingStartupReleases = new Set<Promise<void>>();
+
+function trackStartupRelease(release: Promise<void>): Promise<void> {
+  const tracked = release.finally(() => { pendingStartupReleases.delete(tracked); });
+  pendingStartupReleases.add(tracked);
+  return tracked;
+}
+
+/**
+ * Settle every native-main startup release still in flight, including ones nobody awaited.
+ *
+ * Loops rather than awaiting a single snapshot: a release can retire an owner whose own teardown
+ * starts another, and draining only the first batch would return with handles still open.
+ */
+export async function flushNativeMainStartupReleases(): Promise<void> {
+  while (pendingStartupReleases.size > 0) {
+    await Promise.allSettled([...pendingStartupReleases]);
+  }
+}
+
 export function startNativeMainStartupLifecycle(
   deps: NativeMainStartupGateDeps = {},
 ): NativeMainStartupLifecycle {
@@ -345,40 +380,45 @@ export function startNativeMainStartupLifecycle(
     entry.unsubscribe = owner.subscribe(ownerState => observeOwner(entry!, ownerState));
   } else if (!entry.policyBindingPending
     && snapshot.status === "ready" && snapshot.homeId === homeId
-    && loadConfig().codexMainAccountHardLock === true) {
-    // A new same-process listener can enable protection or follow a credential replacement.
-    // Re-read its pinned home through the held owner before admitting caller-owned main.
+    && isMainAccountHardLockEnabled(loadConfig())) {
     rearmOwnedMainPolicyBinding(entry);
   }
   entry.refs += 1;
   let released = false;
+  const performRelease = async (): Promise<void> => {
+    if (released) return;
+    released = true;
+    entry!.refs = Math.max(0, entry!.refs - 1);
+    if (entry!.refs !== 0) return;
+    const releasedEpoch = entry!.epoch;
+    entry!.epoch += 1;
+    entry!.sweepStopping = true;
+    if (entry!.sweepTimer) clearTimeout(entry!.sweepTimer);
+    entry!.sweepTimer = undefined;
+    entry!.unsubscribe();
+    startupEntries.delete(homeId);
+    // A released owner cannot leave the process fenced.
+    if (snapshot.homeId === homeId && !startupEntries.has(homeId)
+      && (epoch === releasedEpoch || settled === entry!.settled || settled === entry!.snapshotSettled)) {
+      epoch += 1;
+      snapshot = ready(null);
+      settled = Promise.resolve(snapshot);
+    }
+    entry!.resolveAcquisition?.(snapshot);
+    entry!.resolveAcquisition = undefined;
+    await Promise.allSettled([entry!.settled]);
+    if (entry!.sweepInFlight) await Promise.allSettled([entry!.sweepInFlight]);
+    await entry!.owner.release();
+  };
   return {
     homeId,
     get settled() { return entry!.settled; },
-    async release() {
-      if (released) return;
-      released = true;
-      entry!.refs = Math.max(0, entry!.refs - 1);
-      if (entry!.refs !== 0) return;
-      entry!.epoch += 1;
-      entry!.sweepStopping = true;
-      if (entry!.sweepTimer) clearTimeout(entry!.sweepTimer);
-      entry!.sweepTimer = undefined;
-      entry!.unsubscribe();
-      startupEntries.delete(homeId);
-      entry!.resolveAcquisition?.(snapshot);
-      entry!.resolveAcquisition = undefined;
-      // Startup convergence can transition from the exclusive recovery claim
-      // into a stage sweep. Keep the owner registered until that entire chain
-      // settles so no cleanup transaction starts untracked after owner detach.
-      await Promise.allSettled([entry!.settled]);
-      if (entry!.sweepInFlight) await Promise.allSettled([entry!.sweepInFlight]);
-      await entry!.owner.release();
-    },
+    // Tracked so a caller that cannot await -- the synchronous rollback in `startServer` -- still
+    // leaves the flight drainable through `flushNativeMainStartupReleases`.
+    release: () => trackStartupRelease(performRelease()),
   };
 }
 
-/** Resolve and pin the owned lifecycle target without acquiring ownership or creating artifacts. */
 export function prepareNativeMainStartupLifecycle(
   deps: NativeMainStartupGateDeps = {},
   homes?: { codexHome: string; configDir: string },
@@ -411,16 +451,7 @@ export function prepareNativeMainStartupLifecycle(
   };
 }
 
-/**
- * How many times a service-ownership fence will re-ask before it stops asking (#2108).
- *
- * A host that is permanently unaskable must not re-probe on every request forever, and a
- * host that recovers usually does so within the first few. The budget belongs to the
- * live hook owner, not to an individual fence: raising a second fence deliberately does
- * not hand out a fresh allowance, or a caller looping over fences could spin the probe
- * forever. Spending or releasing that hook owner ends its budget generation; a later
- * fence can install a new owner even if an older hookless fence is still draining.
- */
+/** How many times a service-ownership fence will re-ask before it stops asking. */
 export const NATIVE_MAIN_OWNERSHIP_RETRY_LIMIT = 5;
 
 /** Reprobe hooks for the fences currently held, keyed by the reason they were raised for. */
@@ -449,22 +480,7 @@ export function __resetNativeMainOwnershipRetries(): void {
   for (const entry of serviceOwnershipReprobes.values()) entry.attempts = 0;
 }
 
-/**
- * Re-ask whether this host is still unownable, and drop the fence if it is not.
- *
- * `startServer` takes the ownership verdict once, at boot, and holds it for the process
- * lifetime. For `foreign-ownership` that is correct — a foreign owner is a fact, and
- * re-asking would only hand a determined caller a second chance. For `ownership-unknown`
- * it is wrong: that verdict means the probe could not answer, so waiting cannot help,
- * which is precisely why the #2108 reporter had to run `ocx restart` after every reboot.
- *
- * The re-probe is demand-driven rather than timed: it runs when something asks whether
- * native-main is fenced, which is usually a request but is also the background token
- * guardian's warmup. It is capped so a permanently unaskable host cannot spin.
- *
- * The probe is synchronous `spawnSync` with a bounded timeout, and this function is on a
- * request path, so the cap is what keeps a wedged host from paying that cost repeatedly.
- */
+/** Re-ask whether this host is still unownable, and drop the fence if it is not. */
 function reprobeServiceOwnership(reason: NativeMainServiceOwnershipBlockReason): boolean {
   if (reason !== "ownership-unknown") return false;
   const entry = serviceOwnershipReprobes.get(reason);
@@ -509,13 +525,6 @@ function reprobeServiceOwnership(reason: NativeMainServiceOwnershipBlockReason):
     return false;
   }
   // Release through the fence that installed this hook, and only that one.
-  //
-  // Several servers can hold a fence for the same reason while only one carries a hook, so
-  // clearing the shared refcount here would unblock fences this probe never spoke for.
-  // Decrementing here directly is just as wrong the other way: that fence's own release()
-  // would then pay a second time for one fence, leaving the count short. The
-  // fence's idempotent spend hook keeps exactly one payment per fence while the
-  // transitioned owned lifecycle remains attached until server shutdown.
   entry.spend();
   return true;
 }
@@ -532,7 +541,6 @@ function serviceOwnershipSnapshot(
   return { status: "blocked", homeId: null, reason };
 }
 
-/** Close native-main admission without resolving or creating any CODEX_HOME artifacts. */
 export function blockNativeMainStartupForUnownedServiceHome(
   reason: NativeMainServiceOwnershipBlockReason,
   options?: {
@@ -630,7 +638,9 @@ export async function releaseNativeMainStartupLifecycle(server: object): Promise
 
 export function isNativeMainTrafficBlocked(): boolean {
   const reason = activeServiceOwnershipBlockReason();
-  if (reason !== null && reprobeServiceOwnership(reason)) {
+  // A passive read (a Remote Link Child's, #6959) reports the gate as it stands: re-inspecting
+  // service ownership can activate the native-main lifecycle and its recovery on this machine.
+  if (reason !== null && !isPassiveRead() && reprobeServiceOwnership(reason)) {
     // The host became ownable after boot (#2108): the fence lifts here rather than
     // waiting for the restart the reporter had to perform by hand.
     return activeServiceOwnershipBlockReason() !== null || snapshot.status === "blocked";
@@ -661,11 +671,14 @@ export function blockNativeMainRecovery(
 export function completeNativeMainRecovery(homeId: string): boolean {
   if (snapshot.status !== "blocked" || snapshot.homeId !== homeId) return false;
   const entry = startupEntries.get(homeId);
-  if (entry && loadConfig().codexMainAccountHardLock === true) return rearmOwnedMainPolicyBinding(entry);
+  if (entry && isMainAccountHardLockEnabled(loadConfig())) return rearmOwnedMainPolicyBinding(entry);
   epoch += 1;
   clearAccountNeedsReauth(MAIN_CODEX_ACCOUNT_ID);
   snapshot = ready(homeId);
   settled = Promise.resolve(snapshot);
+  // Remember who published this snapshot without replacing an in-flight recovery/sweep
+  // promise: last-reference release must still drain that original convergence chain.
+  if (entry) entry.snapshotSettled = settled;
   return true;
 }
 

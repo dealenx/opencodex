@@ -1,21 +1,15 @@
 // DSH config export.
-import type { ExportModel, ExportContext, ManagedContribution } from "./contracts";
+import { isBareNativeRow, type ExportModel, type ExportContext } from "./contracts";
 import type { OcxConfig } from "../../types";
 import { providerCodexAccountMode } from "../../providers/registry";
-import { normalizeExportModels, authoritativeContextWindow, exportModelLabel, singleFragment } from "./model-metadata";
+import { exportModelList, inputModalitiesForClient, exportModelLabel, knownOutputBudget } from "./model-metadata";
 import { OPENCODE_PROVIDER_ID } from "./constants";
+import { providerExport } from "./provider-exports";
 
 
 /** DSH rc.6 accepts text/image; unknown values degrade to text, while audio-only cannot be represented. */
 function dshInputModalities(modalities: readonly string[] | undefined): string[] | null {
-  const declared = modalities ?? [];
-  if (declared.length === 0) return ["text"];
-  const kept: string[] = [];
-  for (const value of declared) {
-    if ((value === "text" || value === "image") && !kept.includes(value)) kept.push(value);
-  }
-  if (kept.length > 0) return kept;
-  return declared.every(value => value === "audio") ? null : ["text"];
+  return inputModalitiesForClient("pi", modalities) ?? (modalities?.every(value => value === "audio") ? null : ["text"]);
 }
 
 export type DshReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -26,6 +20,8 @@ export interface DshModelEntry {
   name: string;
   input: string[];
   contextWindow?: number;
+  /** Output ceiling DSH should treat as the model's real `max_tokens`. */
+  maxTokens?: number;
   reasoningEfforts?: Partial<Record<DshReasoningEffort, DshWireReasoningEffort>>;
 }
 
@@ -90,22 +86,22 @@ function isKnownSafeDshCombo(model: ExportModel, config: OcxConfig): boolean {
 
 export function buildDshClientConfig(ctx: ExportContext): DshGeneratedConfig {
   const direct = providerCodexAccountMode("openai", ctx.config?.providers?.openai) === "direct";
-  const models: DshModelEntry[] = [];
-  for (const model of normalizeExportModels(ctx.models)) {
-    if (direct && (model.native === true || model.provider === "openai")) continue;
-    if (direct && model.provider === "combo" && (!ctx.config || !isKnownSafeDshCombo(model, ctx.config))) continue;
+  const models = exportModelList<DshModelEntry>(ctx.models, (model, contextWindow) => {
+    if (direct && (isBareNativeRow(model, ctx.config) || (model.native !== true && model.provider === "openai"))) return undefined;
+    if (direct && model.provider === "combo" && (!ctx.config || !isKnownSafeDshCombo(model, ctx.config))) return undefined;
     const input = dshInputModalities(model.inputModalities);
-    if (input === null) continue;
-    const contextWindow = authoritativeContextWindow(model.contextWindow);
+    if (input === null) return undefined;
+    const maxTokens = contextWindow === undefined ? undefined : knownOutputBudget(contextWindow, model);
     const reasoningEfforts = dshReasoningEfforts(model);
-    models.push({
+    return {
       id: model.namespaced,
       name: exportModelLabel(model),
       input,
       ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
       ...(reasoningEfforts ? { reasoningEfforts } : {}),
-    });
-  }
+    };
+  });
   return {
     "llm-pi-ai": {
       providers: {
@@ -121,12 +117,5 @@ export function buildDshClientConfig(ctx: ExportContext): DshGeneratedConfig {
   };
 }
 
-export function summarizeDsh(document: unknown): { modelCount: number; modelsWithoutLimits: number } {
-  const models = (document as DshGeneratedConfig | undefined)?.["llm-pi-ai"]?.providers?.[OPENCODE_PROVIDER_ID]?.models ?? [];
-  return { modelCount: models.length, modelsWithoutLimits: models.filter(model => model.contextWindow === undefined).length };
-}
-
-export function buildDshContribution(ctx: ExportContext): ManagedContribution {
-  const doc = buildDshClientConfig(ctx);
-  return singleFragment("dsh", ["llm-pi-ai", "providers", OPENCODE_PROVIDER_ID], doc["llm-pi-ai"].providers[OPENCODE_PROVIDER_ID]);
-}
+export const { summarize: summarizeDsh, buildContribution: buildDshContribution } =
+  providerExport("dsh", buildDshClientConfig);

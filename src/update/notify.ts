@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { probeSpawn } from "./mutation-guard.mjs";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isatty } from "node:tty";
@@ -17,7 +17,8 @@ import {
 } from "./index";
 
 const VERSION_FILENAME = "version.json";
-const REFRESH_INTERVAL_MS = 20 * 60 * 60 * 1000; // 20h, matching codex-rs
+export const REFRESH_INTERVAL_MS = 20 * 60 * 60 * 1000; // 20h, matching codex-rs
+export const CACHE_MAX_AGE_MS = 40 * 60 * 60 * 1000;
 const RELEASE_NOTES_URL = "https://github.com/lidge-jun/opencodex/releases/latest";
 
 export interface VersionCache {
@@ -62,16 +63,28 @@ export function writeVersionCache(cache: VersionCache): void {
   }
 }
 
+export function writeFreshVersionCache(channel: Channel, latest: string, nowMs = Date.now()): void {
+  const previous = readVersionCache(channel);
+  writeVersionCache({
+    latest_version: latest,
+    last_checked_at: new Date(nowMs).toISOString(),
+    dismissed_version: previous?.latest_version === latest && previous.dismissed_version === latest
+      ? latest : undefined,
+    tag: channel,
+  });
+}
+
 function parseStable(v: string): [number, number, number] | null {
   const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(v.trim());
   if (!m) return null;
   return [Number(m[1]), Number(m[2]), Number(m[3])];
 }
 
-function parsePreview(v: string): [number, number, number, number] | null {
-  const m = /^(\d+)\.(\d+)\.(\d+)-preview\.(\d+)$/.exec(v.trim());
+/** `X.Y.Z-preview.<date>` or `X.Y.Z-preview.<date>.<attempt>`; a missing attempt sorts as 0. */
+function parsePreview(v: string): [number, number, number, number, number] | null {
+  const m = /^(\d+)\.(\d+)\.(\d+)-preview\.(\d+)(?:\.(\d+))?$/.exec(v.trim());
   if (!m) return null;
-  return [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  return [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5] ?? 0)];
 }
 
 function gt(a: number[], b: number[]): boolean {
@@ -91,7 +104,7 @@ function gt(a: number[], b: number[]): boolean {
  *   so a stable release with a strictly higher base is offered (same base is
  *   content-lateral promotion and stays not-newer, mirroring the preview
  *   channel's O3 rule).
- * - preview channel: preview-vs-preview compares the trailing -preview.N; a
+ * - preview channel: preview-vs-preview compares the trailing -preview.N[.M]; a
  *   stable release with a strictly higher base counts as newer (O3), while a
  *   stable release with the same base as the current preview does not.
  */
@@ -139,7 +152,8 @@ export function interactiveGuardOk(): boolean {
  * the one-time star prompt has already run (first-run yield, O1).
  */
 export function shouldConsider(): { channel: Channel; current: string } | null {
-  if (detectInstall() === "source") return null;
+  const installer = detectInstall();
+  if (installer === "source" || installer === "standalone" || installer === "mise") return null;
   const current = currentVersion();
   if (current === "?" || isSourceBuildVersion(current)) return null;
   if (!interactiveGuardOk()) return null;
@@ -176,7 +190,7 @@ export function triggerBackgroundRefreshIfStale(channel: Channel, cache: Version
     const commandArgs = ["__refresh-version", channel];
     const args = selfLaunchArgv(commandArgs);
     if (args.length > commandArgs.length && (!args[0] || !existsSync(args[0]))) return;
-    const child = spawn(process.execPath, args, {
+    const child = probeSpawn(process.execPath, args, {
       detached: true,
       stdio: "ignore",
       windowsHide: true,
@@ -195,14 +209,7 @@ export function triggerBackgroundRefreshIfStale(channel: Channel, cache: Version
  */
 export async function refreshVersionCache(channel: Channel): Promise<void> {
   const latest = latestVersion(channel);
-  if (!latest) return; // do not dirty the cache or advance the timestamp
-  const prev = readVersionCache(channel);
-  writeVersionCache({
-    latest_version: latest,
-    last_checked_at: new Date().toISOString(),
-    dismissed_version: prev?.dismissed_version,
-    tag: channel,
-  });
+  if (latest) writeFreshVersionCache(channel, latest);
 }
 
 /** Persist a dismissal so this exact version stops prompting. */
@@ -241,7 +248,6 @@ export async function maybeShowUpdatePrompt(): Promise<void> {
     const { channel, current } = eligible;
 
     const cache = readVersionCache(channel);
-    triggerBackgroundRefreshIfStale(channel, cache);
 
     const latest = getUpgradeVersionForPopup(cache, current, channel);
     if (!latest) return;

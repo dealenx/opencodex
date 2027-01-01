@@ -15,8 +15,12 @@ import {
   readPromptLayers,
 } from "../../src/codex/prompt-layers";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { OCX_SECTION_MARKER } from "../../src/codex/injected-marker";
 
-const MARKER = "# Auto-injected by opencodex";
+// Prompt layers deliberately keep the BARE ownership marker: 'ocx restore' is not their undo,
+// so the recovery hint that routing keys carry (#5261) does not belong here. Derived from the
+// constant rather than restated, so the two scopes cannot drift apart silently.
+const MARKER = OCX_SECTION_MARKER;
 const roots: string[] = [];
 
 function fixture(config: string | null, store?: string | null): { configPath: string; storePath: string } {
@@ -49,12 +53,19 @@ describe("toggles", () => {
   });
 
   test("an absent key reads as unknown, never as false", () => {
-    // The upstream surface is months old and still moving: absence must not be
-    // reported as an explicit off.
     const snap = readPromptLayers(fixture("model = \"gpt-5\"\n"));
     const apps = snap.toggles.find(t => t.id === "apps")!;
     expect(apps.userFileValue).toBeNull();
     expect(apps.defaultedUserValue).toBe(true);
+  });
+
+  test("commented toggles in a CRLF file read like the LF file", () => {
+    const config = "include_apps_instructions = false # off\n\n[skills] # local\ninclude_instructions = false # off\n";
+    for (const content of [config, config.replaceAll("\n", "\r\n")]) {
+      const snap = readPromptLayers(fixture(content));
+      expect(snap.toggles.find(t => t.id === "apps")!.userFileValue).toBe(false);
+      expect(snap.toggles.find(t => t.id === "skills")!.userFileValue).toBe(false);
+    }
   });
 
   test("an explicit false is read from the root scope", () => {
@@ -110,7 +121,6 @@ describe("ownership", () => {
   });
 
   test("a marker two lines up does not confer ownership", () => {
-    // Adjacency is immediate, matching injected-marker.ts.
     const own = inspectOwnership(`${MARKER}\n\ndeveloper_instructions = "x"\n`);
     expect(own.state).toBe("external");
   });
@@ -220,13 +230,32 @@ describe("reads never write", () => {
 
 describe("model_instructions_file", () => {
   test("surfaces as a read-only warning when present", () => {
-    // 002 §3: this key REPLACES the base prompt. We report it, never write it.
     const snap = readPromptLayers(fixture('model_instructions_file = "~/.codex/x.md"\n'));
     expect(snap.modelInstructionsFile).toBe("~/.codex/x.md");
   });
 
   test("is null when absent", () => {
     expect(readPromptLayers(fixture("model = \"x\"\n")).modelInstructionsFile).toBeNull();
+  });
+
+  test("fallback decodes every TOML basic-string escape when another integer defeats Bun", () => {
+    const literal = String.raw`"\b\t\n\f\r\"\\\u0041\U0001F680"`;
+    const config = `model_context_window = 9223372036854775807\nmodel_instructions_file = ${literal}\n`;
+    expect(readPromptLayers(fixture(config)).modelInstructionsFile).toBe("\b\t\n\f\r\"\\A🚀");
+  });
+
+  test("fallback refuses malformed escapes and invalid Unicode scalars", () => {
+    for (const literal of [
+      String.raw`"bad\q"`,
+      String.raw`"bad\u12"`,
+      String.raw`"bad\uD800"`,
+      String.raw`"bad\U00110000"`,
+    ]) {
+      const config = `model_context_window = 9223372036854775807\nmodel_instructions_file = ${literal}\n`;
+      const snap = readPromptLayers(fixture(config));
+      expect(snap.modelInstructionsFile).toBe("<unreadable model_instructions_file>");
+      expect(snap.baseSelection).toEqual({ kind: "external", path: "<unreadable model_instructions_file>" });
+    }
   });
 });
 

@@ -8,7 +8,7 @@ export type ProviderDiscoverySummary =
       httpStatus?: never;
     };
 
-export type ProviderEntitlementSummary =
+type ProviderEntitlementSummary =
   | { status: "unavailable" }
   | { status: "fresh" }
   | { status: "unconfirmed-empty" }
@@ -30,20 +30,14 @@ export interface ConfiguredProviderSummary {
   modelContextWindows?: Record<string, number>;
   discovery?: ProviderDiscoverySummary;
   entitlement?: ProviderEntitlementSummary;
+  /** Present only for providers whose Fast lane is opt-in (Anthropic fast mode). */
+  fastOptIn?: { enabled: boolean };
 }
 
 export interface ProviderModelGroup<Row> {
   provider: string;
   rows: Row[];
   native: boolean;
-  /**
-   * The provider itself is the Codex-login native passthrough, independent of what its rows
-   * currently look like.
-   *
-   * `native` above answers "is every row native", which flips to false the moment a user adds
-   * one custom model. Card identity — the native badge, the native hint, the sort — has to
-   * survive that, so it keys off this instead.
-   */
   nativeProviderGroup: boolean;
   liveModels: boolean;
   configuredModels: string[];

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { bindStoredCodexPoolRoutingForTests } from "../helpers/codex-pool-routing";
 import { mkdtempSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +26,7 @@ beforeEach(async () => {
   home = mkdtempSync(join(tmpdir(), "ocx-quota-401-"));
   process.env.OPENCODEX_HOME = home;
   originalFetch = globalThis.fetch;
+  bindStoredCodexPoolRoutingForTests();
   const { resetQuotaRecoveryForTests } = await import("../../src/codex/quota-401-recovery");
   resetQuotaRecoveryForTests();
 });
@@ -38,11 +40,11 @@ afterEach(async () => {
   resetQuotaRecoveryForTests();
 });
 
-async function seedAccount(id: string): Promise<number> {
+async function seedAccount(id: string, refreshToken = "grant"): Promise<number> {
   const { readCodexAccountRecord, saveCodexAccountCredential } = await import("../../src/codex/account-store");
   saveCodexAccountCredential(id, {
     accessToken: REJECTED,
-    refreshToken: "grant",
+    refreshToken,
     expiresAt: Date.now() + 3600_000,
     chatgptAccountId: "acc",
   });
@@ -168,7 +170,7 @@ test("a revoked grant routes to terminal settlement, a slow one does not", async
   expect(quotaRecoveryTerminalFor("dead-grant", revokedGeneration)).toBe(true);
   expect(quotaRecoveryRecordForTests("dead-grant")).toMatchObject({ state: "spent", terminal: true });
 
-  const slowGeneration = await seedAccount("slow-grant");
+  const slowGeneration = await seedAccount("slow-grant", "another-grant");
   globalThis.fetch = (async () => { throw new Error("socket hang up"); }) as typeof fetch;
   const slowClaim = claimQuotaRecovery("slow-grant", slowGeneration);
   if (!slowClaim.granted) throw new Error("expected a claim");
@@ -212,7 +214,6 @@ test("a revoked grant stays needs-reauth across polls, through the real quota pa
 
   const second = await listCodexAuthAccounts(config, true);
   expect(second.find(row => row.id === "dead-grant")?.needsReauth).toBe(true);
-  // And the dead grant is not retried on every poll.
   expect(tokenCalls).toBe(1);
 });
 
@@ -228,12 +229,74 @@ test("a transient refresh failure does not quarantine the account", async () => 
   }) as typeof fetch;
 
   const rows = await listCodexAuthAccounts(loadConfig(), true);
-  // A network failure proves nothing about the grant.
   expect(rows.find(row => row.id === "slow-grant")?.needsReauth).toBe(false);
   // Nor may it leave a durable quarantine behind.
   const { isAccountNeedsReauth } = await import("../../src/codex/auth-api");
   expect(isAccountNeedsReauth("slow-grant")).toBe(false);
   expect(quotaRecoveryRecordForTests("slow-grant")).toMatchObject({ state: "backoff" });
+});
+
+test("same-grant aliases share one quota recovery budget after propagation", async () => {
+  const { listCodexAuthAccounts } = await import("../../src/codex/auth-api");
+  const { readCodexAccountRecord, saveCodexAccountCredential } = await import("../../src/codex/account-store");
+  const { loadConfig, saveConfig } = await import("../../src/config");
+  const { quotaRecoveryRecordForTests } = await import("../../src/codex/quota-401-recovery");
+
+  const expiresAt = Date.now() + 3600_000;
+  for (const id of ["alias-owner", "alias-later"]) {
+    saveCodexAccountCredential(id, {
+      accessToken: REJECTED,
+      refreshToken: "shared-grant",
+      expiresAt,
+      chatgptAccountId: "shared-account",
+    });
+  }
+  for (let index = 0; index < 3; index += 1) {
+    saveCodexAccountCredential(`queue-${index}`, {
+      accessToken: `queue-bearer-${index}`,
+      refreshToken: `queue-grant-${index}`,
+      expiresAt,
+      chatgptAccountId: `queue-account-${index}`,
+    });
+  }
+  const config = loadConfig();
+  saveConfig({
+    ...config,
+    // Four workers start the owner and three queued probes. The alias cannot begin until
+    // the owner's refresh has propagated, reproducing the interleaving that bypassed the
+    // old per-account-only fence.
+    codexAccounts: ["alias-owner", "queue-0", "queue-1", "queue-2", "alias-later"]
+      .map(id => ({ id, label: id })),
+  });
+
+  let finishOwnerRefresh!: () => void;
+  const ownerRefreshed = new Promise<void>(resolve => { finishOwnerRefresh = resolve; });
+  let tokenCalls = 0;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes("/oauth/token")) {
+      tokenCalls += 1;
+      return Response.json({ access_token: ROTATED, refresh_token: "rotated-grant", expires_in: 3600 });
+    }
+    if (!url.includes("/wham/usage")) return new Response("{}", { status: 401 });
+    const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
+    const bearer = headers.get("authorization");
+    if (bearer === `Bearer ${ROTATED}`) {
+      finishOwnerRefresh();
+      return new Response("{}", { status: 401 });
+    }
+    if (bearer === `Bearer ${REJECTED}`) {
+      return new Response("{}", { status: 401 });
+    }
+    await ownerRefreshed;
+    return Response.json({ plan_type: "plus", rate_limit: { primary_window: { used_percent: 1 } } });
+  }) as typeof fetch;
+
+  await listCodexAuthAccounts(loadConfig(), true);
+
+  expect(tokenCalls).toBe(1);
+  const aliasGeneration = readCodexAccountRecord("alias-later")!.generation;
+  expect(quotaRecoveryRecordForTests("alias-later")).toEqual({ state: "spent", lineage: aliasGeneration });
 });
 
 test("an already-aborted caller starts no refresh at all", async () => {
@@ -272,7 +335,6 @@ test("an already-aborted caller starts no refresh at all", async () => {
   expect(fetches).toBe(0);
   expect(rejected).toBe(reason);
   expect(failures).toBe(1);
-  // And the claim is not left held: it was released, not abandoned to its lease.
   expect(quotaRecoveryRecordForTests("pre-aborted")).toMatchObject({ state: "backoff" });
 });
 
@@ -292,7 +354,6 @@ test("structured terminal evidence on the FIRST 401 needs no refresh and is gene
 
   const rows = await listCodexAuthAccounts(loadConfig(), true);
   expect(rows.find(row => row.id === "structured-first")?.needsReauth).toBe(true);
-  // A body that says the grant is dead needs no refresh to prove it.
   expect(tokenCalls).toBe(0);
   expect(isAccountNeedsReauth("structured-first")).toBe(true);
 

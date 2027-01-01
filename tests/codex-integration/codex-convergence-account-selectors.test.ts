@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
+import { bindStoredCodexPoolRoutingForTests } from "../helpers/codex-pool-routing";
 import {
   chmodSync,
   existsSync,
@@ -19,6 +20,7 @@ import {
   NATIVE_OPENAI_MODELS,
   resetCatalogRuntimeStateForTests,
   syncCatalogModels,
+  upstreamNativeEntry,
 } from "../../src/codex/catalog";
 import {
   commitCodexCatalogCandidate,
@@ -37,9 +39,11 @@ import {
 import { getConfigPath, saveConfig } from "../../src/config";
 import { CODEX_FORWARD_BASE_URL } from "../../src/providers/openai-tiers";
 import type { OcxConfig } from "../../src/types";
+import { recordDiscoveredNativeModels, resetDiscoveredNativeModelsForTests } from "../../src/codex/catalog/discovered-natives";
 import { setBundledCatalogCacheForTests } from "../../src/codex/catalog/bundled";
 import { catalogEntryEfforts } from "../../src/codex/catalog/effort";
 import {
+  loadPersistedCodexRuntime,
   resetCodexRuntimeResolveCacheForTests,
   setCodexRuntimeResolveCacheForTests,
 } from "../../src/codex/runtime";
@@ -66,6 +70,7 @@ let previousOpencodexHome: string | undefined;
 let previousCodexCliPath: string | undefined;
 let previousFetch: typeof fetch;
 let modelRostersByChatgptAccount: Map<string, readonly string[]>;
+let modelAccessProgramsByChatgptAccount: Map<string, ReadonlyMap<string, unknown>>;
 
 const GPT56_NATIVE_MODELS = ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"] as const;
 
@@ -140,13 +145,13 @@ function generatedRoutedEntry(slug: string, marker?: string): RawEntry {
 }
 
 function nativeMetadataEntry(
-  slug: "gpt-5.5" | "gpt-5.4",
+  slug: "gpt-5.5" | "gpt-5.6-luna",
   baseInstructions: string,
   priority: number,
 ): RawEntry {
   return {
     slug,
-    display_name: slug === "gpt-5.5" ? "GPT-5.5 Live" : "GPT-5.4 Live",
+    display_name: slug === "gpt-5.5" ? "GPT-5.5 Live" : "GPT-5.6-Luna Live",
     description: `${slug} installed metadata`,
     priority,
     visibility: "list",
@@ -201,7 +206,7 @@ function writeAutoReviewModel(value?: string): void {
 
 function autoReviewSeed(routeOverride: string | null = "stale-override"): RawEntry[] {
   return [
-    { ...nativeEntry(), slug: "gpt-5.4", auto_review_model_override: "native-upstream" },
+    { ...nativeEntry(), slug: "gpt-5.5", auto_review_model_override: "native-upstream" },
     {
       ...generatedRoutedEntry("static/deepseek-v4-flash"),
       auto_review_model_override: routeOverride,
@@ -233,7 +238,8 @@ function seedObservedRuntimeSupport(efforts = ["low", "medium", "high", "xhigh"]
   });
 }
 
-function createCodexRuntimeFixture(efforts = ["low", "medium", "high", "xhigh"]): string {
+function createCodexRuntimeFixture(version = "0.145.0"): string {
+  const efforts = ["low", "medium", "high", "xhigh"];
   const scriptPath = join(root, "codex-runtime-fixture.js");
   const bundled = JSON.stringify({
     models: [{
@@ -244,7 +250,7 @@ function createCodexRuntimeFixture(efforts = ["low", "medium", "high", "xhigh"])
   });
   writeFileSync(scriptPath, [
     'if (process.argv.includes("--version")) {',
-    '  console.log("codex-cli 0.145.0");',
+    `  console.log("codex-cli ${version}");`,
     '} else {',
     `  process.stdout.write(${JSON.stringify(bundled)});`,
     '}',
@@ -262,8 +268,8 @@ function createCodexRuntimeFixture(efforts = ["low", "medium", "high", "xhigh"])
   return commandPath;
 }
 
-function primeCodexRuntimeFixture(): void {
-  process.env.CODEX_CLI_PATH = createCodexRuntimeFixture();
+function primeCodexRuntimeFixture(version?: string): void {
+  process.env.CODEX_CLI_PATH = createCodexRuntimeFixture(version);
   resetCatalogRuntimeStateForTests();
   resetCodexRuntimeResolveCacheForTests();
   resetCodexModelEntitlementCacheForTests();
@@ -305,15 +311,17 @@ beforeEach(() => {
   mkdirSync(opencodexHome);
   process.env.CODEX_HOME = codexHome;
   process.env.OPENCODEX_HOME = opencodexHome;
+  bindStoredCodexPoolRoutingForTests();
   previousFetch = globalThis.fetch;
   modelRostersByChatgptAccount = new Map();
+  modelAccessProgramsByChatgptAccount = new Map();
   writeFileSync(join(codexHome, "auth.json"), JSON.stringify({
     tokens: { access_token: "main-token", account_id: "main-chatgpt-account" },
   }));
   saveCodexAccountCredential("side-account-id", {
     accessToken: "side-token",
     refreshToken: "side-refresh",
-    expiresAt: Date.now() + 5 * 60_000,
+    expiresAt: Date.now() + 60 * 60_000,
     chatgptAccountId: "side-chatgpt-account",
   });
   globalThis.fetch = (async (input, init) => {
@@ -325,6 +333,9 @@ beforeEach(() => {
           slug,
           supported_in_api: true,
           visibility: "list",
+          ...(modelAccessProgramsByChatgptAccount.get(accountId)?.has(slug)
+            ? { available_access_programs: modelAccessProgramsByChatgptAccount.get(accountId)!.get(slug) }
+            : {}),
         })),
       });
     }
@@ -333,6 +344,25 @@ beforeEach(() => {
   resetCatalogRuntimeStateForTests();
   resetCodexRuntimeResolveCacheForTests();
   resetCodexModelEntitlementCacheForTests();
+});
+
+test.each(["convergence", "retained"] as const)("%s writes account-specific access programs into the serialized catalog", async writer => {
+  primeCodexRuntimeFixture();
+  writeCatalog([nativeEntry()]);
+  grantGpt56NativeModels("main-chatgpt-account", "side-chatgpt-account");
+  const mainPrograms = { cyber: ["standard", "daybreak_blue"] };
+  const sidePrograms = { cyber: ["standard"] };
+  modelAccessProgramsByChatgptAccount.set("main-chatgpt-account", new Map([["gpt-5.6-sol", mainPrograms]]));
+  modelAccessProgramsByChatgptAccount.set("side-chatgpt-account", new Map([["gpt-5.6-sol", sidePrograms]]));
+  const next = config(true);
+  const catalog = writer === "convergence"
+    ? await convergeCatalog(next)
+    : (await syncCatalogModels(next), JSON.parse(readFileSync(catalogPath, "utf8")) as RawCatalog);
+  const rows = catalog.models ?? [];
+  expect(rows.find(row => row.slug === "gpt-5.6-sol")?.available_access_programs).toEqual(mainPrograms);
+  expect(rows.find(row => row.slug === "desktop/gpt-5.6-sol")?.available_access_programs).toEqual(mainPrograms);
+  expect(rows.find(row => row.slug === "team/gpt-5.6-sol")?.available_access_programs).toEqual(sidePrograms);
+  expect(JSON.parse(readFileSync(catalogPath, "utf8")).models).toEqual(rows);
 });
 
 afterEach(() => {
@@ -402,7 +432,7 @@ test("convergence preserves one configured soft budget on bare and account-nativ
   for (const slug of ["gpt-5.6-sol", "desktop/gpt-5.6-sol", "team/gpt-5.6-sol"]) {
     expect(models.find(entry => entry.slug === slug)).toMatchObject({
       context_window: 272_000,
-      max_context_window: 272_000,
+      max_context_window: 872_000,
       auto_compact_token_limit: 120_000,
     });
   }
@@ -472,7 +502,7 @@ test("convergence projects the observed Daybreak row onto its selector and one b
     visibility: "list",
     opencodex_catalog_kind: CODEX_ACCOUNT_BOUND_CATALOG_KIND,
     context_window: 272_000,
-    max_context_window: 272_000,
+    max_context_window: 872_000,
     auto_compact_token_limit: 244_800,
     comp_hash: "3000",
     tool_mode: "code_mode_only",
@@ -497,7 +527,7 @@ test("Direct convergence does not borrow a Pool-only Daybreak grant for the bare
   saveCodexAccountCredential("side-account-id", {
     accessToken: "side-token",
     refreshToken: "side-refresh",
-    expiresAt: Date.now() + 5 * 60_000,
+    expiresAt: Date.now() + 60 * 60_000,
     chatgptAccountId: "side-chatgpt-account",
   });
 
@@ -669,13 +699,19 @@ test("retained sync removes a deleted pre-marker custom row while discovery is d
 
 test("retained and convergence writers resolve, clear, reject, and recover auto-review selectors", async () => {
   primeCodexRuntimeFixture();
+  const observedRuntime = loadPersistedCodexRuntime();
+  expect(observedRuntime?.command === process.env.CODEX_CLI_PATH).toBe(true);
+  expect(observedRuntime?.selectedVersion).toBe("0.145.0");
 
   for (const writer of ["retained", "convergence"] as const) {
     const write = async (nextConfig: OcxConfig): Promise<RawCatalog> => {
+      saveConfig(nextConfig);
       if (writer === "retained") {
         const result = await syncCatalogModels(nextConfig);
         expect(result.catalogWritten).toBe(true);
       } else {
+        // Selector behavior needs the observed persisted runtime, not an incidental 15s process memo.
+        resetCodexRuntimeResolveCacheForTests();
         const disposition = await convergeCatalogDisposition(nextConfig);
         expect(disposition).toMatchObject({ status: "committed" });
       }
@@ -693,7 +729,7 @@ test("retained and convergence writers resolve, clear, reject, and recover auto-
     writeAutoReviewModel();
     writeCatalog(autoReviewSeed());
     catalog = await write(autoReviewConfig(["deepseek-v4-flash"]));
-    expect(catalog.models?.find(entry => entry.slug === "gpt-5.4"))
+    expect(catalog.models?.find(entry => entry.slug === "gpt-5.5"))
       .toHaveProperty("auto_review_model_override", "native-upstream");
     expect(catalog.models?.find(entry => entry.slug === "static/deepseek-v4-flash"))
       .toHaveProperty("auto_review_model_override", null);
@@ -713,8 +749,6 @@ test("retained and convergence writers resolve, clear, reject, and recover auto-
     expect(catalog.models?.find(entry => entry.slug === "static/deepseek-v4-flash"))
       .toHaveProperty("auto_review_model_override", null);
 
-    // Removing the configured model from the provider makes the target unresolved; recovery
-    // must stamp it again once the model is advertised by the next catalog.
     writeAutoReviewModel("static/deepseek-v4-flash");
     writeCatalog(autoReviewSeed());
     const removedWarning = spyOn(console, "warn").mockImplementation(() => {});
@@ -732,6 +766,65 @@ test("retained and convergence writers resolve, clear, reject, and recover auto-
     writeCatalog(autoReviewSeed(null));
     catalog = await write(autoReviewConfig(["deepseek-v4-flash"]));
     expect(catalog.models?.find(entry => entry.slug === "static/deepseek-v4-flash"))
+      .toHaveProperty("auto_review_model_override", "static/deepseek-v4-flash");
+  }
+});
+
+test("provider-scoped auto-review overrides win on routed rows in both writers", async () => {
+  primeCodexRuntimeFixture();
+
+  for (const writer of ["retained", "convergence"] as const) {
+    const write = async (nextConfig: OcxConfig): Promise<RawCatalog> => {
+      if (writer === "retained") {
+        const result = await syncCatalogModels(nextConfig);
+        expect(result.catalogWritten).toBe(true);
+      } else {
+        const disposition = await convergeCatalogDisposition(nextConfig);
+        expect(disposition).toMatchObject({ status: "committed" });
+      }
+      return JSON.parse(readFileSync(catalogPath, "utf8")) as RawCatalog;
+    };
+
+    const nextConfig = autoReviewConfig(["deepseek-v4-flash", "glm-5.2"]);
+    nextConfig.providers.static!.autoReviewModel = "deepseek-v4-flash";
+    nextConfig.providers.static!.autoReviewModelOverrides = {
+      "glm-5.2": "gpt-5.5",
+    };
+
+    writeAutoReviewModel("gpt-5.5");
+    writeCatalog([
+      { ...nativeEntry(), slug: "gpt-5.5", auto_review_model_override: "static/deepseek-v4-flash" },
+      generatedRoutedEntry("static/deepseek-v4-flash"),
+      generatedRoutedEntry("static/glm-5.2"),
+    ]);
+    let catalog = await write(nextConfig);
+    expect(catalog.models?.find(entry => entry.slug === "static/deepseek-v4-flash"))
+      .toHaveProperty("auto_review_model_override", "static/deepseek-v4-flash");
+    expect(catalog.models?.find(entry => entry.slug === "static/glm-5.2"))
+      .toHaveProperty("auto_review_model_override", "gpt-5.5");
+    expect(catalog.models?.find(entry => entry.slug === "gpt-5.5"))
+      .toHaveProperty("auto_review_model_override", "gpt-5.5");
+
+    // Removing the provider-scoped fields restores root fallback: routed rows get the
+    // root selector again instead of a stale provider stamp.
+    delete nextConfig.providers.static!.autoReviewModel;
+    delete nextConfig.providers.static!.autoReviewModelOverrides;
+    catalog = await write(nextConfig);
+    expect(catalog.models?.find(entry => entry.slug === "static/deepseek-v4-flash"))
+      .toHaveProperty("auto_review_model_override", "gpt-5.5");
+    expect(catalog.models?.find(entry => entry.slug === "static/glm-5.2"))
+      .toHaveProperty("auto_review_model_override", "gpt-5.5");
+    writeAutoReviewModel(undefined);
+    catalog = await write(nextConfig);
+    expect(catalog.models?.find(entry => entry.slug === "gpt-5.5"))
+      .toHaveProperty("auto_review_model_override", "static/deepseek-v4-flash");
+    expect(catalog.models?.find(entry => entry.slug === "static/glm-5.2"))
+      .toHaveProperty("auto_review_model_override", null);
+    nextConfig.providers.static!.autoReviewModel = "deepseek-v4-flash";
+    catalog = await write(nextConfig);
+    nextConfig.providers.static!.modelDisplayNames = { "glm-5.2": "Updated label" };
+    catalog = await write(nextConfig);
+    expect(catalog.models?.find(entry => entry.slug === "gpt-5.5"))
       .toHaveProperty("auto_review_model_override", "static/deepseek-v4-flash");
   }
 });
@@ -913,7 +1006,68 @@ test("disabled-provider selections cannot delete a foreign row in either writer"
   expect(readFileSync(catalogPath, "utf8")).toBe(convergenceBytes);
 });
 
-test("convergence clamps native, routed, and account rows to observed runtime support", async () => {
+test.each(["convergence", "retained"] as const)("%s restores Persistent from discovery when the CLI bundle predates a discovered native model", async writer => {
+  primeCodexRuntimeFixture("0.177.1");
+  const slug = "gpt-6.4-astra-preview";
+  const astra = { ...nativeEntry(), slug, display_name: "GPT-6.4 Astra Preview", supported_in_api: true,
+    default_reasoning_level: "medium", model_messages: { instructions_template: "Fixture", persistent_turn_budget: { budget_seconds: 60 } },
+    supported_reasoning_levels: [{ effort: "medium", description: "Medium" }, { effort: "persistent", description: "Persistent" }] };
+  try {
+    recordDiscoveredNativeModels([astra], "0.177.1");
+    writeCatalog([nativeEntry(), { ...astra, model_messages: nativeEntry().model_messages,
+      supported_reasoning_levels: astra.supported_reasoning_levels.slice(0, 1) }]);
+    const next = config(false);
+    if (writer === "convergence") await convergeCatalog(next);
+    else expect((await syncCatalogModels(next)).skippedReason).toBeUndefined();
+    const rows = (JSON.parse(readFileSync(catalogPath, "utf8")) as RawCatalog).models;
+    const written = rows?.find(row => row.slug === slug);
+    expect(written?.supported_reasoning_levels).toContainEqual(astra.supported_reasoning_levels[1]);
+    expect(written?.model_messages).toMatchObject({ persistent_turn_budget: { budget_seconds: 60 } });
+  } finally {
+    resetDiscoveredNativeModelsForTests();
+  }
+});
+
+test.each(["convergence", "retained"] as const)("%s repairs a previously clamped native Astra row on Codex 0.177.1 even when the CLI bundle predates Astra", async writer => {
+  primeCodexRuntimeFixture("0.177.1");
+  const astra = upstreamNativeEntry("gpt-6.3-astra")!;
+  const clamped = {
+    ...structuredClone(astra),
+    default_reasoning_level: "high",
+    supported_reasoning_levels: (astra.supported_reasoning_levels as Array<{ effort: string }>).filter(level => level.effort !== "persistent"),
+  };
+  writeCatalog([nativeEntry(), clamped]);
+  const next = config(false);
+  if (writer === "convergence") await convergeCatalog(next);
+  else expect((await syncCatalogModels(next)).skippedReason).toBeUndefined();
+  const rows = (JSON.parse(readFileSync(catalogPath, "utf8")) as RawCatalog).models;
+  const written = rows?.find(row => row.slug === "gpt-6.3-astra");
+  expect(written?.supported_reasoning_levels).toEqual(astra.supported_reasoning_levels);
+  expect(written?.default_reasoning_level).toBe("high");
+  expect(written?.model_messages).toEqual(astra.model_messages);
+});
+
+test.each(["convergence", "retained"] as const)("%s preserves explicitly configured routed Persistent across syncs", async writer => {
+  primeCodexRuntimeFixture("0.177.1");
+  writeCatalog([nativeEntry()]);
+  const next = config(false);
+  next.providers.static = {
+    adapter: "openai-chat", baseUrl: "https://static.example.test/v1", liveModels: false,
+    models: ["gpt-6.3-astra"], modelReasoningEfforts: { "gpt-6.3-astra": ["low", "high", "persistent"] },
+  };
+  const sync = async () => {
+    if (writer === "convergence") await convergeCatalog(next);
+    else expect((await syncCatalogModels(next)).skippedReason).toBeUndefined();
+    return (JSON.parse(readFileSync(catalogPath, "utf8")) as RawCatalog).models?.find(row => row.slug === "static/gpt-6.3-astra");
+  };
+  const first = await sync();
+  expect(first).toBeDefined();
+  expect(catalogEntryEfforts(first!)).toContain("persistent");
+  expect(Object.keys(first!.model_messages as object).sort()).toEqual(["persistent_instructions", "persistent_turn_budget"]);
+  expect(await sync()).toEqual(first);
+});
+
+test("convergence clamps clampable rungs but keeps exempt max/ultra on native, routed, and account rows", async () => {
   grantGpt56NativeModels("main-chatgpt-account", "side-chatgpt-account");
   seedObservedRuntimeSupport();
   writeCatalog([nativeEntry()]);
@@ -931,6 +1085,7 @@ test("convergence clamps native, routed, and account rows to observed runtime su
 
   const catalog = await convergeCatalog(nextConfig);
   const models = catalog.models ?? [];
+  const observed = ["low", "medium", "high", "xhigh"];
   for (const slug of [
     "gpt-5.6-sol",
     "static/reasoning-model",
@@ -940,8 +1095,11 @@ test("convergence clamps native, routed, and account rows to observed runtime su
     const entry = models.find(model => model.slug === slug);
     const efforts = (entry?.supported_reasoning_levels ?? []) as Array<{ effort?: string }>;
     expect(entry).toBeDefined();
-    expect(efforts.map(level => level.effort)).not.toContain("max");
-    expect(efforts.map(level => level.effort)).not.toContain("ultra");
+    // Every surviving rung is either observed or one of the exempt top tiers; the exemption
+    // preserves the max/ultra a row already advertises but never adds new rungs.
+    for (const level of efforts) {
+      expect(observed.includes(level.effort!) || level.effort === "max" || level.effort === "ultra").toBe(true);
+    }
     if (typeof entry?.default_reasoning_level === "string") {
       expect(efforts.some(level => level.effort === entry.default_reasoning_level)).toBe(true);
     }
@@ -949,6 +1107,12 @@ test("convergence clamps native, routed, and account rows to observed runtime su
   const cache = JSON.parse(readFileSync(join(codexHome, "models_cache.json"), "utf8")) as {
     models?: RawEntry[];
   };
+  // The routed row advertises the full ladder with an ultra default: both exempt rungs and
+  // the default survive verbatim, which is the observable proof the exemption ran.
+  const routed = models.find(model => model.slug === "static/reasoning-model");
+  expect((routed?.supported_reasoning_levels ?? []).map(level => (level as { effort?: string }).effort))
+    .toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+  expect(routed?.default_reasoning_level).toBe("ultra");
   expect(cache.models).toEqual(models);
 });
 
@@ -984,19 +1148,19 @@ test("generated account rows silently win freshly gathered provider collisions",
 
 test("qualified rows retain the matching installed metadata for each native model", async () => {
   const gpt55Instructions = "Installed instructions unique to GPT-5.5.";
-  const gpt54Instructions = "Installed instructions unique to GPT-5.4.";
+  const lunaInstructions = "Installed instructions unique to GPT-5.6-Luna.";
   writeCatalog([
     nativeMetadataEntry("gpt-5.5", gpt55Instructions, 3),
-    nativeMetadataEntry("gpt-5.4", gpt54Instructions, 4),
+    nativeMetadataEntry("gpt-5.6-luna", lunaInstructions, 4),
   ]);
 
   const catalog = await convergeCatalog(config(true));
   const models = catalog.models ?? [];
 
   expect(models.find(entry => entry.slug === "gpt-5.5")?.base_instructions).toBe(gpt55Instructions);
-  expect(models.find(entry => entry.slug === "gpt-5.4")?.base_instructions).toBe(gpt54Instructions);
+  expect(models.find(entry => entry.slug === "gpt-5.6-luna")?.base_instructions).toBe(lunaInstructions);
   expect(models.find(entry => entry.slug === "team/gpt-5.5")?.base_instructions).toBe(gpt55Instructions);
-  expect(models.find(entry => entry.slug === "team/gpt-5.4")?.base_instructions).toBe(gpt54Instructions);
+  expect(models.find(entry => entry.slug === "team/gpt-5.6-luna")?.base_instructions).toBe(lunaInstructions);
 });
 
 test("a missing supported native is backfilled and restored when the picker is disabled", async () => {

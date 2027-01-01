@@ -1,159 +1,93 @@
-import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import type { CatalogModel } from "../codex/catalog";
-import { catalogModelSlug, invalidateCodexModelsCache, nativeContextLimits, nativeModelRows, uniqueCatalogModelsForPublicList } from "../codex/catalog";
-import {
-  DEFAULT_SUBAGENT_MODELS,
-  codexAutoStartEnabled,
-  hasOwnProvider,
-  isValidProviderName,
-  multiAgentGuidanceEnabled,
-  providerBaseUrlConfigError,
-  providerHeadersConfigError,
-  saveConfigPreservingClaudeCode,
-} from "../config";
-import {
-  clearLoginState,
-  getLoginStatus,
-  isPublicOAuthProvider,
-  listOAuthProviders,
-  startLoginFlow,
-  submitManualLoginCode,
-  upsertOAuthProvider,
-} from "../oauth";
-import { OAuthMutationBusyError, removeCredential } from "../oauth/store";
-import { providerDestinationResolvedError } from "../lib/destination-policy";
-import { enrichProviderFromCatalog, listKeyLoginProviders } from "../oauth/key-providers";
-import { deriveProviderPresets } from "../providers/derive";
-import { providerCodexAccountMode } from "../providers/registry";
-import { routedSlug, slugEquals } from "../providers/slug-codec";
-import { clearProviderQuotaCache, fetchProviderQuotaReports } from "../providers/quota";
-import { isCanonicalOpenAiForwardProvider, OPENAI_CODEX_PROVIDER_ID } from "../providers/openai-tiers";
-import { clearThreadAccountMap } from "../codex/routing";
-import { primeCodexPoolQuotas } from "../codex/auth-api";
-import { DEFAULT_PROVIDER_CONTEXT_CAP, globalContextCapValue, providerContextCap, providerContextCaps, setAllProviderContextCaps, setGlobalContextCapValue, setProviderContextCap } from "../providers/context-cap";
-import { resolveCodexHomeDir } from "../codex/home";
-import { readUsageEntries } from "../usage/log";
-import { getUsageDebugLogEntries } from "../usage/debug";
-import { parseRange, parseUsageSurface, summarizeUsage } from "../usage/summary";
-import { stripCodexRuntimeProviderFields } from "../codex/auth-context";
-import { getProviderRegistryEntry } from "../providers/registry";
-import { getDebugLogEntries } from "../lib/debug-log-buffer";
-import { getInjectionDebugLogEntries } from "../lib/injection-debug-log";
-import {
-  clearDebugSettings,
-  clearDebugSetting,
-  getDebugSettings,
-  setDebugSettings,
-  type DebugFlag,
-} from "../lib/debug-settings";
-import type { OcxClaudeCodeConfig, OcxClaudeDesktopProfile, OcxConfig, OcxCustomModel, OcxProviderConfig } from "../types";
-import type { DesktopProfileModel } from "../claude/desktop-profile";
+import { assertConfigWriteAllowed, withConfigRefusalBoundary } from "./management/config-refusal-boundary";
+import { captureClientRefreshAfterSave } from "../codex/catalog-auto-refresh";
+import { nativeContextLimits } from "../codex/catalog";
+import { OAuthMutationBusyError } from "../oauth/store";
+import type { OcxConfig } from "../types";
 import { drainAndShutdown } from "./lifecycle";
-import { filterRequestLogs, getRequestLogEntries, type RequestLogEntry } from "./request-log";
-import { estimateComboCost, estimateRequestCost, normalizeCostTokens, tokensPerSecond } from "../usage/cost";
-import type { PersistedUsageAttempt } from "../usage/log";
-import { isAllowedManagementOrigin, jsonResponse, providerManagementConfigError, publicProviderBaseUrl, safeConfigDTO } from "./auth-cors";
-import { applySystemEnvToggle } from "./system-env";
+import { acquireExplicitShutdownIntent, noteExplicitShutdownRequested } from "./management/system-restart";
+import { inheritTrustedHubManagementRequest, isAllowedManagementOrigin, jsonResponse } from "./auth-cors";
 
-import type { ManagementApiDeps } from "./management/context";
-import { handleConfigRoutes } from "./management/config-routes";
-import { handleLogsUsageRoutes } from "./management/logs-usage-routes";
-import { handleStorageLogGuardRoutes } from "./management/storage-log-guard-routes";
-import { handleRequestHistoryRoutes } from "./management/request-history-routes";
-import { handleRoutingAnalyticsRoutes } from "./management/routing-analytics-routes";
-import { handleProviderRoutes } from "./management/provider-routes";
-import { handleModelRoutes } from "./management/model-routes";
-import { handleAgentSettingsRoutes } from "./management/agent-settings-routes";
-import { handleOauthAccountRoutes } from "./management/oauth-account-routes";
-import { handleComboRoutes } from "./management/combo-routes";
-import { handleSystemRoutes } from "./management/system-routes";
-import { handleSidebarRoutes } from "./management/sidebar-routes";
-import { handleCodexPromptRoutes } from "./management/codex-prompt-routes";
-import { handleIntegrationRoutes } from "./management/integration-routes";
-import { handleNativeIntegrationRoutes } from "./management/native-integration-routes";
-import { handleCursorIntegrationRoutes } from "./management/cursor-integration-routes";
-import type { ManagementContext } from "./management/context";
+import type { ManagementApiDeps, ManagementContext, ManagementRequestIngress } from "./management/context";
 import type { ManagementPrincipal, ManagementSessionControl } from "./management-auth";
 export type { ManagementApiDeps } from "./management/context";
-import { fetchAllModels } from "./management/shared";
-import { CatalogGatherBusyError } from "../codex/catalog/provider-fetch";
+import { fetchAllModels } from "./management/model-discovery";
+import { CatalogGatherBusyError } from "../codex/catalog/routed-gather";
 import type { CatalogDisposition, ConvergeCodex } from "../codex/convergence-types";
 import { normalizeCatalogDisposition } from "../codex/catalog-refresh-status";
 import { managementBodyTooLargeResponse } from "./management/body";
-import { handleSessionRoutes } from "./management/session-routes";
-import { handleOpenRouterBalanceRoutes } from "./management/openrouter-balance-routes";
+import { SESSION_REMEMBER_PATH } from "./management/session-routes";
+import { siblingRefusesManagementRequest } from "./management/sibling-guard";
+import { siblingOfLivePort, siblingSkipMessage } from "../codex/sibling-start";
+import { packageVersion } from "../lib/package-version";
+import { isLocalAccountSwitchPath } from "../lib/local-account-switch-capability";
+import { readVerifiedAccountSwitchBody } from "./local-account-switch-auth";
+import { ConfigWritePublishedError } from "../config/persist-unlocked";
+import { notifyLiveConfigObservers } from "../lib/state-store-registrations";
+import { adoptPublishedWrite } from "../config/live-reconcile";
 
-// installed npm version instead of a stale hardcode.
-export const VERSION = (() => {
-  try {
-    return JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version as string;
-  } catch {
-    return "0.0.0";
-  }
-})();
+const MANAGEMENT_VERSION_FALLBACK = "0.0.0";
+export const VERSION = packageVersion(MANAGEMENT_VERSION_FALLBACK);
+
+const CONFIG_BOOKKEEPING_WARNING = "config_bookkeeping_failed" as const;
+
+function publishedConfigWriteResponse(req: Request, config: OcxConfig, error: ConfigWritePublishedError): Response {
+  adoptPublishedWrite(config, error);
+  notifyLiveConfigObservers(config);
+  return jsonResponse({
+    ok: false,
+    success: false,
+    published: true,
+    error: "Configuration was published, but post-publication bookkeeping failed",
+    warning: CONFIG_BOOKKEEPING_WARNING,
+    bookkeepingError: { code: CONFIG_BOOKKEEPING_WARNING },
+  }, 500, req, config);
+}
 
 const managementConvergenceBindings = new WeakMap<object, Readonly<{
   factory: (config: Readonly<OcxConfig>) => ConvergeCodex;
   converge: ConvergeCodex;
 }>>();
 
-/**
- * Namespace match for management route prefixes: exact hit or a child path, never a
- * prefix collision (`/api/labfoo` must not match `/api/lab`).
- */
-function pathInManagementNamespace(pathname: string, prefix: string, includeChildren = true): boolean {
-  return pathname === prefix || (includeChildren && pathname.startsWith(`${prefix}/`));
+export function handleManagementAPI(...args: Parameters<typeof routeManagementRequest>): Promise<Response | null> {
+  const [req, , config, , principal] = args;
+  return withConfigRefusalBoundary(req, config, principal, async () => {
+    try {
+      return await routeManagementRequest(...args);
+    } catch (error) {
+      if (error instanceof ConfigWritePublishedError) return publishedConfigWriteResponse(req, config, error);
+      throw error;
+    }
+  });
 }
 
-/**
- * Routing-profile and Compatibility Lab handlers statically import the Lab module graph,
- * so mounting them eagerly would pull ~70 `src/lab/` modules into every management
- * request -- including installs that never opted into Lab. Loading them per namespace
- * keeps `management-api.ts` on the same footing as the three protected core files.
- *
- * Cherry-picked from @Wibias's PR #1676, which solved this before the boundary work
- * reached it. See devlog/_fin/260814_lab_core_decoupling/.
- */
-async function handleRoutingProfileRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
-  if (!pathInManagementNamespace(ctx.url.pathname, "/api/routing-profiles")) return null;
-  const { handleRoutingProfileRoutes } = await import("./management/routing-profile-routes");
-  return handleRoutingProfileRoutes(ctx);
-}
-
-async function handleLabRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
-  if (!pathInManagementNamespace(ctx.url.pathname, "/api/lab")) return null;
-  // Automation is checked first so its narrower namespace keeps its own handler, matching
-  // the eager chain's ordering.
-  if (pathInManagementNamespace(ctx.url.pathname, "/api/lab/automation")) {
-    const { handleLabAutomationRoutes } = await import("./management/lab-automation-routes");
-    return handleLabAutomationRoutes(ctx);
-  }
-  const { handleLabRoutes } = await import("./management/lab-routes");
-  return handleLabRoutes(ctx);
-}
-
-/**
- * Lazy like the Lab and routing-profile handlers, and for the same recorded reason: this file is
- * mounted for every dashboard request, so a static import would put the quota-reset store and
- * its config resolution on all of them.
- */
-async function handleQuotaResetRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
-  if (!pathInManagementNamespace(ctx.url.pathname, "/api/quota-resets", false)) return null;
-  const { handleQuotaResetRoutes } = await import("./management/quota-reset-routes");
-  return handleQuotaResetRoutes(ctx);
-}
-
-export async function handleManagementAPI(
+async function routeManagementRequest(
   req: Request,
   url: URL,
   config: OcxConfig,
   deps: ManagementApiDeps = {},
   principal?: ManagementPrincipal,
   sessionControl?: ManagementSessionControl,
+  requestIngress: ManagementRequestIngress = { trustedLoopback: false },
 ): Promise<Response | null> {
   if (!isAllowedManagementOrigin(req, config)) {
-    return jsonResponse({ error: "cross-origin request blocked" }, 403, req, config);
+    // A proxied dashboard reaches Remember through this gate first; name the reason (#8338).
+    const remember = url.pathname === SESSION_REMEMBER_PATH ? { code: "remember_requires_direct_origin" } : {};
+    return jsonResponse({ error: "cross-origin request blocked", ...remember }, 403, req, config);
+  }
+  if (principal === "local-account-switch-capability") {
+    if (req.method !== "PUT" || !isLocalAccountSwitchPath(url.pathname) || url.search !== "") {
+      return jsonResponse({ error: "account switch capability scope mismatch" }, 403, req, config);
+    }
+    if (req.headers.has("content-encoding")) {
+      return jsonResponse({ error: "content encoding is not supported" }, 415, req, config);
+    }
+    const verified = await readVerifiedAccountSwitchBody(req);
+    if (verified.status !== 200) {
+      return jsonResponse({ error: "account switch body rejected" }, verified.status, req, config);
+    }
+    const sourceReq = req;
+    req = new Request(req.url, { method: req.method, headers: req.headers, body: Buffer.from(verified.body) });
+    inheritTrustedHubManagementRequest(sourceReq, req);
   }
   // Management bodies are small JSON (provider names, key ids, settings). Reject oversized
   // payloads before any handler buffers them — the data plane has its own decompression cap.
@@ -163,26 +97,24 @@ export async function handleManagementAPI(
       return jsonResponse({ error: "request body too large" }, 413, req, config);
     }
   }
+  const requestClientRefreshAfterSave = captureClientRefreshAfterSave();
   async function convergeCodexCatalog(): Promise<CatalogDisposition> {
     let convergenceInvoked = false;
-    let managementConvergeCodex: ConvergeCodex | undefined;
     try {
-      if (!managementConvergeCodex) {
-        const factory = deps.createManagementConvergeCodex
-          ?? (await import("../codex/management-convergence")).createManagementConvergeCodex;
-        if (typeof factory !== "function") throw new TypeError("Catalog convergence factory is unavailable.");
-        let binding = managementConvergenceBindings.get(config);
-        if (!binding || binding.factory !== factory) {
-          const created = factory(config);
-          if (typeof created !== "function") throw new TypeError("Catalog convergence factory returned no function.");
-          binding = { factory, converge: created };
-          managementConvergenceBindings.set(config, binding);
-        }
-        managementConvergeCodex = binding.converge;
+      const factory = deps.createManagementConvergeCodex
+        ?? (await import("../codex/management-convergence")).createManagementConvergeCodex;
+      if (typeof factory !== "function") throw new TypeError("Catalog convergence factory is unavailable.");
+      let binding = managementConvergenceBindings.get(config);
+      if (!binding || binding.factory !== factory) {
+        const created = factory(config);
+        if (typeof created !== "function") throw new TypeError("Catalog convergence factory returned no function.");
+        binding = { factory, converge: created };
+        managementConvergenceBindings.set(config, binding);
       }
       const { createCatalogConvergeRequest } = await import("../codex/catalog-admission");
       convergenceInvoked = true;
-      const outcome = await managementConvergeCodex(createCatalogConvergeRequest({ deadlineMs: 1_000 }));
+      const { converge } = binding;
+      const outcome = await converge(createCatalogConvergeRequest({ deadlineMs: 1_000 }));
       const catalogRefresh = outcome?.kind === "catalog-only"
         ? normalizeCatalogDisposition(outcome.catalogRefresh)
         : null;
@@ -191,9 +123,6 @@ export async function handleManagementAPI(
       }
       return catalogRefresh;
     } catch (error) {
-      // #1784: this used to manufacture `reason: "disk"` for every escaping error, so a
-      // programming fault and a full filesystem were indistinguishable and both reported
-      // non-retryable. Classify honestly and keep the cause allowlisted.
       const invalidRequest = error instanceof TypeError
         || error instanceof RangeError
         || error instanceof SyntaxError;
@@ -205,6 +134,8 @@ export async function handleManagementAPI(
         partialWrite: convergenceInvoked,
         cause: { kind: invalidRequest ? "invalid-request" : "unknown" },
       };
+    } finally {
+      requestClientRefreshAfterSave();
     }
   }
 
@@ -233,30 +164,21 @@ export async function handleManagementAPI(
       }
     } catch { /* best-effort */ }
   }
-  const ctx: ManagementContext = { req, url, config, deps, version: VERSION, principal, sessionControl, convergeCodexCatalog, syncClaudeAgentDefsBestEffort };
-  let routed: Response | null;
+  const ctx: ManagementContext = {
+    req, url, config, deps, version: VERSION, principal, sessionControl,
+    trustedLoopbackIngress: requestIngress.trustedLoopback,
+    guiSessionIssuance: requestIngress.guiSessionIssuance ?? null,
+    convergeCodexCatalog, syncClaudeAgentDefsBestEffort,
+  };
+  // Before any route module, including the link, native-main and codex-auth dispatch below.
+  if (siblingRefusesManagementRequest(req.method, url.pathname)) {
+    return jsonResponse({ error: siblingSkipMessage(), code: "sibling_instance" }, 409, req, config);
+  }
+  assertConfigWriteAllowed(req.method, url.pathname, principal);
+  let routed: Response | null | undefined;
   try {
-    routed = handleSessionRoutes(ctx)
-    ??     (await handleConfigRoutes(ctx))
-    ??     (await handleStorageLogGuardRoutes(ctx))
-    ??     (await handleLogsUsageRoutes(ctx))
-    ??     (await handleRequestHistoryRoutes(ctx))
-    ??     (await handleQuotaResetRoutesOnDemand(ctx))
-    ??     (await handleRoutingAnalyticsRoutes(ctx))
-    ??     (await handleRoutingProfileRoutesOnDemand(ctx))
-    ??     (await handleProviderRoutes(ctx))
-    ??     (await handleOpenRouterBalanceRoutes(ctx))
-    ??     (await handleModelRoutes(ctx))
-    ??     (await handleIntegrationRoutes(ctx))
-    ??     (await handleNativeIntegrationRoutes(ctx))
-    ??     (await handleCursorIntegrationRoutes(ctx))
-    ??     (await handleAgentSettingsRoutes(ctx))
-    ??     (await handleCodexPromptRoutes(ctx))
-    ??     (await handleOauthAccountRoutes(ctx))
-    ??     (await handleComboRoutes(ctx))
-    ??     (await handleSystemRoutes(ctx))
-    ??     (await handleLabRoutesOnDemand(ctx))
-      ?? (await handleSidebarRoutes(ctx));
+    const { dispatchManagementRequest } = await import("./management/dispatch");
+    routed = await dispatchManagementRequest(ctx);
   } catch (error) {
     const tooLarge = managementBodyTooLargeResponse(error, req, config);
     if (tooLarge) return tooLarge;
@@ -274,6 +196,11 @@ export async function handleManagementAPI(
   }
   if (routed) return routed;
 
+  if (url.pathname === "/api/stop" && req.method === "GET") {
+    const response = jsonResponse((await import("./stop-teardown")).stopCapabilities(), 200, req, config);
+    response.headers.set("Cache-Control", "no-store");
+    return response;
+  }
   if (url.pathname === "/api/stop" && req.method === "POST") {
     const { installedServiceRespawnRisk, stopServiceIfInstalledDetailed, isServiceOwnershipError } = await import("../service");
     // `ocx stop` performs its own shared teardown AFTER verifying the scheduler did not
@@ -292,9 +219,21 @@ export async function handleManagementAPI(
     // outcome. This process cannot verify its own post-exit respawn window; only the
     // receipt-backed parent `ocx stop` can, which is what the deferral exists for.
     const { deferralMatchesReceipt } = await import("../config/pending-teardown");
-    const { deferralHonored, performStopTeardown } = await import("./stop-teardown");
-    const holdsReceipt = deferralHonored(url, deferralMatchesReceipt);
-    const respawnRisk = holdsReceipt ? "none" : installedServiceRespawnRisk();
+    const { deferralHonored, desktopSupervisedStopRefusal, performStopTeardown, preflightStopTeardownOwnership } = await import("./stop-teardown");
+    // The desktop app would start this proxy again within seconds; refuse before anything is
+    // touched and point at its tray, whose Stop it honours (#3008 refuses an undone stop the same way).
+    const desktopRefusal = desktopSupervisedStopRefusal(principal);
+    if (desktopRefusal) return jsonResponse(desktopRefusal, 409, req, config);
+    // Only a receipt for the port this listener is actually bound to defers its teardown (#8416);
+    // before it serves there is no such port, and no receipt is honoured.
+    const { boundServerPort } = await import("./lifecycle");
+    const servedPort = boundServerPort();
+    const ownsThisReceipt = (nonce: string | null) => deferralMatchesReceipt(nonce, servedPort);
+    const holdsReceipt = deferralHonored(url, ownsThisReceipt);
+    // A sibling never runs under a service manager, and the installed service is the live
+    // owner's: asking the manager to stop from here would refuse, or boot the owner's job out.
+    const sibling = siblingOfLivePort() !== null;
+    const respawnRisk = holdsReceipt || sibling ? "none" : installedServiceRespawnRisk();
     if (respawnRisk === "respawnable") {
       return jsonResponse({
         success: false,
@@ -326,55 +265,57 @@ export async function handleManagementAPI(
         message: "The Windows Task Scheduler state could not be read, so this proxy cannot tell whether a wrapper would respawn it. Nothing was changed. Run `ocx service status` to see the query error, repair Task Scheduler access, then retry.",
       }, 409, req, config);
     }
-    let serviceStop: import("../service").ServiceStopOutcome;
+    // Block automatic handoff while deciding, without committing a refused stop.
+    const releaseStopIntent = acquireExplicitShutdownIntent();
     try {
-      serviceStop = stopServiceIfInstalledDetailed();
-    } catch (err) {
-      if (isServiceOwnershipError(err)) {
-        // The installed service belongs to another CODEX_HOME/OPENCODEX_HOME: it would respawn
-        // this proxy immediately, and its shared config is not ours to tear down. Refuse the
-        // stop instead of half-performing it. 409, not 500 — the request is well-formed.
-        return jsonResponse({ success: false, message: err.message }, 409, req, config);
+      if (!holdsReceipt && !sibling) {
+        const refusal = preflightStopTeardownOwnership();
+        if (refusal) return jsonResponse(refusal, 409, req, config);
       }
-      throw err;
-    }
-    // The boolean helper collapses "failed" into the same false as "no service installed",
-    // so this route used to tear down shared config and exit while a manager that refused
-    // to stop was still there to respawn the proxy (#3008).
-    if (serviceStop === "failed") {
-      return jsonResponse({
-        success: false,
-        message: "The installed service manager did not stop; it may respawn the proxy. Shared client config was left alone. Run `ocx stop` from the home that owns the service.",
-      }, 409, req, config);
-    }
-    if (serviceStop === "state-unknown") {
-      // Same case, same remedy as the pre-check: the query is what needs fixing.
-      return jsonResponse({
-        success: false,
-        code: "service_state_unknown",
-        message: "The Windows Task Scheduler state could not be read, so this proxy cannot tell whether a wrapper would respawn it. Shared client config was left alone. Run `ocx service status` to see the query error, repair Task Scheduler access, then retry.",
-      }, 409, req, config);
-    }
-    // The pre-check above already refused the respawnable case without a receipt, so
-    // reaching here with one means the parent owns the verification.
-    // Both managed configs come down together on an explicit teardown. The daemon's own
-    // syncCleanup skips this when OCX_SERVICE is set (so a crash/respawn keeps the fence),
-    // which is exactly why an intentional stop has to do it here — unless the caller is
-    // `ocx stop`, which does it itself once the proxy is proven down.
-    const teardown = await performStopTeardown(url, { ownsReceipt: deferralMatchesReceipt });
-    setTimeout(async () => {
-      let shutdownSucceeded = false;
+      let serviceStop: import("../service").ServiceStopOutcome;
       try {
-        shutdownSucceeded = await drainAndShutdown(undefined, config.shutdownTimeoutMs ?? 5000);
-      } catch {
-        console.warn("[opencodex] shutdown drain failed");
+        // #7771: on Windows the route skips Part A for a receipt that records it, caps it at
+        // 6 s for one that does not, and sweeps a deleted task's stray wrapper in 4 s.
+        serviceStop = sibling ? "absent" : await (await import("./stop-service-route")).routeServiceStop(url, holdsReceipt);
+      } catch (err) {
+        if (isServiceOwnershipError(err)) {
+          // The installed service belongs to another CODEX_HOME/OPENCODEX_HOME: it would respawn
+          // this proxy immediately, and its shared config is not ours to tear down. Refuse the
+          // stop instead of half-performing it. 409, not 500 — the request is well-formed.
+          return jsonResponse({ success: false, message: err.message }, 409, req, config);
+        }
+        throw err;
       }
-      // A drained proxy whose shared teardown failed did not finish the job. Exiting 0
-      // told a supervisor the stop was clean while native Codex or the Grok fence was
-      // still pointed at this process (#3008).
-      process.exit(shutdownSucceeded && teardown.success ? 0 : 1);
-    }, 200);
-    return jsonResponse(teardown);
+      if (serviceStop === "failed") {
+        return jsonResponse({
+          success: false,
+          message: "The installed service manager did not stop; it may respawn the proxy. Shared client config was left alone. Run `ocx stop` from the home that owns the service.",
+        }, 409, req, config);
+      }
+      if (serviceStop === "state-unknown") {
+        return jsonResponse({
+          success: false,
+          code: "service_state_unknown",
+          message: "The Windows service or process state could not be verified, so the stop could not be confirmed. Shared client config was left alone.",
+        }, 409, req, config);
+      }
+      const teardown = await performStopTeardown(url, { ownsReceipt: ownsThisReceipt });
+      if (teardown.sharedTeardown === "refused") return jsonResponse(teardown, 409, req, config);
+      noteExplicitShutdownRequested(); // Accepted stops and signals remain irreversible.
+      setTimeout(async () => {
+        let shutdownSucceeded = false;
+        try {
+          shutdownSucceeded = await drainAndShutdown(undefined, config.shutdownTimeoutMs ?? 5000);
+        } catch {
+          console.warn("[opencodex] shutdown drain failed");
+        }
+        // A drained proxy whose shared teardown failed did not finish the job. Exiting 0
+        // told a supervisor the stop was clean while native Codex or the Grok fence was
+        // still pointed at this process (#3008).
+        process.exit(shutdownSucceeded && teardown.success ? 0 : 1);
+      }, 200);
+      return jsonResponse(teardown);
+    } finally { releaseStopIntent(); }
   }
 
   if (url.pathname.startsWith("/api/native-main-profiles")) {
@@ -383,12 +324,21 @@ export async function handleManagementAPI(
   }
 
   if (url.pathname.startsWith("/api/codex-auth/")) {
-    const { handleCodexAuthAPI } = await import("../codex/auth-api");
+    // Native-main device reauth (#3898): a dedicated namespace the generic
+    // codex-auth dispatch must not swallow (it would 404 as an unknown pool
+    // route). Same management origin/auth/session wrapping as every /api/*.
+    if (url.pathname === "/api/codex-auth/main/reauth-device") {
+      const { handleMainDeviceReauthAPI } = await import("../codex/main-device-reauth-api");
+      return handleMainDeviceReauthAPI(req, url, config);
+    }
+    const { handleCodexAuthAPI } = await import("../codex/auth-api/routes");
     const { ConfigMutationLockError } = await import("../config");
     const { CodexCredentialRefreshLockTimeoutError } = await import("../codex/account-store");
     try {
-      return await handleCodexAuthAPI(req, url, config, convergeCodexCatalog, principal);
+      return await handleCodexAuthAPI(req, url, config, convergeCodexCatalog, principal, ctx.guiSessionIssuance, deps);
     } catch (error) {
+      const tooLarge = managementBodyTooLargeResponse(error, req, config);
+      if (tooLarge) return tooLarge;
       // Credential writers remap ConfigMutationLockError to CodexCredentialRefreshLockTimeoutError;
       // treat both as the same retryable busy response.
       if (error instanceof ConfigMutationLockError || error instanceof CodexCredentialRefreshLockTimeoutError) {
@@ -407,4 +357,5 @@ export async function handleManagementAPI(
 }
 
 
-export { buildClaudeDesktopState, fetchAllModels } from "./management/shared";
+export { buildClaudeDesktopState } from "./management/claude-desktop-state";
+export { fetchAllModels } from "./management/model-discovery";

@@ -8,14 +8,17 @@ import { ACCOUNT_QUOTA_TTL_MS } from "./quota-wire";
 
 const MAX_ENTRIES = 256;
 const LAST_GOOD_MS = 30 * 60_000;
-type Entry = { ts: number; quota: ProviderQuota | null; unavailable?: true };
-export type KeyQuotaProbeOutcome =
-  | { kind: "quota"; quota: ProviderQuota }
+/** `unread` marks a synthesized row: no read happened, so `ts` is not a read time. */
+type Entry = { ts: number; quota: ProviderQuota | null; inferenceQuota?: ProviderQuota; unavailable?: true; unread?: true };
+type KeyQuotaProbeOutcome =
+  | { kind: "quota"; quota: ProviderQuota; inferenceQuota?: ProviderQuota }
   | { kind: "empty" | "terminal" | "unavailable" };
 export interface ProviderApiKeyQuota {
   keyId: string;
   quota: ProviderQuota | null;
   unavailable?: true;
+  /** When this key's quota was last read, success or failure; absent when no read happened. */
+  readAt?: number;
   /** Server-only, non-enumerable; call immediately before the safe DTO join. */
   isCurrent: () => boolean;
 }
@@ -27,6 +30,40 @@ export function clearProviderApiKeyQuotaCache(): void {
   epoch += 1;
   cache.clear();
   flights.clear();
+}
+
+/** Cached-only, synchronous per-key quota. */
+export function cachedApiKeyQuota(
+  name: string,
+  provider: OcxProviderConfig,
+  keyId: string,
+  key: string,
+): ProviderQuota | null {
+  let resolved: string | undefined;
+  // resolveProviderApiKey swallows its own failures; the catch is belt-and-braces because this
+  // runs on the dispatch path and must not throw there under any future change.
+  try { resolved = resolveProviderApiKey(key)?.trim(); } catch { return null; }
+  if (!resolved) return null;
+  const entry = cache.get(identity(name, provider, keyId, resolved));
+  if (!entry || entry.unavailable || !entry.quota) return null;
+  const now = Date.now();
+  if (now - entry.ts >= ACCOUNT_QUOTA_TTL_MS) return null;
+  if (now - entry.quota.updatedAt >= LAST_GOOD_MS) return null;
+  return entry.inferenceQuota ?? entry.quota;
+}
+
+/** Test seam: keyed on identity(), so it takes the raw key rather than an account id. */
+export function setCachedProviderApiKeyQuotaForTests(
+  name: string,
+  provider: OcxProviderConfig,
+  keyId: string,
+  key: string,
+  quota: ProviderQuota | null,
+  unavailable?: true,
+): void {
+  const resolved = resolveProviderApiKey(key)?.trim();
+  if (!resolved) return;
+  remember(identity(name, provider, keyId, resolved), { ts: Date.now(), quota, ...(unavailable ? { unavailable } : {}) });
 }
 
 /** Four workers per roster, not a process-wide network limit. */
@@ -50,7 +87,7 @@ function roster(provider: OcxProviderConfig) {
 function identity(name: string, provider: OcxProviderConfig, id: string, key: string): string {
   return createHash("sha256").update(JSON.stringify([
     "quota-key", name, provider.adapter, provider.baseUrl, provider.authMode ?? "key",
-    provider.disabled === true, id, key,
+    provider.disabled === true, provider.sessionCookie, provider.ollamaCloudQuotaOptIn, provider.note, id, key,
   ])).digest("hex");
 }
 
@@ -77,18 +114,34 @@ async function readEntry(
   const running = flights.get(key);
   if (running) return running;
   const lastGood = previous?.quota && Date.now() - previous.quota.updatedAt < LAST_GOOD_MS
-    ? previous.quota : null;
-  if (flights.size >= MAX_ENTRIES) return { ts: Date.now(), quota: lastGood, unavailable: true };
+    ? previous : null;
+  if (flights.size >= MAX_ENTRIES) {
+    return {
+      ts: Date.now(),
+      quota: lastGood?.quota ?? null,
+      ...(lastGood?.inferenceQuota ? { inferenceQuota: lastGood.inferenceQuota } : {}),
+      unavailable: true,
+      unread: true,
+    };
+  }
   const flight = (async (): Promise<Entry> => {
     let result: KeyQuotaProbeOutcome;
     try { result = await probe(); } catch { result = { kind: "unavailable" }; }
+    const retained = lastGood && Date.now() - lastGood.quota!.updatedAt < LAST_GOOD_MS ? lastGood : null;
     const entry: Entry = result.kind === "quota"
-      ? { ts: Date.now(), quota: result.quota }
+      ? {
+          ts: Date.now(),
+          quota: result.quota,
+          ...(result.inferenceQuota ? { inferenceQuota: result.inferenceQuota } : {}),
+        }
       : result.kind === "empty"
         ? { ts: Date.now(), quota: null }
         : {
             ts: Date.now(),
-            quota: result.kind !== "terminal" && lastGood && Date.now() - lastGood.updatedAt < LAST_GOOD_MS ? lastGood : null,
+            quota: result.kind !== "terminal" && retained ? retained.quota : null,
+            ...(result.kind !== "terminal" && retained?.inferenceQuota
+              ? { inferenceQuota: retained.inferenceQuota }
+              : {}),
             unavailable: true,
           };
     if (isCurrent()) remember(key, entry);
@@ -124,17 +177,26 @@ export async function readProviderApiKeyQuotas(
         return !!currentKey && identity(name, current, row.id, currentKey) === key;
       } catch { return false; }
     };
+    const isPaused = () => row.disabled === true
+      || roster(config.providers[name] ?? providerSnapshot).find(candidate => candidate.id === row.id)?.disabled === true;
+    const cached = key ? cache.get(key) : undefined;
     const entry = key && resolved && isCurrent()
-      ? await readEntry(key, force, isCurrent, () => {
-          const isolatedProvider = { ...providerSnapshot, apiKey: resolved, apiKeyPool: undefined };
-          const isolatedConfig = { ...config, providers: { [name]: isolatedProvider } };
-          return probe(isolatedProvider, isolatedConfig);
-        })
-      : { ts: Date.now(), quota: null, unavailable: true as const };
+      ? isPaused()
+        ? (cached && (!cached.quota || Date.now() - cached.quota.updatedAt < LAST_GOOD_MS)
+          ? cached
+          : { ts: Date.now(), quota: null, unavailable: true as const, unread: true as const })
+        : await readEntry(key, force, isCurrent, () => {
+            const isolatedProvider = { ...providerSnapshot, apiKey: resolved, apiKeyPool: undefined };
+            const isolatedConfig = { ...config, providers: { [name]: isolatedProvider } };
+            return probe(isolatedProvider, isolatedConfig);
+          })
+      : { ts: Date.now(), quota: null, unavailable: true as const, unread: true as const };
+    const current = isCurrent();
     const result = {
       keyId: row.id,
-      quota: isCurrent() ? entry.quota : null,
-      ...(!isCurrent() || entry.unavailable ? { unavailable: true as const } : {}),
+      quota: current ? entry.quota : null,
+      ...(!current || entry.unavailable ? { unavailable: true as const } : {}),
+      ...(current && !entry.unread ? { readAt: entry.ts } : {}),
     };
     return Object.defineProperty(result, "isCurrent", { value: isCurrent }) as ProviderApiKeyQuota;
   });

@@ -1,10 +1,14 @@
+import { rotateAnthropicAccountOn429 } from "../../helpers/anthropic-shared-quota";
+import { bindAnthropicRefusalCredential, rotateAnthropicAccountOnResponse } from "../../../src/oauth/anthropic-account-refusal";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { clearPoolRotationState, notePoolRotationFailure, POOL_KEY_ANTHROPIC } from "../../../src/codex/pool-rotation";
+import { clearPoolRotationState, notePoolRotationFailure, POOL_KEY_ANTHROPIC } from "../../../src/oauth/pool-kernel";
 import {
   anthropicQuotaWindow,
+  pickAlternateAnthropicAccount,
+  rotateAnthropicAccountOnRefusal,
   anthropicSessionKeyFromParts,
   bindAnthropicSessionAffinity,
   clearAnthropicAccountPoolState,
@@ -15,27 +19,27 @@ import {
   parseAccountPoolQuotaWindow,
   resolveAnthropicAccountForSession,
   resetAnthropicRoutingForManualSelection,
-  rotateAnthropicAccountOn429,
   getAnthropicPoolAccessSnapshot,
   promoteAnthropicActiveAccount,
   anthropicSessionAffinitySizeForTests,
 } from "../../../src/oauth/anthropic-routing";
 import { captureOAuthAccountSelection, getAccountSet, markAccountNeedsReauth, saveCredential, saveAccountCredential, setActiveAccount } from "../../../src/oauth/store";
 import { subscribeAccountSelections } from "../../../src/lib/account-selection-events";
-import { clearAccountQuotaCache, setCachedProviderAccountQuotaForTests } from "../../../src/providers/quota";
+import { clearAccountQuotaCache, recordAnthropicAccountQuotaFromHeaders, setCachedProviderAccountQuotaForTests } from "../../../src/providers/quota";
+import { captureConfigGeneration } from "../../../src/lib/state-store-sweeper";
 import type { OcxAccountPoolQuotaWindow, OcxAccountPoolRotationStrategy, OcxConfig } from "../../../src/types";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
 
 const originalHome = process.env.OPENCODEX_HOME;
 let home: string;
 
-async function admitAnthropic(sessionKey: string, config: OcxConfig) {
+async function admitAnthropic(sessionKey: string, config: OcxConfig, model?: string) {
   const expected = captureOAuthAccountSelection("anthropic");
-  const choice = resolveAnthropicAccountForSession(sessionKey, config);
+  const choice = resolveAnthropicAccountForSession(sessionKey, config, Date.now(), null, model);
   if (choice.accountId) {
     const snapshot = await getAnthropicPoolAccessSnapshot(choice.accountId);
     expect(await promoteAnthropicActiveAccount(choice.accountId, expected, {
-      config, sessionKey, reason: choice.reason, expectedCredentialGeneration: snapshot.generation,
+      config, sessionKey, model, reason: choice.reason, expectedCredentialGeneration: snapshot.generation,
     })).not.toBeNull();
   }
   return choice;
@@ -252,13 +256,24 @@ describe("anthropic account pool", () => {
     expect(resolveAnthropicAccountForSession("uncommitted", quota).accountId).toBe(bId);
   });
 
-  test("default off always returns the active account", async () => {
+  test("default off retains the healthy active account", async () => {
     const { aId, bId } = await seedTwoAccounts();
     expect(isAnthropicAccountPoolEnabled(cfg(false))).toBe(false);
     const sel = resolveAnthropicAccountForSession("session-1", cfg(false));
     expect(sel.accountId).toBe(aId);
     expect(sel.reason).toBe("pool-disabled");
     expect(sel.accountId).not.toBe(bId);
+  });
+
+  test("pool-off ignores proactive preferences but names recovery from an upstream 429", async () => {
+    const { aId, bId } = await seedTwoAccounts();
+    const config = cfg(false, 80, { strategy: "round-robin" });
+    setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 95 });
+    setCachedProviderAccountQuotaForTests("anthropic", bId, { fiveHourPercent: 5 });
+    expect(resolveAnthropicAccountForSession("new", config)).toMatchObject({ accountId: aId, reason: "pool-disabled" });
+    expect(rotateAnthropicAccountOn429(config, aId, "60")).toBe(bId);
+    expect(resolveAnthropicAccountForSession("new", config)).toMatchObject({ accountId: bId, reason: "only-eligible" });
+    expect(getAccountSet("anthropic")!.activeAccountId).toBe(aId); // A proposal is not a committed send.
   });
 
   test("affinity sticks across resolves until cooled", async () => {
@@ -319,6 +334,14 @@ describe("anthropic account pool", () => {
     })).toBe("sess-a");
   });
 
+  test("session key skips blank ids while preserving usable id priority", () => {
+    expect(anthropicSessionKeyFromParts({ clientThreadId: " ", sessionIdHeader: " session ", threadIdHeader: "thread" })).toBe("session");
+    expect(anthropicSessionKeyFromParts({ clientThreadId: "", sessionIdHeader: "\t", threadIdHeader: " thread ", promptCacheKeyIsSharedCohort: true })).toBe("thread");
+    expect(anthropicSessionKeyFromParts({ clientThreadId: " client ", sessionIdHeader: "session", threadIdHeader: "thread" })).toBe("client");
+    expect(anthropicSessionKeyFromParts({ clientThreadId: " ", sessionIdHeader: " ", threadIdHeader: " ", promptCacheKey: " cache " })).toBe("cache");
+    expect(anthropicSessionKeyFromParts({ clientThreadId: " ", sessionIdHeader: " ", threadIdHeader: " ", promptCacheKey: "cohort", promptCacheKeyIsSharedCohort: true })).toBeNull();
+  });
+
   test("shared Desktop cache cohort alone does not create affinity key", () => {
     expect(anthropicSessionKeyFromParts({
       promptCacheKey: "shared-cohort-hash",
@@ -361,6 +384,58 @@ describe("anthropic account pool", () => {
     const picks = Array.from({ length: 6 }, () => resolveAnthropicAccountForSession(null, config).accountId);
     expect(picks.every(id => id === aId)).toBe(true);
     expect(resolveAnthropicAccountForSession("", config).reason).toBe("active");
+  });
+
+  test("reset-near-weighted favors new sessions and retains both keyed and keyless turns", async () => {
+    const { aId, bId, cId } = await seedThreeAccounts();
+    const now = Date.now();
+    setCachedProviderAccountQuotaForTests("anthropic", bId, {
+      fiveHourPercent: 20, weeklyPercent: 30, weeklyResetAt: now + 60_000, updatedAt: now,
+    });
+    const config = cfg(true, 80, { strategy: "reset-near-weighted" });
+    for (const key of [null, ""]) {
+      expect(resolveAnthropicAccountForSession(key, config)).toMatchObject({ accountId: aId, reason: "active" });
+    }
+    expect((await admitAnthropic("near", config)).accountId).toBe(bId);
+    expect((await admitAnthropic("other", config)).accountId).toBe(aId);
+    expect(resolveAnthropicAccountForSession("near", config)).toMatchObject({ accountId: bId, reason: "affinity" });
+    expect((await admitAnthropic("", config)).accountId).toBe(aId);
+    expect((await admitAnthropic("third", config)).accountId).toBe(cId);
+  });
+
+  test("a fresh Anthropic header cannot promote an account with an old weekly bar", async () => {
+    const { aId, bId } = await seedThreeAccounts();
+    const now = Date.now();
+    setCachedProviderAccountQuotaForTests("anthropic", bId, {
+      fiveHourPercent: 20, weeklyPercent: 30, weeklyResetAt: now + 60_000, updatedAt: now - 16 * 60_000,
+    });
+    recordAnthropicAccountQuotaFromHeaders(bId, new Headers({ "anthropic-ratelimit-unified-5h-utilization": "0.3" }), captureConfigGeneration());
+    expect(resolveAnthropicAccountForSession("fresh", cfg(true, 80, { strategy: "reset-near-weighted" })).accountId).toBe(aId);
+  });
+
+  test("plain round-robin advances across headroom candidates without starving siblings and admits recovered accounts", async () => {
+    const { aId, bId, cId } = await seedThreeAccounts();
+    const config = cfg(true, 80, { strategy: "round-robin" });
+    const model = "claude-sonnet-4-5";
+    // While `a` is exhausted, peek and commit use the same narrowed headroom list `[b, c]` so
+    // `b` and `c` rotate evenly instead of resetting weights and starving `c`.
+    setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 100 });
+    expect((await admitAnthropic("while-exhausted-1", config, model)).accountId).toBe(bId);
+    expect((await admitAnthropic("while-exhausted-2", config, model)).accountId).toBe(cId);
+    // Once `a` recovers, it re-enters rotation cleanly on the next cycle.
+    setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 20 });
+    expect((await admitAnthropic("after-recovery", config, model)).accountId).toBe(aId);
+  });
+
+  test("plain round-robin serves waiting siblings before a transiently recovered account", async () => {
+    const { aId, bId, cId } = await seedThreeAccounts();
+    const config = cfg(true, 80, { strategy: "round-robin" });
+    const model = "claude-sonnet-4-5";
+    setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 100 });
+    expect((await admitAnthropic("while-exhausted", config, model)).accountId).toBe(bId);
+    setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 20 });
+    expect((await admitAnthropic("after-recovery-1", config, model)).accountId).toBe(cId);
+    expect((await admitAnthropic("after-recovery-2", config, model)).accountId).toBe(aId);
   });
 
   test("affinity still wins over round-robin", async () => {
@@ -800,4 +875,52 @@ describe("anthropic account pool quota window scoring", () => {
     expect(resolveAnthropicAccountForSession("weekly-empty-keep", config).accountId).toBe(aId);
     expect(rotateAnthropicAccountOn429(config, aId, "30", "weekly-empty-failover")).toBe(bId);
   });
+});
+
+
+describe("request-local alternate exclusions", () => {
+  for (const strategy of ["quota", "round-robin", "fill-first"] as const) {
+    test(`${strategy} filters tried accounts before ranking and preserves omitted behavior`, async () => {
+      const { aId, bId, cId } = await seedThreeAccounts();
+      const config = cfg(true, 80, { strategy });
+      setCachedProviderAccountQuotaForTests("anthropic", bId, { fiveHourPercent: 1 });
+      setCachedProviderAccountQuotaForTests("anthropic", cId, { fiveHourPercent: 50 });
+      const decision = { position: 1, accounts: [aId, bId, cId], fallback: false };
+      const now = Date.now();
+      const ordinary = pickAlternateAnthropicAccount(config, aId, now, decision);
+      expect(pickAlternateAnthropicAccount(config, aId, now, decision, undefined, new Set())).toBe(ordinary);
+      expect(pickAlternateAnthropicAccount(config, aId, now, decision, undefined, new Set([bId]))).toBe(cId);
+      expect(pickAlternateAnthropicAccount(config, aId, now, decision, undefined, new Set([bId, cId]))).toBeNull();
+    });
+    test(`${strategy} does not widen fallback because healthy routed accounts were tried`, async () => {
+      const { aId, bId, cId } = await seedThreeAccounts();
+      const config = cfg(true, 80, { strategy });
+      const decision = { position: 1, accounts: [aId, bId], fallback: true };
+      expect(pickAlternateAnthropicAccount(config, aId, Date.now(), decision, undefined, new Set([bId]))).toBeNull();
+      expect(pickAlternateAnthropicAccount(config, aId, Date.now(), { ...decision, accounts: ["fixture-missing"] }, undefined, new Set([bId]))).toBe(cId);
+    });
+  }
+  test("reactive pool-off refusal passes exclusions into the canonical quota picker", async () => {
+    const { aId, bId, cId } = await seedThreeAccounts();
+    const config = cfg(false, 80, { strategy: "fill-first" });
+    setCachedProviderAccountQuotaForTests("anthropic", bId, { fiveHourPercent: 1 });
+    setCachedProviderAccountQuotaForTests("anthropic", cId, { fiveHourPercent: 50 });
+    expect(rotateAnthropicAccountOnRefusal(config, aId, 403, "30", null, Date.now(), null, null, undefined, new Set([bId]))).toBe(cId);
+  });
+});
+
+test("tried-account exclusions preserve the shared same-account throttle retry", async () => {
+  const { aId, bId } = await seedTwoAccounts();
+  const config = cfg(true);
+  const snapshot = await getAnthropicPoolAccessSnapshot(aId);
+  const requestKey = {};
+  const excludedAccountIds = new Set([aId, bId]);
+  const refused = () => {
+    const response = new Response(null, { status: 429, headers: { "retry-after": "0.001" } });
+    bindAnthropicRefusalCredential(response, snapshot);
+    return response;
+  };
+  const options = { config, accountId: aId, canRetry: true, requestKey, excludedAccountIds };
+  expect(await rotateAnthropicAccountOnResponse(refused(), options)).toBe(aId);
+  expect(await rotateAnthropicAccountOnResponse(refused(), options)).toBeNull();
 });

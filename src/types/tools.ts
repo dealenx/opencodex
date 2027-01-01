@@ -3,6 +3,8 @@ export interface OcxTool {
   description: string;
   parameters: Record<string, unknown>;
   strict?: boolean;
+  /** Anthropic `tools[*].allowed_callers`: which callers may invoke this tool. */
+  allowedCallers?: string[];
   /** MCP namespace (e.g. "mcp__context7") for tools flattened out of a Responses "namespace" tool. */
   namespace?: string;
   /** Freeform/custom tool (e.g. apply_patch): the model's call must be relayed as a custom_tool_call. */
@@ -13,86 +15,152 @@ export interface OcxTool {
   loadedFromToolSearch?: boolean;
   /** Cursor-only synthetic exact-match edit tool; never inferred from the wire name. */
   cursorStructuredEdit?: true;
-  /** Synthetic web_search tool: the model's call is executed by the gpt-5.4-mini sidecar, not relayed to Codex. */
+  /** Synthetic web_search tool: the model's call is executed by the gpt-5.6-luna sidecar, not relayed to Codex. */
   webSearch?: boolean;
   /** Synthetic image_gen tool: the model's call is executed by the xAI image bridge sidecar, not relayed to Codex. */
   imageGeneration?: boolean;
   /** Synthetic video_gen tool: executed by the xAI video bridge sidecar. */
   videoGeneration?: boolean;
+  /** Synthetic advisor tool: the model's call is intercepted by the advisor sidecar (see src/advisor), never relayed to the client. */
+  advisor?: boolean;
 }
 
-/**
- * Wire name a chat model sees for a tool. Namespaced (MCP) tools are flattened to
- * "<namespace>__<name>" so they survive the chat-completions function-tool format;
- * the proxy maps this back to {namespace, name} on the return trip (Codex routes MCP
- * calls by an explicit `namespace` field, not by parsing the name).
- */
+/** Wire name a chat model sees for a tool. */
 export function namespacedToolName(namespace: string | undefined, name: string): string {
   return namespace ? `${namespace}__${name}` : name;
 }
 
-/**
- * Dotted alias of a namespaced tool's wire name. Some routed providers (observed: muse-spark
- * via opencode-go) echo a namespaced tool call as "<namespace>.<name>" instead of the flattened
- * "<namespace>__<name>" form. It names the same tool identity+�u���T never a new grant"��y��y� so the
- * undeclared-tool guard and the tool bridge maps accept it wherever the wire name is accepted
- * (mirroring the second entry of `toolChoiceAliases`). See #3402.
- */
+/** Whether a declaration actually narrows who may call the tool. */
+export function toolRestrictsCallers(tool: Pick<OcxTool, "allowedCallers">): boolean {
+  const callers = tool.allowedCallers;
+  if (callers === undefined) return false;
+  return !(callers.length === 1 && callers[0] === "direct");
+}
+
+/** Dotted alias of a namespaced tool's wire name. */
 export function dottedToolName(namespace: string | undefined, name: string): string {
   return namespace ? `${namespace}.${name}` : name;
 }
 
-/**
- * Codex unified-exec name normalization.
- *
- * Codex's code-mode shell tool is declared as `exec` (a freeform custom tool whose own
- * description mentions the nested `await tools.exec_command(...)` helper). Some routed providers
- * echo that helper name as the tool-call name, emitting `exec_command`, `write_stdin`, or
- * `apply_patch` instead of the declared `exec`. Accept these nested helper names only when the
- * request catalog actually declares `exec` and does not itself declare the emitted name (an MCP
- * server may legitimately advertise one under its own namespace).
- */
+/** Codex unified-exec name normalization. */
 const LEGACY_SHELL_BRIDGE_TOOL_NAMES = ["exec_command", "shell_command"] as const;
 const CODE_MODE_HELPER_TOOL_NAMES = [
   ...LEGACY_SHELL_BRIDGE_TOOL_NAMES,
   "write_stdin",
   "apply_patch",
+  "view_image",
+  "create_goal",
+  "get_goal",
+  "update_goal",
 ] as const;
 
-/**
- * The one declared name that turns nested-helper normalization on. Declaring it is not just a
- * name: it also decides whether an emitted helper name is accepted as that shell tool, so callers
- * that build declared-name sets must add it only for a genuine bare declaration.
- */
+const GOAL_HELPER_NAMES = ["create_goal", "get_goal", "update_goal"] as const;
+
+/** Bare goal helper, or the same helper under Codex's goals namespace. */
+export function codeModeGoalHelperBase(name: string): (typeof GOAL_HELPER_NAMES)[number] | undefined {
+  const bare = name.startsWith("default.") ? name.slice("default.".length) : name;
+  if ((GOAL_HELPER_NAMES as readonly string[]).includes(bare)) {
+    return bare as (typeof GOAL_HELPER_NAMES)[number];
+  }
+  const namespaced = bare.startsWith("goals.")
+    ? bare.slice("goals.".length)
+    : bare.startsWith("goals__")
+      ? bare.slice("goals__".length)
+      : undefined;
+  if (namespaced !== undefined && (GOAL_HELPER_NAMES as readonly string[]).includes(namespaced)) {
+    return namespaced as (typeof GOAL_HELPER_NAMES)[number];
+  }
+  return undefined;
+}
+
+/** The one declared name that turns nested-helper normalization on. */
 export const CODE_MODE_EXEC_TOOL_NAME = "exec";
 
+/** The nested-helper spellings, as a membership view of the same list. */
+export const CODE_MODE_HELPER_WIRE_NAMES: ReadonlySet<string> = new Set<string>(
+  CODE_MODE_HELPER_TOOL_NAMES,
+);
+
+/** A flattened MCP wire name (`mcp__<server>__<tool>`) emitted as a direct tool call. */
+export function isCodeModeMcpDirectName(name: string): boolean {
+  if (!name.startsWith("mcp__")) return false;
+  const rest = name.slice("mcp__".length);
+  const separator = rest.indexOf("__");
+  return separator > 0 && separator + "__".length < rest.length;
+}
+
+/** Spellings that may never be MANUFACTURED as a bare alias for a namespaced tool. */
+export const NAMESPACED_BARE_ALIAS_EXCLUDED_NAMES: ReadonlySet<string> = new Set<string>([
+  CODE_MODE_EXEC_TOOL_NAME,
+  ...CODE_MODE_HELPER_TOOL_NAMES,
+]);
+
+/** Normalizes provider-emitted tool names against declared tool catalogs. */
 export function normalizeDeclaredToolName(
   name: string,
   declared: ReadonlySet<string> | undefined,
+  declaredBare?: ReadonlySet<string>,
+  declaredCustom?: ReadonlySet<string>,
 ): string {
-  if (!declared || !declared.has(CODE_MODE_EXEC_TOOL_NAME)) return name;
+  if (!declared) return name;
   if (declared.has(name)) return name;
-  if (name === "apply_patch") return CODE_MODE_EXEC_TOOL_NAME;
+  let candidate = name;
+  if (name.startsWith("default.")) {
+    const bare = name.slice("default.".length);
+    const bareDeclared = declaredBare ?? declared;
+    if (
+      bare.length > 0
+      && (
+        bareDeclared.has(bare)
+        // Muse can wrap the complete `namespace__tool` identity in `default.`. Requiring the
+        // exact flattened identity to be declared preserves the #4176 provenance boundary:
+        // `default.tool` still cannot borrow a namespaced tool's manufactured bare alias.
+        || (bare.includes("__") && declared.has(bare))
+      )
+      && !declared.has("default." + bare)
+      && !declared.has("default__" + bare)
+    ) {
+      candidate = bare;
+    } else if (
+      // Code mode never declares bare helper names; a provider that invents `default.`
+      // for one still means the nested helper. The same wrapper can surround a direct MCP
+      // name, but only a custom exec declaration authorizes that recovery.
+      bare.length > 0
+      && declared.has(CODE_MODE_EXEC_TOOL_NAME)
+      && ((CODE_MODE_HELPER_TOOL_NAMES as readonly string[]).includes(bare)
+        || (!bare.startsWith("default.") && codeModeGoalHelperBase(bare) !== undefined)
+        || (declaredCustom?.has(CODE_MODE_EXEC_TOOL_NAME) && isCodeModeMcpDirectName(bare)))
+      && !declared.has("default." + bare)
+      && !declared.has("default__" + bare)
+    ) {
+      candidate = bare;
+    }
+  }
+  if (!declared.has(CODE_MODE_EXEC_TOOL_NAME)) return candidate;
+  if (declared.has(candidate)) return candidate;
+  if (candidate === "apply_patch") return CODE_MODE_EXEC_TOOL_NAME;
   // When the catalog explicitly declares any legacy shell bridge name, the environment
   // genuinely exposes that tool — turn normalization off so a call is never mis-routed
   // to `exec`.
   if ((LEGACY_SHELL_BRIDGE_TOOL_NAMES as readonly string[]).some(legacy => declared.has(legacy))) {
-    return name;
+    return candidate;
   }
-  return (CODE_MODE_HELPER_TOOL_NAMES as readonly string[]).includes(name)
+  if ((CODE_MODE_HELPER_TOOL_NAMES as readonly string[]).includes(candidate)
+    // The default wrapper may be removed only by the guarded normalization above.
+    || (!candidate.startsWith("default.") && codeModeGoalHelperBase(candidate) !== undefined
+      && !declared.has("goals__" + codeModeGoalHelperBase(candidate))
+      && !declared.has("goals." + codeModeGoalHelperBase(candidate)))) {
+    return CODE_MODE_EXEC_TOOL_NAME;
+  }
+  // A direct `mcp__<server>__<tool>` call names a nested host tool the code-mode catalog
+  // never declares; `compileCodeModeHelperInput` turns it into the `tools.<name>(...)`
+  // exec body the model could have written itself.
+  return declaredCustom?.has(CODE_MODE_EXEC_TOOL_NAME) && isCodeModeMcpDirectName(candidate)
     ? CODE_MODE_EXEC_TOOL_NAME
-    : name;
+    : candidate;
 }
 
-/**
- * True when a declared catalog is the genuine Codex code-mode shape.
- *
- * `exec` is a name, not a guarantee. A catalog that lists `exec` NEXT TO a bare
- * `exec_command` or `shell_command` is the flat-bridge shape: there `exec` may be an
- * ordinary caller-defined tool, and nested `tools.*` helpers are not what it runs.
- * `normalizeDeclaredToolName` already refuses to reinterpret helper names in that shape,
- * and anything inferring code mode from the bare name owes the same check.
- */
+/** True when a declared catalog is the genuine Codex code-mode shape. */
 export function declaresCodeModeExec(declared: ReadonlySet<string> | undefined): boolean {
   if (!declared || !declared.has(CODE_MODE_EXEC_TOOL_NAME)) return false;
   return !(LEGACY_SHELL_BRIDGE_TOOL_NAMES as readonly string[]).some(legacy => declared.has(legacy));
@@ -178,11 +246,7 @@ export function createToolChoiceResolver(tools: readonly ToolIdentity[] | undefi
   };
 }
 
-/**
- * All tools that could be selected by one client-facing name. Bare logical names are included
- * here because they are a compatibility selector for namespaced tools, while wire and dotted
- * aliases come from `toolChoiceAliases`. A selector with more than one candidate is invalid.
- */
+/** All tools that could be selected by one client-facing name. */
 export function toolChoiceCandidates(
   tools: readonly Pick<OcxTool, "namespace" | "name">[] | undefined,
   name: string,
@@ -191,11 +255,7 @@ export function toolChoiceCandidates(
   return [...(buildToolChoiceCatalog(tools).sourceCandidatesByName.get(name) ?? [])];
 }
 
-/**
- * Newer Codex clients can select a tool nested in a namespace by its bare name. Resolve that
- * shorthand only when the request contains one tool with the logical name, so an ambiguous name
- * cannot authorize a tool from an unintended namespace.
- */
+/** Newer Codex clients can select a tool nested in a namespace by its bare name. */
 export function toolAllowedByChoice(
   tool: Pick<OcxTool, "namespace" | "name">,
   allowedTools: ReadonlySet<string>,
@@ -222,7 +282,10 @@ function toolAllowedByChoiceFromIndex(
   return false;
 }
 
-export function resolveToolChoiceWireName(tools: readonly Pick<OcxTool, "namespace" | "name">[] | undefined, name: string): string {
+export function resolveToolChoiceWireName(
+  tools: readonly ToolIdentity[] | undefined, name: string, choice?: OcxToolChoice,
+): string {
+  if (isQualifiedToolChoiceName(choice, name)) return name;
   const candidates = toolChoiceCandidates(tools, name);
   if (candidates.length === 1) {
     const match = candidates[0];
@@ -233,11 +296,7 @@ export function resolveToolChoiceWireName(tools: readonly Pick<OcxTool, "namespa
   return name;
 }
 
-/**
- * Whether `modelId` is in a per-provider classification list (e.g. `noVisionModels`). Matches the full
- * id, OR — for Ollama-style ids — the family before the ":size" tag, so a `gpt-oss` entry covers
- * `gpt-oss:120b`/`gpt-oss:20b`. Colon-less ids (e.g. `grok-build-0.1`) still match exactly only.
- */
+/** Whether `modelId` is in a per-provider classification list (e.g. `noVisionModels`). */
 export function modelInList(list: string[] | undefined, modelId: string): boolean {
   if (!list || list.length === 0) return false;
   if (list.includes(modelId)) return true;
@@ -245,15 +304,31 @@ export function modelInList(list: string[] | undefined, modelId: string): boolea
   return colon > 0 && list.includes(modelId.slice(0, colon));
 }
 
+interface QualifiedToolChoices {
+  /** Canonical wire names already resolved from explicit namespace and name coordinates. */
+  qualifiedToolNames?: readonly string[];
+}
+
 export type OcxToolChoice =
   | "auto"
   | "none"
   | "required"
-  | { name: string }
-  | { allowedTools: string[]; mode: "auto" | "required" };
+  | ({ name: string } & QualifiedToolChoices)
+  | ({ allowedTools: string[]; mode: "auto" | "required" } & QualifiedToolChoices);
 
-export function isAllowedToolChoice(value: OcxToolChoice | undefined): value is { allowedTools: string[]; mode: "auto" | "required" } {
+export function isAllowedToolChoice(value: OcxToolChoice | undefined): value is Extract<OcxToolChoice, { allowedTools: string[] }> {
   return typeof value === "object" && value !== null && "allowedTools" in value;
+}
+
+export function isQualifiedToolChoiceName(choice: OcxToolChoice | undefined, name: string): boolean {
+  return typeof choice === "object" && choice.qualifiedToolNames?.includes(name) === true;
+}
+
+export function requiresToolCall(choice: OcxToolChoice | undefined): boolean {
+  return choice === "required"
+    || (typeof choice === "object" && choice !== null && (
+      "name" in choice || ("mode" in choice && choice.mode === "required")
+    ));
 }
 
 /** Compile the request's tool-choice policy into a reusable advertisement/restoration predicate. */
@@ -265,9 +340,14 @@ export function toolChoiceToolPredicate(
   if (choice === "none") return () => false;
   if (isAllowedToolChoice(choice)) {
     const allowed = new Set(choice.allowedTools);
+    const qualified = new Set<string>();
+    for (const name of choice.qualifiedToolNames ?? []) {
+      if (allowed.delete(name)) qualified.add(name);
+    }
     const resolver = createToolChoiceResolver(tools);
-    return tool => resolver.allows(tool, allowed);
+    return tool => qualified.has(namespacedToolName(tool.namespace, tool.name)) || resolver.allows(tool, allowed);
   }
+  if (isQualifiedToolChoiceName(choice, choice.name)) return tool => namespacedToolName(tool.namespace, tool.name) === choice.name;
   if (!tools) return tool => toolChoiceAliases(tool).includes(choice.name);
   const resolver = createToolChoiceResolver(tools);
   return tool => resolver.selects(tool, choice.name);

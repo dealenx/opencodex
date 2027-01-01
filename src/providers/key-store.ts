@@ -1,136 +1,53 @@
-import { createRequire } from "node:module";
+import { isConfigWriteRefusal } from "../config/write-refusal";
 import { resolveEnvValue, saveConfigPreservingClaudeCode } from "../config";
 import type { OcxConfig, OcxProviderConfig } from "../types";
 import type { ProviderRegistryEntry } from "./registry";
+import { isGcpCredentialMaterial } from "../lib/gcp-adc";
+import {
+  KEYCHAIN_REFERENCE_PREFIX,
+  GCP_CREDENTIAL_MARKER_PREFIX,
+  invalidateResolvedProviderKeyCache,
+  isKeychainReference,
+  keychainAccount,
+  keychainReferenceBelongsToProvider,
+  probeProviderKeychain,
+  providerKeychainEntry,
+} from "./api-key-resolve";
 
-/** Shared with routing: a key-mode override is effective only while its key resolves. */
+// The read-path (reference predicates, the OS entry factory, resolveProviderApiKey, the probe and the
+// kind classification) lives in ./api-key-resolve -- a leaf module that reasoning-metadata can also
+// import without pulling the ../config barrel into its cycle-sensitive graph.
+export {
+  PROVIDER_KEYCHAIN_SERVICE,
+  isKeychainReference,
+  probeProviderKeychain,
+  providerKeyStoreKind,
+  resolveProviderApiKey,
+  setProviderKeychainEntryFactoryForTests,
+} from "./api-key-resolve";
+export type { ProviderKeychainEntry } from "./api-key-resolve";
+
+/** Shared with routing: a key-mode override is operator intent, not a credential probe. */
 export function providerUsesKeyAuthOverride(
   entry: Pick<ProviderRegistryEntry, "authKind" | "allowKeyAuthOverride">,
   provider: Pick<OcxProviderConfig, "authMode">,
-  resolvedKey: string | undefined,
 ): boolean {
   return entry.authKind === "oauth" && entry.allowKeyAuthOverride === true
-    && provider.authMode === "key" && typeof resolvedKey === "string" && resolvedKey.trim().length > 0;
+    && provider.authMode === "key";
 }
 
 /**
- * Opt-in OS keychain storage for provider API keys (#1221).
- *
- * `config.json` keeps only a reference (`keychain:<provider>` for the active key,
- * `keychain:<provider>/<pool id>` for pool entries); the secret lives in the OS credential store
- * under one service name. Reads are synchronous on purpose: `routedProviderConfig` and the
- * quota/compaction/catalog callers are all sync, and `@napi-rs/keyring` ships a sync `Entry`.
- *
- * Policy: a reference that cannot be resolved fails closed (no key) and is warned once per
- * account; nothing ever rewrites plaintext into config or its backups. Opting in verifies the
- * keychain by writing and reading back before the config is touched, so an unavailable store
- * (headless service, locked session) refuses rather than half-migrating.
+ * Opt-in OS keychain storage for provider API keys. `config.json` keeps only a reference
+ * (`keychain:<provider>` for the active key, `keychain:<provider>/<pool id>` for pool entries); the
+ * secret lives in the OS credential store under one service name. Opting in verifies the keychain by
+ * writing and reading back before the config is touched, so an unavailable store (headless service,
+ * locked session) refuses rather than half-migrating.
  */
 
-export const KEYCHAIN_REFERENCE_PREFIX = "keychain:";
-export const PROVIDER_KEYCHAIN_SERVICE = "opencodex.provider-api-key.v1";
-
-export interface ProviderKeychainEntry {
-  getPassword(): string | null;
-  setPassword(password: string): void;
-  deletePassword(): boolean;
-}
-
-export type ProviderKeychainEntryFactory = (service: string, account: string) => ProviderKeychainEntry;
-
-const nodeRequire = createRequire(import.meta.url);
-
-function defaultEntryFactory(service: string, account: string): ProviderKeychainEntry {
-  const { Entry } = nodeRequire("@napi-rs/keyring") as { Entry: new (s: string, a: string) => ProviderKeychainEntry };
-  return new Entry(service, account);
-}
-
-let entryFactory: ProviderKeychainEntryFactory = defaultEntryFactory;
-const resolvedCache = new Map<string, string>();
-const warnedAccounts = new Set<string>();
-
-/** Test seam: swap the OS entry for an in-memory one and drop caches. */
-export function setProviderKeychainEntryFactoryForTests(factory: ProviderKeychainEntryFactory | null): void {
-  entryFactory = factory ?? defaultEntryFactory;
-  resolvedCache.clear();
-  warnedAccounts.clear();
-}
-
-export function isKeychainReference(value: string | undefined): value is string {
-  return typeof value === "string" && value.startsWith(KEYCHAIN_REFERENCE_PREFIX) && value.length > KEYCHAIN_REFERENCE_PREFIX.length;
-}
-
-function keychainAccount(reference: string): string {
-  return reference.slice(KEYCHAIN_REFERENCE_PREFIX.length);
-}
-
-/**
- * A reference belongs to `name` only when its account is that provider's own active account
- * or one of its pool accounts. `storeProviderKeyInKeychain` writes exactly those two shapes,
- * so anything else in a provider's config names another provider's secret.
- */
-function keychainReferenceBelongsToProvider(reference: string, name: string): boolean {
-  const account = keychainAccount(reference);
-  return account === name || account.startsWith(`${name}/`);
-}
-
-function readKeychain(account: string): string | undefined {
-  const cached = resolvedCache.get(account);
-  if (cached !== undefined) return cached;
-  try {
-    const value = entryFactory(PROVIDER_KEYCHAIN_SERVICE, account).getPassword();
-    if (typeof value === "string" && value.trim()) {
-      resolvedCache.set(account, value);
-      return value;
-    }
-  } catch {
-    // fall through to the single warning below
-  }
-  if (!warnedAccounts.has(account)) {
-    warnedAccounts.add(account);
-    console.warn(`[opencodex] provider key reference keychain:${account} could not be read from the OS keychain; requests for this provider have no credential until the keychain is available (no plaintext fallback)`);
-  }
-  return undefined;
-}
-
-/**
- * Single resolver for provider key material: env references, keychain references, or the
- * literal value. Every request-time read of `apiKey` goes through here.
- */
-export function resolveProviderApiKey(value: string | undefined): string | undefined {
-  if (!value) return undefined;
-  if (isKeychainReference(value)) return readKeychain(keychainAccount(value));
-  return resolveEnvValue(value);
-}
-
-export type ProviderKeyStoreKind = "keychain" | "env" | "file" | "none";
-
-export function providerKeyStoreKind(provider: Pick<OcxProviderConfig, "apiKey"> | undefined): ProviderKeyStoreKind {
-  const key = provider?.apiKey;
-  if (!key) return "none";
-  if (isKeychainReference(key)) return "keychain";
-  if (/^\$\{?\w+\}?$/.test(key)) return "env";
-  return "file";
-}
-
-/** Probe the OS keychain with a throwaway account: write, read back, delete. */
-export function probeProviderKeychain(): { available: true } | { available: false; reason: string } {
-  const account = `probe-${process.pid}-${Date.now()}`;
-  try {
-    const entry = entryFactory(PROVIDER_KEYCHAIN_SERVICE, account);
-    entry.setPassword("ok");
-    const back = entry.getPassword();
-    try { entry.deletePassword(); } catch { /* best effort */ }
-    if (back !== "ok") return { available: false, reason: "keychain read-back did not match" };
-    return { available: true };
-  } catch (error) {
-    return { available: false, reason: error instanceof Error ? error.message : "keychain unavailable" };
-  }
-}
-
-function writeVerified(account: string, secret: string): void {
-  const entry = entryFactory(PROVIDER_KEYCHAIN_SERVICE, account);
+function writeVerified(account: string, secret: string, onWritten?: () => void): void {
+  const entry = providerKeychainEntry(account);
   entry.setPassword(secret);
+  onWritten?.();
   if (entry.getPassword() !== secret) throw new Error(`keychain read-back mismatch for ${account}`);
 }
 
@@ -148,20 +65,44 @@ export function storeProviderKeyInKeychain(config: OcxConfig, name: string): { o
   const probe = probeProviderKeychain();
   if (!probe.available) return { ok: false, error: `OS keychain unavailable: ${probe.reason}`, status: 503 };
 
-  const written: string[] = [];
+  const writes: { account: string; secret: string; previous: string | null; done: boolean }[] = [];
+  const store = (account: string, secret: string): void => {
+    const write = { account, secret, previous: providerKeychainEntry(account).getPassword(), done: false };
+    writes.push(write);
+    writeVerified(account, secret, () => { write.done = true; });
+  };
+  /** Another OpenCodex home can use the same entry. */
+  const undoKeychain = (): void => {
+    let left = 0;
+    const settled = new Set<string>();
+    for (const { account, secret, previous, done } of writes.toReversed()) {
+      if (settled.has(account)) continue;
+      try {
+        const entry = providerKeychainEntry(account), current = entry.getPassword();
+        if (!done && current === previous) continue;
+        if (current !== secret) settled.add(account);
+        else if (previous === null) entry.deletePassword();
+        else entry.setPassword(previous);
+      } catch {
+        settled.add(account);
+        left += 1;
+      }
+    }
+    if (left > 0) console.warn(`⚠️  ${left} new key(s) of a provider could not be removed from the OS keychain. config.json still holds them too.`);
+  };
   const planned: Array<() => void> = [];
+  const [activeBefore, poolBefore] = [provider.apiKey, (provider.apiKeyPool ?? []).map(entry => entry.key)];
   const pool = provider.apiKeyPool ?? [];
   try {
     for (const entry of pool) {
-      if (isKeychainReference(entry.key)) continue;
+      if (entry.key.startsWith(GCP_CREDENTIAL_MARKER_PREFIX) || isKeychainReference(entry.key)) continue;
       const secret = resolveEnvValue(entry.key);
       if (!secret) continue; // unresolved env reference stays as-is
       const account = `${name}/${entry.id}`;
-      writeVerified(account, secret);
-      written.push(account);
+      store(account, secret);
       planned.push(() => { entry.key = `${KEYCHAIN_REFERENCE_PREFIX}${account}`; });
     }
-    if (provider.apiKey && !isKeychainReference(provider.apiKey)) {
+    if (provider.apiKey && !provider.apiKey.startsWith(GCP_CREDENTIAL_MARKER_PREFIX) && !isKeychainReference(provider.apiKey)) {
       const active = pool.find(e => e.key === provider.apiKey || (isKeychainReference(e.key) && false));
       const secret = resolveEnvValue(provider.apiKey);
       if (secret) {
@@ -169,26 +110,33 @@ export function storeProviderKeyInKeychain(config: OcxConfig, name: string): { o
           // Mirror the pool reference so failover keeps comparing equal strings.
           planned.push(() => { provider.apiKey = `${KEYCHAIN_REFERENCE_PREFIX}${name}/${active.id}`; });
         } else {
-          writeVerified(name, secret);
-          written.push(name);
+          store(name, secret);
           planned.push(() => { provider.apiKey = `${KEYCHAIN_REFERENCE_PREFIX}${name}`; });
         }
       }
     }
   } catch (error) {
-    for (const account of written) {
-      try { entryFactory(PROVIDER_KEYCHAIN_SERVICE, account).deletePassword(); } catch { /* best effort */ }
-    }
+    undoKeychain();
     return { ok: false, error: `OS keychain write failed: ${error instanceof Error ? error.message : "unknown"}`, status: 503 };
   }
   for (const apply of planned) apply();
-  resolvedCache.clear();
-  warnedAccounts.clear();
-  saveConfigPreservingClaudeCode(config);
-  return { ok: true, moved: written.length };
+  invalidateResolvedProviderKeyCache({ preservePassiveKeychainProofs: true });
+  try {
+    saveConfigPreservingClaudeCode(config);
+  } catch (error) {
+    // Refused before anything was written: config.json still holds the keys, so no copy may stay behind.
+    if (isConfigWriteRefusal(error)) {
+      provider.apiKey = activeBefore;
+      pool.forEach((entry, index) => { entry.key = poolBefore[index]!; });
+      undoKeychain();
+      invalidateResolvedProviderKeyCache({ preservePassiveKeychainProofs: true });
+    }
+    throw error;
+  }
+  return { ok: true, moved: writes.length };
 }
 
-/** Reverse of `storeProviderKeyInKeychain`: read every reference back, write plaintext, delete items. */
+/** Reverse of `storeProviderKeyInKeychain`: read every reference back, persist plaintext, then delete the items. */
 export function restoreProviderKeyFromKeychain(config: OcxConfig, name: string): { ok: true; restored: number } | { ok: false; error: string; status: number } {
   const provider = config.providers[name];
   if (!provider) return { ok: false, error: "unknown provider", status: 404 };
@@ -211,19 +159,22 @@ export function restoreProviderKeyFromKeychain(config: OcxConfig, name: string):
     const account = keychainAccount(ref);
     if (resolved.has(account)) continue;
     let value: string | null = null;
-    try { value = entryFactory(PROVIDER_KEYCHAIN_SERVICE, account).getPassword(); } catch { value = null; }
+    try { value = providerKeychainEntry(account).getPassword(); } catch { value = null; }
     if (!value) return { ok: false, error: `OS keychain has no readable secret for ${ref}; config left unchanged`, status: 503 };
+    if (isGcpCredentialMaterial(value)) {
+      return { ok: false, error: "GCP credentials must remain in the OS store; use a gcp-sa reference. Config left unchanged", status: 400 };
+    }
     resolved.set(account, value);
   }
   for (const entry of pool) {
     if (isKeychainReference(entry.key)) entry.key = resolved.get(keychainAccount(entry.key))!;
   }
   if (isKeychainReference(provider.apiKey)) provider.apiKey = resolved.get(keychainAccount(provider.apiKey))!;
-  for (const account of resolved.keys()) {
-    try { entryFactory(PROVIDER_KEYCHAIN_SERVICE, account).deletePassword(); } catch { /* best effort */ }
-  }
-  resolvedCache.clear();
-  warnedAccounts.clear();
+  invalidateResolvedProviderKeyCache({ preservePassiveKeychainProofs: true });
   saveConfigPreservingClaudeCode(config);
+  for (const account of resolved.keys()) {
+    try { providerKeychainEntry(account).deletePassword(); } catch { /* best effort */ }
+  }
+  invalidateResolvedProviderKeyCache({ preservePassiveKeychainProofs: true });
   return { ok: true, restored: resolved.size };
 }

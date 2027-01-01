@@ -1,43 +1,27 @@
-/**
- * Keyed collapse persistence for the dashboard's collapsible group surfaces.
- *
- * Each surface passes its own storage key: the surfaces collapse different things, and
- * sharing one key would make collapsing "opus" on the Claude Desktop page collapse a
- * provider literally named "opus" on the Models page.
- *
- * Collapse is view state and must stay that way. On the Desktop page `modelsByFamily`
- * and `effectiveDefaults` keep seeing every model regardless of what is folded — see the
- * comment in claude-desktop-lane.ts: narrowing the source arrays would let a view
- * control change which model Claude Desktop actually resolves.
- */
-
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
 }
 
-export interface CollapseStore {
-  /**
-   * `null` means "no stored preference" — the caller applies its own default. An empty
-   * Set is NOT the same thing: it is the user having explicitly opened everything, and
-   * it must survive a reload.
-   */
+interface CollapseStore {
   read(storage?: StorageLike): Set<string> | null;
   write(collapsed: ReadonlySet<string>, storage?: StorageLike): void;
 }
 
 function resolveStorage(storage?: StorageLike): StorageLike | undefined {
   if (storage) return storage;
-  // SSR/test environments without a DOM: no storage is a valid state, not an error.
+  // SSR/test environments without a DOM: no storage is a valid state, not an error. Reading the
+  // global can itself throw (a SecurityError when site storage is blocked), so callers resolve
+  // it inside their try.
   return typeof localStorage === "undefined" ? undefined : localStorage;
 }
 
 export function makeCollapseStore(key: string): CollapseStore {
   return {
     read(storage) {
-      const store = resolveStorage(storage);
-      if (!store) return null;
       try {
+        const store = resolveStorage(storage);
+        if (!store) return null;
         const saved = store.getItem(key);
         if (saved === null) return null;
         const parsed = JSON.parse(saved) as unknown;
@@ -52,12 +36,12 @@ export function makeCollapseStore(key: string): CollapseStore {
       }
     },
     write(collapsed, storage) {
-      const store = resolveStorage(storage);
-      if (!store) return;
       try {
+        const store = resolveStorage(storage);
+        if (!store) return;
         store.setItem(key, JSON.stringify([...collapsed]));
       } catch {
-        /* quota / private-mode — collapse is a preference, never a hard failure */
+        /* blocked storage, quota, private mode — collapse is a preference, never a hard failure */
       }
     },
   };

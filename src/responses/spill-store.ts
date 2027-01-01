@@ -1,3 +1,5 @@
+import { restoreLoweredAgentMessages } from "./item-provenance";
+import { validReplayOwnerKey } from "./state/replay-owner";
 import {
   chmodSync,
   closeSync,
@@ -13,10 +15,12 @@ import {
   readFileSync,
   unlinkSync,
   writeSync,
+  type Stats,
 } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
-import { getConfigDir } from "../config";
+import { forgetUnsavedSpill, noteUnsavedSpill, spillHome, writableSpillHome } from "./spill-home";
+import { realDirectory } from "../lib/write-destination";
 import {
   forgetEphemeralSecretPath,
   forgetHardenedSecretPath,
@@ -28,12 +32,27 @@ import {
 } from "../lib/windows-secret-acl";
 import { isValidProviderContinuationOwner } from "./provider-continuation";
 import type { OcxProviderContinuationState } from "../types";
+import { decodeResponseSpill, encodeResponseSpill } from "./state/spill-codec";
 
 export const RESPONSE_SPILL_VERSION = 1;
 export const RESPONSE_SPILL_DIR_NAME = "responses-state-spill";
 export const RESPONSE_SPILL_ORPHAN_GRACE_MS = 15 * 60_000;
 export const RESPONSE_SPILL_SCAN_MAX = 4_096;
 export const RESPONSE_SPILL_CLEANUP_MAX = 512;
+// The liveness-tick sweep runs synchronously on the serving event loop every
+// 60 s, so it gets a tighter bound than the startup pass that blocks one call.
+export const PERIODIC_SPILL_SWEEP_OPTS = {
+  scanMax: 512,
+  cleanupMax: 64,
+  deadlineMs: 25,
+} as const;
+
+/** Open directory iterator the next liveness-tick sweep resumes from; null
+ *  after a full pass, an iteration error, or a directory change. Holding the
+ *  real iterator (instead of an offset re-skipped from a fresh opendir) keeps
+ *  each tick's cost bounded by its own budget, so a slow enumeration cannot
+ *  pin the cursor at the same prefix forever. */
+let periodicSweepCursor: { dir: string; scan: SpillDirScan } | null = null;
 
 const RESPONSE_SPILL_PUBLISH_RETRIES = 64;
 const OWNED_SPILL_NAME = /^([A-Za-z0-9._-]{1,80})\.([0-9a-f]{12})\.([0-9a-f]{24})\.(\d+)\.(\d+)\.spill\.json$/;
@@ -44,7 +63,9 @@ export interface ResponseSpillPayload {
   responseId: string;
   createdAt: number;
   clientThreadId?: string;
+  replayOwnerKey?: string;
   items: unknown[];
+  loweredAgentIndices?: number[];
   /**
    * Index in `items` where the provider output begins, used by replay-overlap detection
    * in state.ts. Optional so a payload written before this field still loads (it simply
@@ -57,6 +78,7 @@ export interface ResponseSpillPayload {
    */
   providerOutputStart?: number;
   providers?: OcxProviderContinuationState;
+  unforcedStoreFalse?: boolean;
 }
 
 export interface ResponseSpillRef {
@@ -95,6 +117,8 @@ export interface ResponseSpillCleanupResult {
   removed: number;
   failed: number;
   bytesRemoved: number;
+  /** The scan reached the end of the directory. */
+  exhausted?: boolean;
 }
 
 export interface ResponseSpillIoForTest {
@@ -159,6 +183,23 @@ function spillNow(): number {
   return spillNowOverride?.() ?? Date.now();
 }
 
+/**
+ * The spill deadline clock, shared with the shutdown drain in `state/spill-queue.ts`.
+ *
+ * Every deadline the shutdown path enforces has to read the same clock the work it
+ * budgets reads. When the drain measured its reserve on `Date.now()` while the ACL
+ * harden it was budgeting ran on this injected clock, a test could freeze the clock,
+ * believe it had removed wall time from the case, and still lose an 80 ms reserve to
+ * real elapsed time on a loaded runner — which is what turned
+ * `shutdown fallback prices the job-owned superseded generation before publishing`
+ * red on macOS 2/2 in run 35137850114 while the assertion it was written for never ran.
+ *
+ * Production is unchanged: with no override installed this is `Date.now()`.
+ */
+export function responseSpillNow(): number {
+  return spillNow();
+}
+
 function record(event: "write" | "fsync" | "close" | "harden" | "publish" | "dir-fsync" | "stub-swap"): void {
   spillIoForTest?.record?.(event);
 }
@@ -193,8 +234,13 @@ export function noteStubSwapForTest(): void {
   record("stub-swap");
 }
 
-export function responseSpillDirectory(dir = getConfigDir()): string {
-  return join(dir, RESPONSE_SPILL_DIR_NAME);
+/**
+ * Where the spill files of a config directory are, without the links that lead to it. A link can move
+ * while a file is written. Every use of a spill file goes through here, because permission checks and
+ * failed deletions are remembered by path, so a file must not have a second one.
+ */
+export function responseSpillDirectory(dir = spillHome()): string {
+  return join(realDirectory(dir), RESPONSE_SPILL_DIR_NAME);
 }
 
 function sha256(value: string | Uint8Array): string {
@@ -459,13 +505,15 @@ function serializedSpill(
     responseId,
     createdAt: state.createdAt,
     ...(state.clientThreadId ? { clientThreadId: state.clientThreadId } : {}),
+    ...(state.replayOwnerKey ? { replayOwnerKey: state.replayOwnerKey } : {}),
     items: state.items,
     ...(state.providerOutputStart !== undefined ? { providerOutputStart: state.providerOutputStart } : {}),
     ...(state.providers ? { providers: state.providers } : {}),
+    ...(state.unforcedStoreFalse ? { unforcedStoreFalse: state.unforcedStoreFalse } : {}),
   };
   const serialized = JSON.stringify(payload);
   if (serialized === undefined) throw new Error("Response spill serialization failed");
-  const bytes = Buffer.from(serialized, "utf8");
+  const bytes = encodeResponseSpill(Buffer.from(serialized, "utf8"), responseSpillPayloadCap());
   const digest = sha256(bytes);
   return {
     bytes,
@@ -515,12 +563,15 @@ function validPayload(value: unknown, responseId: string): value is ResponseSpil
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const payload = value as Record<string, unknown>;
   const keys = Object.keys(payload);
-  if (keys.some(key => !["version", "responseId", "createdAt", "clientThreadId", "items", "providerOutputStart", "providers"].includes(key))) return false;
+  if (keys.some(key => !["version", "responseId", "createdAt", "clientThreadId", "replayOwnerKey", "items", "loweredAgentIndices", "providerOutputStart", "providers", "unforcedStoreFalse"].includes(key))) return false;
   if (payload.version !== 1 || payload.responseId !== responseId) return false;
   if (typeof payload.createdAt !== "number" || !Number.isFinite(payload.createdAt)) return false;
   if (payload.clientThreadId !== undefined
     && (typeof payload.clientThreadId !== "string" || payload.clientThreadId.trim().length === 0)) return false;
+  if (payload.replayOwnerKey !== undefined && !validReplayOwnerKey(payload.replayOwnerKey)) return false;
+  if (payload.unforcedStoreFalse !== undefined && typeof payload.unforcedStoreFalse !== "boolean") return false;
   if (!Array.isArray(payload.items)) return false;
+  if (payload.unforcedStoreFalse === true && payload.providerOutputStart === undefined) return false;
   // A malformed boundary must degrade to "never skip", never to a bad index: reject the
   // payload outright so materialization treats it as corrupt rather than trusting it.
   if (payload.providerOutputStart !== undefined) {
@@ -538,7 +589,8 @@ function validPayload(value: unknown, responseId: string): value is ResponseSpil
       if (!providerState || typeof providerState !== "object" || Array.isArray(providerState)) return false;
     }
   }
-  return true;
+  // Earlier pilot builds stored indices here. New writes keep them in the snapshot stub.
+  return payload.loweredAgentIndices === undefined || restoreLoweredAgentMessages(payload.items, payload.loweredAgentIndices);
 }
 
 export function writeResponseSpillDurably(
@@ -551,7 +603,7 @@ export function writeResponseSpillDurably(
   try {
     const aclBudget = spillAclBudget(options.aclBudgetMs);
     const { bytes, digest, idDigest, contentDigest } = serializedSpill(responseId, state);
-    const dir = responseSpillDirectory();
+    const dir = responseSpillDirectory(writableSpillHome());
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     harden(dir, 0o700, aclBudget);
 
@@ -575,6 +627,7 @@ export function writeResponseSpillDurably(
         fsyncDirectoryBestEffort(dir);
         unlinkEphemeral(publishTempPath);
         tempPath = null;
+        noteUnsavedSpill(fileName);
         return { version: 1, fileName, digest, payloadBytes: bytes.byteLength };
       } catch (error) {
         if (isErrno(error, "EEXIST")) continue;
@@ -614,7 +667,7 @@ export async function writeResponseSpillDurablyAsync(
   try {
     throwIfPublicationSuperseded(publicationControl);
     const { bytes, digest, idDigest, contentDigest } = serializedSpill(responseId, state);
-    const dir = responseSpillDirectory();
+    const dir = responseSpillDirectory(writableSpillHome());
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     await hardenAsync(dir, 0o700, aclBudget, options.retryTimedOutOnce === true);
     throwIfPublicationSuperseded(publicationControl);
@@ -655,6 +708,7 @@ export async function writeResponseSpillDurablyAsync(
           publicationControl.tempPath = null;
           publicationControl.destinationPath = null;
         }
+        noteUnsavedSpill(fileName);
         return { version: 1, fileName, digest, payloadBytes: bytes.byteLength };
       } catch (error) {
         if (publicationControl?.superseded) throw error;
@@ -717,8 +771,9 @@ export function readResponseSpill(responseId: string, ref: ResponseSpillRef): Re
   }
   if (bytes.byteLength !== ref.payloadBytes || sha256(bytes) !== ref.digest) return { ok: false, reason: "corrupt" };
   try {
-    const payload = JSON.parse(bytes.toString("utf8")) as unknown;
-    return validPayload(payload, responseId) ? { ok: true, payload } : { ok: false, reason: "corrupt" };
+    const decoded = decodeResponseSpill(bytes, responseSpillPayloadCap());
+    if (!decoded.ok) return decoded;
+    return validPayload(decoded.payload, responseId) ? { ok: true, payload: decoded.payload } : { ok: false, reason: "corrupt" };
   } catch {
     return { ok: false, reason: "corrupt" };
   }
@@ -727,63 +782,216 @@ export function readResponseSpill(responseId: string, ref: ResponseSpillRef): Re
 export function deleteResponseSpill(ref: ResponseSpillRef): void {
   if (!validSpillRef(ref)) return;
   const dir = responseSpillDirectory();
+  const path = join(dir, ref.fileName);
   try {
-    unlink(join(dir, ref.fileName));
+    unlink(path);
+    forgetUnsavedSpill(ref.fileName);
     fsyncDirectoryBestEffort(dir);
-  } catch { /* best effort */ }
+  } catch (error) {
+    // Still best effort, but no longer invisible: a file a failed unlink left behind occupies
+    // the volume, so the accounting owner keeps pricing it until the path is gone (#6747).
+    if (!isErrno(error, "ENOENT")) spillUnlinkFailureObserver?.(path, ref.payloadBytes);
+  }
+}
+
+type SpillUnlinkFailureObserver = (path: string, bytes: number) => void;
+let spillUnlinkFailureObserver: SpillUnlinkFailureObserver | null = null;
+
+/** The owner of spill accounting registers here so a failed unlink cannot under-report disk use. */
+export function setResponseSpillUnlinkFailureObserver(next: SpillUnlinkFailureObserver | null): void {
+  spillUnlinkFailureObserver = next;
+}
+
+type SpillDirNameKind = "spill" | "temp";
+
+/** Directory-iteration plumbing shared by reclaim and the dry-run inspector.
+ *  ONE loop serves both the real directory handle and the injected test seam
+ *  (review C2-2: two duplicated loops let the test prove only its own copy).
+ *  Callers must request the next name strictly AFTER their scan-cap check, so
+ *  entry SCAN_MAX+1 is never requested from either source. */
+interface SpillDirScan { nextName: () => string | null; close: () => void }
+
+function openSpillDirScan(dir: string): SpillDirScan | null {
+  let handle: ReturnType<typeof opendirSync> | null = null;
+  const injected = spillIoForTest?.readdirEntry;
+  if (!injected) {
+    try { handle = opendirSync(dir); } catch { return null; }
+  }
+  return {
+    nextName: () => {
+      if (injected) return injected();
+      const entry = handle!.readSync();
+      return entry ? entry.name : null;
+    },
+    close: () => { try { handle?.closeSync(); } catch { /* best effort */ } },
+  };
+}
+
+/** Orphan predicate, name half: a spill-shaped name nobody references. Shared by
+ *  reclaim and the dry-run inspector so the report and the unlink cannot disagree. */
+function orphanSpillNameKind(name: string, referencedFileNames: ReadonlySet<string>): SpillDirNameKind | null {
+  if (referencedFileNames.has(name)) return null;
+  if (OWNED_SPILL_NAME.test(name)) return "spill";
+  if (OWNED_SPILL_TEMP_NAME.test(name)) return "temp";
+  return null;
+}
+
+/** Orphan predicate, stat half: a regular file (never a symlink) past the grace window. */
+function spillEntryPastGrace(stat: Stats, graceMs: number): boolean {
+  return stat.isFile() && !stat.isSymbolicLink() && Date.now() - stat.mtimeMs >= graceMs;
+}
+
+export interface ResponseSpillDirInspection {
+  scanned: number;
+  /** The walk stopped at RESPONSE_SPILL_SCAN_MAX, so every count describes a
+   *  prefix of the directory and the real totals are higher. */
+  truncated: boolean;
+  /** Every regular file present, spill-shaped or not — the honest disk total. */
+  files: number;
+  bytes: number;
+  /** Regular files named in the caller's referenced set. */
+  ownedFiles: number;
+  ownedBytes: number;
+  /** Spill/temp-shaped regular files unreferenced and past the orphan grace. */
+  orphanFiles: number;
+  orphanBytes: number;
+  /** Set when a newer build wrote the snapshot: `orphanFiles` may then count files that build still needs. */
+  formatRefusal?: string;
+}
+
+/**
+ * Dry-run counterpart of recoverOrphanedResponseSpills: same directory walk and
+ * the same orphan predicate, but it counts and never unlinks. It stats every
+ * entry (bounded by RESPONSE_SPILL_SCAN_MAX) because `bytes` is the disk total
+ * an operator sizes the directory by — reclaim only stats orphan candidates.
+ */
+export function inspectResponseSpillDir(
+  referencedFileNames: ReadonlySet<string>,
+  dir = responseSpillDirectory(),
+  opts?: { graceMs?: number },
+): ResponseSpillDirInspection {
+  const result: ResponseSpillDirInspection = {
+    scanned: 0, truncated: false, files: 0, bytes: 0,
+    ownedFiles: 0, ownedBytes: 0, orphanFiles: 0, orphanBytes: 0,
+  };
+  const graceMs = opts?.graceMs ?? RESPONSE_SPILL_ORPHAN_GRACE_MS;
+  const scan = openSpillDirScan(dir);
+  if (!scan) return result;
+  try {
+    while (result.scanned < RESPONSE_SPILL_SCAN_MAX) {
+      const name = scan.nextName();
+      if (name === null) break;
+      result.scanned += 1;
+      const path = join(dir, name);
+      let stat: Stats;
+      try { stat = lstatSync(path); } catch { continue; }
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      result.files += 1;
+      result.bytes += stat.size;
+      if (referencedFileNames.has(name)) {
+        result.ownedFiles += 1;
+        result.ownedBytes += stat.size;
+      } else if (orphanSpillNameKind(name, referencedFileNames) !== null && spillEntryPastGrace(stat, graceMs)) {
+        result.orphanFiles += 1;
+        result.orphanBytes += stat.size;
+      }
+    }
+  } finally {
+    scan.close();
+  }
+  result.truncated = result.scanned >= RESPONSE_SPILL_SCAN_MAX;
+  return result;
 }
 
 export function recoverOrphanedResponseSpills(
   referencedFileNames: ReadonlySet<string>,
   dir = responseSpillDirectory(),
-  opts?: { graceMs?: number },
+  opts?: { graceMs?: number; scanMax?: number; cleanupMax?: number; deadlineMs?: number },
+): ResponseSpillCleanupResult {
+  const scan = openSpillDirScan(dir);
+  if (!scan) return { scanned: 0, removed: 0, failed: 0, bytesRemoved: 0 };
+  try {
+    return reclaimFromSpillDirScan(scan, referencedFileNames, dir, opts);
+  } finally {
+    scan.close();
+  }
+}
+
+/** Reclaim loop over an already-open scan. It never reads a name it will not
+ *  process, so a caller that keeps the scan open resumes at the first entry the
+ *  previous call left untouched. Throws only if the iterator itself throws. */
+function reclaimFromSpillDirScan(
+  scan: SpillDirScan,
+  referencedFileNames: ReadonlySet<string>,
+  dir: string,
+  opts?: { graceMs?: number; scanMax?: number; cleanupMax?: number; deadlineMs?: number },
 ): ResponseSpillCleanupResult {
   const result: ResponseSpillCleanupResult = { scanned: 0, removed: 0, failed: 0, bytesRemoved: 0 };
   const graceMs = opts?.graceMs ?? RESPONSE_SPILL_ORPHAN_GRACE_MS;
-  // ONE loop serves both the real directory handle and the injected test seam
-  // (review C2-2: two duplicated loops let the test prove only its own copy).
-  // The reader is called strictly AFTER the scan-cap check, so entry
-  // SCAN_MAX+1 is never requested from either source.
-  let handle: ReturnType<typeof opendirSync> | null = null;
-  const injected = spillIoForTest?.readdirEntry;
-  if (!injected) {
-    try { handle = opendirSync(dir); } catch { return result; }
-  }
-  const nextName = (): string | null => {
-    if (injected) return injected();
-    const entry = handle!.readSync();
-    return entry ? entry.name : null;
-  };
-  try {
-    while (result.scanned < RESPONSE_SPILL_SCAN_MAX) {
-      const name = nextName();
-      if (name === null) break;
-      result.scanned += 1;
-      if (result.removed + result.failed >= RESPONSE_SPILL_CLEANUP_MAX) break;
-      const spillMatch = OWNED_SPILL_NAME.exec(name);
-      const isOwnedTemp = OWNED_SPILL_TEMP_NAME.test(name);
-      if ((!spillMatch && !isOwnedTemp) || referencedFileNames.has(name)) continue;
-      const path = join(dir, name);
-      let stat: ReturnType<typeof lstatSync>;
-      try { stat = lstatSync(path); } catch { continue; }
-      if (!stat.isFile() || stat.isSymbolicLink() || Date.now() - stat.mtimeMs < graceMs) continue;
-      try {
-        // Orphaned publish temps get the full ephemeral release; stable
-        // orphaned spills keep destination-keyed timeout memos.
-        if (isOwnedTemp) unlinkEphemeral(path);
-        else unlink(path);
-        result.removed += 1;
-        result.bytesRemoved += stat.size;
-      } catch {
-        result.failed += 1;
-      }
+  const scanMax = opts?.scanMax ?? RESPONSE_SPILL_SCAN_MAX;
+  const cleanupMax = opts?.cleanupMax ?? RESPONSE_SPILL_CLEANUP_MAX;
+  const deadline = opts?.deadlineMs === undefined ? Infinity : Date.now() + opts.deadlineMs;
+  while (result.scanned < scanMax && result.removed + result.failed < cleanupMax && Date.now() < deadline) {
+    const name = scan.nextName();
+    if (name === null) { result.exhausted = true; break; }
+    result.scanned += 1;
+    const orphanKind = orphanSpillNameKind(name, referencedFileNames);
+    if (orphanKind === null) continue;
+    const path = join(dir, name);
+    let stat: Stats;
+    try { stat = lstatSync(path); } catch { continue; }
+    if (!spillEntryPastGrace(stat, graceMs)) continue;
+    try {
+      // Orphaned publish temps get the full ephemeral release; stable
+      // orphaned spills keep destination-keyed timeout memos.
+      if (orphanKind === "temp") unlinkEphemeral(path);
+      else unlink(path);
+      result.removed += 1;
+      result.bytesRemoved += stat.size;
+    } catch {
+      result.failed += 1;
     }
-  } finally {
-    try { handle?.closeSync(); } catch { /* best effort */ }
   }
   return result;
 }
 
 export function responseSpillExistsForTests(ref: ResponseSpillRef): boolean {
   return validSpillRef(ref) && existsSync(join(responseSpillDirectory(), ref.fileName));
+}
+
+/**
+ * Bounded liveness-tick reclaim that resumes where the previous tick stopped,
+ * so orphans behind the first `scanMax` owned entries are still reached. The
+ * directory iterator stays open between ticks; it is dropped at end of
+ * directory, on an iteration error, or when the spill directory changes.
+ */
+export function sweepOrphanedResponseSpillsPeriodically(
+  referencedFileNames: ReadonlySet<string>,
+  dir = responseSpillDirectory(),
+): ResponseSpillCleanupResult {
+  if (periodicSweepCursor && periodicSweepCursor.dir !== dir) closePeriodicSweepCursor();
+  if (!periodicSweepCursor) {
+    const scan = openSpillDirScan(dir);
+    if (!scan) return { scanned: 0, removed: 0, failed: 0, bytesRemoved: 0 };
+    periodicSweepCursor = { dir, scan };
+  }
+  let result: ResponseSpillCleanupResult;
+  try {
+    result = reclaimFromSpillDirScan(periodicSweepCursor.scan, referencedFileNames, dir, PERIODIC_SPILL_SWEEP_OPTS);
+  } catch {
+    closePeriodicSweepCursor();
+    return { scanned: 0, removed: 0, failed: 0, bytesRemoved: 0 };
+  }
+  // A full pass restarts from a fresh listing so files created mid-pass are seen.
+  if (result.exhausted) closePeriodicSweepCursor();
+  return result;
+}
+
+function closePeriodicSweepCursor(): void {
+  periodicSweepCursor?.scan.close();
+  periodicSweepCursor = null;
+}
+
+export function resetPeriodicSpillSweepCursorForTests(): void {
+  closePeriodicSweepCursor();
 }

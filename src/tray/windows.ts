@@ -1,4 +1,5 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
+import { holderPidMayBeAlive } from "../lib/process-holder.mjs";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -19,6 +20,9 @@ const TRAY_ICON_FILES = [
   "opencodex-tray-online.ico",
   "opencodex-tray-warning.ico",
   "opencodex-tray-offline.ico",
+  "opencodex-tray-online-update.ico",
+  "opencodex-tray-warning-update.ico",
+  "opencodex-tray-offline-update.ico",
 ] as const;
 
 export interface WindowsTrayEntry {
@@ -66,6 +70,25 @@ function installedTrayScriptPath(): string {
 
 function installedTrayIconPaths(): string[] {
   return TRAY_ICON_FILES.map(name => join(getConfigDir(), name));
+}
+
+/**
+ * Files an installed tray must still have for its registration to count as ours.
+ *
+ * The dotted update icons arrived after the tray shipped, so an install made by an older
+ * release has only the three base icons. Requiring all six here classified that install as
+ * stale, and the updater then stopped the tray without reinstalling it (trayWasInstalled was
+ * false). The dotted icons stay in the install, rollback and uninstall lists; the tray script
+ * falls back to the base icon when one is missing, and the next `tray install` adds them.
+ */
+export function windowsTrayRequiredFilesPresent(
+  state: Pick<WindowsTrayEntry, "bun" | "cli" | "script"> & { launcherPath?: string },
+  iconPaths: readonly string[],
+  exists: (path: string) => boolean = existsSync,
+): boolean {
+  const baseIcons = iconPaths.filter(path => !/-update\.ico$/i.test(path));
+  return [state.bun, state.cli, state.script, ...(state.launcherPath ? [state.launcherPath] : []), ...baseIcons]
+    .every(path => exists(path));
 }
 
 export function windowsTrayStatePathsOwned(
@@ -417,8 +440,9 @@ function readHeartbeat(): { pid: number; hostPid?: number; timestamp: number } |
   }
 }
 
+/** False only on ESRCH: a refused or failed probe is not an exited tray. */
 function processAlive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; } catch { return false; }
+  return holderPidMayBeAlive(pid);
 }
 
 function heartbeatProcessAlive(heartbeat = readHeartbeat()): boolean {
@@ -469,8 +493,7 @@ function trayStatusFrom(registered: string | null): WindowsTrayStatus {
   const running = heartbeatProcessAlive(heartbeat);
   const registrationOwned = state !== null
     && registered === state.runCommand
-    && [state.bun, state.cli, state.script, ...(state.launcherPath ? [state.launcherPath] : []), ...installedTrayIconPaths()]
-      .every(path => existsSync(path));
+    && windowsTrayRequiredFilesPresent(state, installedTrayIconPaths());
   const stale = windowsTrayRegistrationIsStale({
     registered: registered !== null,
     registrationOwned,
@@ -601,11 +624,13 @@ export async function runWindowsTrayHost(): Promise<void> {
   });
 }
 
-function signalTrayStop(): ReturnType<typeof readHeartbeat> {
+function signalTrayStop(beforeMutation?: () => void): ReturnType<typeof readHeartbeat> {
   const previous = readHeartbeat();
   // The stop event name depends only on the current home. Never execute paths
   // recovered from tray-state.json while attempting cleanup or repair.
-  execFileSync(windowsPowerShellPath(), windowsTrayProcessArgs(currentEntry(), "Stop"), {
+  const file = windowsPowerShellPath(), args = windowsTrayProcessArgs(currentEntry(), "Stop");
+  beforeMutation?.();
+  execFileSync(file, args, {
     stdio: "ignore",
     windowsHide: true,
     timeout: 15_000,
@@ -722,11 +747,11 @@ export function startWindowsTray(): WindowsTrayStatus {
   return getWindowsTrayStatus();
 }
 
-export function stopWindowsTray(): WindowsTrayStatus {
+export function stopWindowsTray(beforeMutation?: () => void): WindowsTrayStatus {
   assertWindows();
   let previous = readHeartbeat();
   if (previous) {
-    previous = signalTrayStop();
+    previous = signalTrayStop(beforeMutation);
   }
   if (!waitForTrayExit(previous)) throw new Error("The tray did not exit after the stop signal. Its login registration was preserved.");
   return getWindowsTrayStatus();

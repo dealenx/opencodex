@@ -1,3 +1,4 @@
+import { hasHumanDashboardSession } from "./consent-session";
 /**
  * /api/codex-prompt — the Codex prompt-layer surface.
  *
@@ -30,11 +31,14 @@ import {
   composeProjection,
   computePromptProbeStateFingerprint,
   findInvalidCharacter,
+  importBaseVariant,
   inspectOwnership,
   normalizeBody,
   previewAdopt,
+  previewBaseImport,
   previewSalvage,
   readPromptLayers,
+  recoverPromptJournal,
   salvageProjection,
   selectBaseVariant,
   setToggle,
@@ -48,12 +52,8 @@ import {
   type WriteResult,
 } from "../../codex/prompt-layers";
 
-/**
- * Third-party extension layers cannot be enumerated (devlog 001 class E), and no
- * WP1 export can say so — it is a statement about what opencodex can know, not
- * about the user's file. Stating it explicitly beats implying the inventory is
- * exhaustive. If class E ever becomes enumerable, this constant is what changes.
- */
+// Third-party extension layers cannot be enumerated (devlog 001 class E), and no WP1 export can say
+// so — it is a statement about what opencodex can know, not about the user's file.
 const EXTENSION_LAYERS_ENUMERABLE = false;
 
 /** Route policy, not a Codex limit: Codex validates nothing beyond readable-and-non-empty. */
@@ -76,6 +76,7 @@ const WRITE_ERROR_STATUS: Record<WriteError, number> = {
   unknown_layer: 400,
   store_unreadable: 409,
   invalid_characters: 400,
+  body_too_large: 400,
   write_superseded: 409,
   // Not the caller's fault and not a race: the filesystem refused the write and the
   // transaction rolled itself back. 500 rather than 409 — retrying the same request
@@ -83,9 +84,12 @@ const WRITE_ERROR_STATUS: Record<WriteError, number> = {
   write_failed: 500,
   recovery_required: 409,
   locked: 409,
+  unsafe: 422,
+  import_body_changed: 409,
+  unsupported_form: 409,
+  client_writers_disabled: 409,
 };
 
-/** Read-only view for the route test that asserts every mapping is a client error. */
 export const WRITE_ERROR_STATUS_FOR_TESTS: Readonly<Record<WriteError, number>> = WRITE_ERROR_STATUS;
 
 function fail(ctx: ManagementContext, code: string, status: number, message?: string, extra?: Record<string, unknown>): Response {
@@ -112,14 +116,9 @@ function serialize(snapshot: PromptLayerSnapshot, configBytes: string | null): R
     configExists: snapshot.configExists,
     readable: snapshot.readable,
     developerInstructionsOwned: snapshot.developerInstructionsOwned,
-    /**
-     * `developerInstructionsOwned: false` conflates two very different states: the
-     * key is ABSENT (an ordinary first run - the first write creates it) and the key
-     * is EXTERNAL (someone else wrote it, and we must not overwrite it). A GUI that
-     * cannot tell them apart hides its own create affordance from every new user,
-     * which is exactly what happened. The state is named here rather than guessed
-     * there.
-     */
+    // `developerInstructionsOwned: false` conflates two very different states: the key is ABSENT (an
+    // ordinary first run - the first write creates it) and the key is EXTERNAL (someone else wrote
+    // it, and we must not overwrite it).
     developerInstructionsState: inspectOwnership(configBytes).state,
     drift: snapshot.drift,
     revision: snapshot.revision,
@@ -135,11 +134,6 @@ function serialize(snapshot: PromptLayerSnapshot, configBytes: string | null): R
     custom: snapshot.custom,
     modelInstructionsFile: snapshot.modelInstructionsFile,
     baseVariants: snapshot.baseVariants,
-    /**
-     * Three-valued on purpose. `external` is not folded into `default`: the key being
-     * set to somebody else's file means the base prompt IS replaced, and reporting that
-     * as "Codex's own prompt" would be a lie the GUI then repeats to the user.
-     */
     baseSelection: snapshot.baseSelection,
     maxBaseVariants: MAX_BASE_VARIANTS,
   };
@@ -166,11 +160,6 @@ function settle(ctx: ManagementContext, result: WriteResult): Response {
 
 type ValidationError = { code: string; message: string; extra?: Record<string, unknown> };
 
-/**
- * Request validation, entirely before any file access. WP1 validates characters
- * and normalizes; shape and size policy is the route's, and the GUI's identical
- * client-side rules are courtesy — this is the boundary.
- */
 function validateLayers(raw: unknown): { layers: CustomLayer[] } | { error: ValidationError } {
   if (!Array.isArray(raw)) return { error: { code: "invalid_body", message: "layers must be an array" } };
   if (raw.length > MAX_LAYERS) {
@@ -229,18 +218,9 @@ function revisionOf(body: Record<string, unknown>): string | null {
   return typeof body.revision === "string" && body.revision.length > 0 ? body.revision : null;
 }
 
-/**
- * Adopt-shaped size policy, applied wherever a config value is imported as a
- * layer. The `owned-malformed` repair branch imports through the same WP1 call
- * as `/adopt`, so it must pass the same caps: a route that enforces a limit on
- * one path and not the other does not have a limit.
- *
- * Runs AFTER the read-only preview and BEFORE any write. The value being
- * measured lives in config.toml, so it cannot be checked before a read; both
- * limits are UTF-8 byte length, and the composed cap measures what
- * `composeProjection` will actually produce — the imported layer plus every
- * already-enabled custom layer.
- */
+// Adopt-shaped size policy, applied wherever a config value is imported as a layer. The
+// `owned-malformed` repair branch imports through the same WP1 call as `/adopt`, so it must pass the
+// same caps: a route that enforces a limit on one path and not the other does not have a limit.
 function adoptCapFailure(ctx: ManagementContext, decoded: string): Response | null {
   if (utf8Bytes(decoded) > MAX_BODY_BYTES) {
     return fail(ctx, "body_too_large", 400, `the existing value exceeds ${MAX_BODY_BYTES} bytes`);
@@ -296,7 +276,7 @@ export async function handleCodexPromptRoutes(ctx: ManagementContext): Promise<R
   //
   // Reads stay open to the admin token: describing the prompt stack changes nothing,
   // and the dashboard's own cold load needs it.
-  if (req.method !== "GET" && req.method !== "HEAD" && ctx.principal !== "gui-session") {
+  if (req.method !== "GET" && req.method !== "HEAD" && !hasHumanDashboardSession(ctx)) {
     return fail(
       ctx,
       "dashboard_session_required",
@@ -313,13 +293,7 @@ export async function handleCodexPromptRoutes(ctx: ManagementContext): Promise<R
   }
 
   if (url.pathname === "/api/codex-prompt/text" && req.method === "GET") {
-    // The dialog used to claim Codex does not expose layer text. It does:
-    // `codex debug prompt-input` renders the model-visible input list, and this
-    // reads it. Bounded and fail-soft - an unavailable probe degrades to "we could
-    // not read it", never to an error page.
-    // No caller-supplied directory: the probe reads CODEX_HOME and nothing else.
-    // A `cwd` parameter would have let any authenticated request read an arbitrary
-    // folder's AGENTS.md through this endpoint.
+    // The dialog used to claim Codex does not expose layer text.
     const { probePromptText } = await import("../../codex/prompt-text-probe");
     // A write can complete while an older probe is still running. Admission uses
     // a prompt-state fingerprint rather than the transaction revision: editing
@@ -334,15 +308,18 @@ export async function handleCodexPromptRoutes(ctx: ManagementContext): Promise<R
     if (!body) return fail(ctx, "invalid_body", 400, "expected a JSON object");
     const id = body.id;
     if (typeof id !== "string") return fail(ctx, "invalid_body", 400, "id must be a string");
-    if (typeof body.enabled !== "boolean") return fail(ctx, "invalid_body", 400, "enabled must be a boolean");
+    // `null` is the restore-the-default verb: it deletes the line instead of
+    // writing the documented default back as a literal, so a later upstream
+    // change to the default still reaches this file.
+    if (typeof body.enabled !== "boolean" && body.enabled !== null) {
+      return fail(ctx, "invalid_body", 400, "enabled must be a boolean or null");
+    }
     const revision = revisionOf(body);
     if (!revision) return fail(ctx, "stale_revision", 409, "revision required");
 
-    // Derived from the inventory, not a hand-maintained deny-list: classes base,
-    // feature-gated, runtime-conditional and extension-unknown are all covered by
-    // one rule, and a new upstream layer is protected the day WP1 lists it. The
-    // check must precede setToggle, which collapses every non-toggle id into
-    // unknown_layer.
+    // Derived from the inventory, not a hand-maintained deny-list: classes base, feature-gated,
+    // runtime-conditional and extension-unknown are all covered by one rule, and a new upstream
+    // layer is protected the day WP1 lists it.
     const descriptor = LAYER_INVENTORY.find(d => d.id === id);
     if (!descriptor) return fail(ctx, "unknown_layer", 400, `no layer ${id}`);
     if (descriptor.class !== "config-toggle") {
@@ -387,6 +364,100 @@ export async function handleCodexPromptRoutes(ctx: ManagementContext): Promise<R
     return settle(ctx, selectBaseVariant(selection, revision, paths(ctx)));
   }
 
+  if (url.pathname === "/api/codex-prompt/base/import" && req.method === "POST") {
+    // The adopt flow for `model_instructions_file`: preview first, write only on confirmation.
+    const body = await readBody(ctx);
+    if (!body) return fail(ctx, "invalid_body", 400, "expected a JSON object");
+    const readState = readPromptLayers(paths(ctx));
+    if (!readState.readable) {
+      return fail(ctx, "config_unreadable", 409, "the configuration file exists but could not be read", { path: readState.configPath });
+    }
+    // The title is validated before anything is previewed or written: a caller
+    // that supplies one gets the same contract as a custom-layer title —
+    // 1-80 characters on a single line.
+    if (body.title !== undefined) {
+      const t = body.title;
+      if (typeof t !== "string" || t.trim().length === 0
+        || t.length > MAX_TITLE_CHARS || /[\r\n]/.test(t)) {
+        return fail(ctx, "invalid_title", 400, "title must be 1-80 characters on a single line");
+      }
+    }
+    const preview = previewBaseImport(paths(ctx), typeof body.title === "string" ? body.title : undefined);
+    if (preview.reason === "nothing_to_import") {
+      return fail(ctx, "nothing_to_import", 409,
+        "model_instructions_file is absent or already points at a managed variant");
+    }
+    if (preview.reason === "unsupported_form") {
+      return fail(ctx, "import_unsupported_form", 409, preview.detail, {
+        path: preview.rawPath,
+      });
+    }
+    if (preview.reason === "file_unreadable") {
+      return fail(ctx, "import_file_unreadable", 409, preview.detail, {
+        path: preview.resolvedPath ?? preview.rawPath,
+      });
+    }
+    if (preview.reason === "invalid_characters") {
+      return fail(ctx, "invalid_characters", 400, preview.detail, { path: preview.resolvedPath });
+    }
+    // Same boundary as every other write to this key: the 64 KiB cap applies to
+    // the BODY alone — the title heading lives outside that budget, unchanged
+    // from the managed-variant contract.
+    if (preview.reason === "body_too_large" || utf8Bytes(preview.body!) > MAX_BODY_BYTES) {
+      return fail(ctx, "body_too_large", 400, `the file body exceeds ${MAX_BODY_BYTES} bytes`, {
+        path: preview.resolvedPath,
+      });
+    }
+    if (preview.reason === "slots_full") {
+      return fail(ctx, "variant_slots_full", 409,
+        `at most ${MAX_BASE_VARIANTS} base variants; delete one first`, {
+          maxBaseVariants: MAX_BASE_VARIANTS,
+          serialized: preview.serialized,
+          resolvedPath: preview.resolvedPath,
+        });
+    }
+    if (body.confirm !== true) {
+      // Preview writes nothing, by construction: previewBaseImport is a pure read.
+      return jsonResponse({
+        ok: true,
+        changed: false,
+        preview: {
+          rawPath: preview.rawPath,
+          resolvedPath: preview.resolvedPath,
+          serialized: preview.serialized,
+          serializedBytes: utf8Bytes(preview.serialized!),
+          bodyBytes: utf8Bytes(preview.body!),
+          suggestedTitle: preview.suggestedTitle,
+          effectiveTitle: preview.effectiveTitle,
+          previewSha256: preview.previewSha256,
+        },
+      }, 200, req, ctx.config);
+    }
+    const revision = revisionOf(body);
+    if (!revision) return fail(ctx, "stale_revision", 409, "revision required");
+    // The preview hash is REQUIRED — a confirm that does not name exactly what
+    // was previewed (serialized text, title included) cannot be checked against
+    // it and is refused without writing.
+    const previewSha256 = body.previewSha256;
+    if (typeof previewSha256 !== "string" || !/^[0-9a-f]{64}$/.test(previewSha256)) {
+      return fail(ctx, "import_preview_required", 400,
+        "confirm requires the previewSha256 returned by a preview of the same title");
+    }
+    if (previewSha256 !== preview.previewSha256) {
+      // The file or the selected title moved between preview and confirm. Refuse
+      // rather than import a serialization nobody previewed.
+      return fail(ctx, "import_body_changed", 409,
+        "the preview no longer matches; preview it again", {
+          resolvedPath: preview.resolvedPath,
+        });
+    }
+    return settle(ctx, importBaseVariant(
+      { title: typeof body.title === "string" ? body.title : undefined, previewSha256 },
+      revision,
+      paths(ctx),
+    ));
+  }
+
   if (url.pathname === "/api/codex-prompt/base" && req.method === "PUT") {
     const body = await readBody(ctx);
     if (!body) return fail(ctx, "invalid_body", 400, "expected a JSON object");
@@ -403,7 +474,11 @@ export async function handleCodexPromptRoutes(ctx: ManagementContext): Promise<R
     }
     if (typeof body.title !== "string") return fail(ctx, "invalid_body", 400, "title must be a string");
     if (typeof body.body !== "string") return fail(ctx, "invalid_body", 400, "body must be a string");
-    return settle(ctx, writeBaseVariant({ id, title: body.title, body: body.body }, revision, paths(ctx)));
+    const normalized = normalizeBody(body.body);
+    if (utf8Bytes(normalized) > MAX_BODY_BYTES) {
+      return fail(ctx, "body_too_large", 400, `base variant exceeds ${MAX_BODY_BYTES} bytes`);
+    }
+    return settle(ctx, writeBaseVariant({ id, title: body.title, body: normalized }, revision, paths(ctx)));
   }
 
   if (url.pathname === "/api/codex-prompt/adopt" && req.method === "POST") {
@@ -508,12 +583,6 @@ export async function handleCodexPromptRoutes(ctx: ManagementContext): Promise<R
       }
       if (!revision) return fail(ctx, "stale_revision", 409, "revision required");
       // Pre-check the revision against the snapshot we just read.
-      // `salvageProjection` writes its durable backup BEFORE entering the
-      // transaction that validates the revision (prompt-layers.ts:942-955), so a
-      // stale tab would otherwise leave an orphan .salvage-*.txt behind on a
-      // request that changes nothing. This closes the ordinary path; the narrow
-      // race between this check and WP1's own is documented in devlog 021 §8.1
-      // and is deliberately NOT fixed by reaching into WP1's write path.
       if (revision !== snapshot.revision) {
         return fail(ctx, "stale_revision", 409, "the configuration moved since it was read");
       }
@@ -554,20 +623,30 @@ export async function handleCodexPromptRoutes(ctx: ManagementContext): Promise<R
         }, 200, req, ctx.config);
       }
       if (!revision) return fail(ctx, "stale_revision", 409, "revision required");
-      // Same import, same caps. This branch reaches adoptDeveloperInstructions
-      // exactly as /adopt does, so skipping the size policy here would mean the
-      // policy is bypassable by choosing the other endpoint. Proven by driving
-      // the "BOTH import paths" test red with this call deleted.
       const capFailure = adoptCapFailure(ctx, preview.decodedBody ?? "");
       if (capFailure) return capFailure;
       return settle(ctx, adoptDeveloperInstructions(revision, paths(ctx)));
     }
 
-    // journal-present: recovery lives inside WP1's commit and is not exported.
-    // Any ordinary mutation replays it on its own path, so the honest answer is
-    // to name the state rather than duplicate the transaction here.
+    if (drift === "journal-present") {
+      // Recovery as its own locked operation — never a disguised layers write.
+      if (!confirm) {
+        return jsonResponse({
+          ok: true,
+          changed: false,
+          preview: { drift, storePath: snapshot.storePath },
+        }, 200, req, ctx.config);
+      }
+      if (!revision) return fail(ctx, "stale_revision", 409, "revision required");
+      if (revision !== snapshot.revision) {
+        return fail(ctx, "stale_revision", 409, "the configuration moved since it was read");
+      }
+      return settle(ctx, recoverPromptJournal(paths(ctx)));
+    }
+
+    // A drift kind this build does not repair: name it rather than guess.
     return fail(ctx, "repair_unsupported", 409,
-      "a write journal is present; recovery runs automatically on the next write", {
+      "this drift has no repair on this route", {
         drift, storePath: snapshot.storePath,
       });
   }

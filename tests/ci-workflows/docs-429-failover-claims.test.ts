@@ -15,7 +15,7 @@ import { describe, expect, test } from "bun:test";
 
 const CONFIG_REFERENCE = "docs-site/src/content/docs/reference/configuration/providers.md";
 const CLI_REFERENCE = "docs-site/src/content/docs/reference/cli/providers-accounts.md";
-const TRANSLATED = ["ko", "ja", "zh-cn", "zh-tw", "fr", "ru", "tr"] as const;
+const TRANSLATED = ["es", "ko", "ja", "zh-cn", "zh-tw", "fr", "ru", "tr"] as const;
 
 describe("429 failover docs", () => {
   test("the config reference states the failover is not gated and not disableable", async () => {

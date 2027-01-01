@@ -1,8 +1,12 @@
+import { codexWsIncrementalUploadEnabled } from "./codex-ws-incremental";
 import {
   applyCodexRoutingHint,
   CODEX_RESPONSES_LITE_HEADER,
   CODEX_RESPONSES_LITE_METADATA_KEY,
 } from "../../codex/forward-transport-headers";
+
+/** Per-turn headers the WebSocket carries in `client_metadata` of each frame, not in the upgrade. */
+export const CODEX_WS_FRAME_HEADERS = ["x-codex-turn-state", "x-codex-turn-metadata"] as const;
 
 export const CODEX_RESPONSES_HTTP_URL = "https://chatgpt.com/backend-api/codex/responses";
 export const CODEX_RESPONSES_WS_URL = "wss://chatgpt.com/backend-api/codex/responses";
@@ -11,10 +15,14 @@ export const WS_BETA = "responses_websockets=2026-02-06";
 export interface PreparedCodexWsRequest {
   /** Fully synthesized frame; the transport measures this exact text before dialing. */
   frameText: string;
+  /** Captured before encoding. Incremental upload changes input and continuation state only. */
+  serviceTier?: unknown;
   headers: Record<string, string>;
   /** Original HTTP body/framing/options with only the canonical routing hint re-derived. */
   httpInit: RequestInit;
   canonical: boolean;
+  replayableOverHttp: boolean;
+  model?: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -32,12 +40,16 @@ function applyLiteMetadata(body: Record<string, unknown>, headers: Headers): boo
     body.client_metadata = { ...(metadata as Record<string, string> | undefined),
       [CODEX_RESPONSES_LITE_METADATA_KEY]: lite };
   }
-  for (const name of ["x-codex-turn-state", "x-codex-turn-metadata"]) {
+  for (const name of CODEX_WS_FRAME_HEADERS) {
     const value = headers.get(name);
     const current = body.client_metadata as Record<string, string> | undefined;
     if (value !== null && !Object.hasOwn(current ?? {}, name)) {
       body.client_metadata = { ...current, [name]: value };
     }
+  }
+  const requestId = headers.get("x-client-request-id");
+  if (codexWsIncrementalUploadEnabled() && requestId !== null) {
+    body.client_metadata = { ...(body.client_metadata as Record<string, string> | undefined), "x-client-request-id": requestId };
   }
   return true;
 }
@@ -80,7 +92,11 @@ export function prepareCodexWsRequest(url: string, init: RequestInit): PreparedC
         ? headers["openai-beta"]
         : `${headers["openai-beta"]}, ${WS_BETA}`
       : WS_BETA;
-    return { frameText, headers, httpInit, canonical };
+    const replayableOverHttp = parsed.stream === true && parsed.background !== true
+      && parsed.previous_response_id == null && parsed.conversation == null
+      && !Object.hasOwn(parsed, "stream_id") && !Object.hasOwn(parsed, "generate");
+    return { frameText, headers, httpInit, canonical, replayableOverHttp, serviceTier: body.service_tier,
+      ...(typeof body.model === "string" ? { model: body.model } : {}) };
   } catch {
     return null;
   }

@@ -1,5 +1,8 @@
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
 import {
+  getConfigDir,
   getConfigPath,
   deleteConfigTopLevelKey,
   getDefaultConfig,
@@ -8,6 +11,10 @@ import {
   saveConfig,
   withConfigMutationLockSync,
 } from "../config";
+import { atomicWriteFileNoFollowUnclaimed, isMissingPathError } from "../config/atomic-write";
+import { readConfigFileSnapshot } from "../config/diagnostics";
+import { readableNewerConfig } from "../config/newer-config-view";
+import { readOnlyViewOfNewerConfigAllowed } from "../config/newer-version";
 import type { OcxClientConnectionConfig } from "../types";
 import { inspectRemoteDesktopStore, readDesktopDisconnectReceipt } from "../claude/desktop-remote-store";
 import { withClientLifecycleSync, type ClientLifecycleLockDeps } from "./lifecycle-lock";
@@ -22,6 +29,55 @@ export type ClientConnectionState =
   | { kind: "connected"; value: OcxClientConnectionConfig }
   | { kind: "invalid"; reason: string }
   | { kind: "mismatched"; reason: string };
+
+export function isLinkConnection(c: OcxClientConnectionConfig | undefined): boolean {
+  return c?.transport === "link";
+}
+
+/** The serving Link's ownership, independent of selection and catalog sync observations. */
+export function linkStopConnectionOwner(connection: OcxClientConnectionConfig): string | undefined {
+  if (connection.transport !== "link" || !connection.link) return;
+  return createHash("sha256").update(JSON.stringify([
+    connection.serverUrl, connection.managementUrl, connection.managementTransport,
+    connection.apiKeyId, connection.connectedAt, connection.tokenFingerprint,
+    connection.link.linkId, connection.link.tunnelPort,
+  ])).digest("hex");
+}
+
+const pendingConnectPath = (): string => join(getConfigDir(), "client-connect-pending");
+
+/** Validate pending ownership; an optional fingerprint restricts it to that exact key. */
+export function pendingClientConnectMayOwnToken(fingerprint?: string): boolean {
+  const path = pendingConnectPath();
+  let stat;
+  try { stat = lstatSync(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size !== 65) {
+    throw new Error("pending client connection owner is unsafe");
+  }
+  const marker = readFileSync(path, "utf8");
+  if (!/^[a-f0-9]{64}\n$/.test(marker)) throw new Error("pending client connection owner is malformed");
+  return fingerprint === undefined || marker === `${fingerprint}\n`;
+}
+
+/** Publish only the token fingerprint, before the key file, under the client lifecycle lock. */
+export function markClientConnectPending(fingerprint: string): void {
+  if (!/^[a-f0-9]{64}$/.test(fingerprint)) throw new Error("invalid pending client fingerprint");
+  atomicWriteFileNoFollowUnclaimed(pendingConnectPath(), `${fingerprint}\n`);
+}
+
+/** Clear only the marker for this connect attempt while the client lifecycle lock is held. */
+export function clearClientConnectPending(fingerprint: string): void {
+  const path = pendingConnectPath();
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size !== 65 || readFileSync(path, "utf8") !== `${fingerprint}\n`) {
+    throw new Error("pending client connection owner changed");
+  }
+  unlinkSync(path);
+}
 
 export type ClientRotationRecoveryGate =
   | { kind: "clean" }
@@ -40,14 +96,49 @@ function rawTopLevelConfig(): Record<string, unknown> | null {
   }
 }
 
-export function readClientConnectionState(): ClientConnectionState {
+/**
+ * The client state with evidence required for "disconnected", decided from ONE read of the saved
+ * file (readConfigFileSnapshot): the bytes and their validation belong together, so a connect that
+ * commits meanwhile cannot pair old bytes with a validation of new ones. "disconnected" means a
+ * saved config.json that validates and records no client; a missing, unreadable or invalid file is
+ * invalid with its reason. Used wherever "disconnected" authorizes a restart, a recycle or exit 0.
+ */
+export function readClientConnectionStateWithEvidence(): ClientConnectionState {
+  const snapshot = readConfigFileSnapshot({ passive: true });
+  if (snapshot.raw === undefined) {
+    return { kind: "invalid", reason: snapshot.diagnostics.source === "default" ? "config.json is missing" : "config.json is unreadable" };
+  }
+  if (snapshot.diagnostics.source !== "file") {
+    return { kind: "invalid", reason: `config.json failed validation (${snapshot.diagnostics.error ?? "invalid"})` };
+  }
+  let parsed: unknown;
+  try { parsed = JSON.parse(snapshot.raw.replace(/^\uFEFF/, "")); } catch { return { kind: "invalid", reason: "config.json is unreadable" }; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { kind: "invalid", reason: "config.json is not an object" };
+  return classifyClientConnection(parsed as Record<string, unknown>, snapshot.diagnostics);
+}
+
+/**
+ * `forTeardown` also reads the link out of a file from a later build, as the commands that take OpenCodex
+ * down do. Any other caller gets "invalid" there, because it could change files and then fail to save.
+ */
+export function readClientConnectionState({ forTeardown = false }: { forTeardown?: boolean } = {}): ClientConnectionState {
   const raw = rawTopLevelConfig();
-  const diagnostics = readConfigDiagnostics();
+  const diagnostics = readConfigDiagnostics({ passive: true });
   if (!raw) {
     return diagnostics.source === "default"
       ? { kind: "disconnected" }
       : { kind: "invalid", reason: "config.json is missing or unreadable" };
   }
+  const newer = diagnostics.newerVersion && (forTeardown || readOnlyViewOfNewerConfigAllowed())
+    ? readableNewerConfig(raw, diagnostics.newerVersion) : null;
+  return classifyClientConnection(raw, newer ? { config: newer } : diagnostics);
+}
+
+/** The client verdict for one saved top-level object and the diagnostics of the same bytes. */
+function classifyClientConnection(
+  raw: Record<string, unknown>,
+  diagnostics: Pick<ReturnType<typeof readConfigDiagnostics>, "config" | "warnings">,
+): ClientConnectionState {
   const hasClient = Object.hasOwn(raw, "client") && raw.client !== undefined;
   const role = raw.runtimeRole;
   if (role !== undefined && role !== "standalone" && role !== "hub" && role !== "client") {
@@ -88,6 +179,20 @@ export function assertNoClientDisconnectPending(): void {
   if (receipt.kind === "valid" && receipt.value.phase !== "complete") {
     throw new Error("client_disconnect_pending");
   }
+}
+
+/**
+ * The message client startup refuses with. A pending disconnect names the command that clears it:
+ * under the desktop app or a service the supervisor only logs this line, and on 2.100.2 a person
+ * had to move desktop-remote/ aside by hand because nothing said a retry would finish or roll back.
+ */
+export function clientStartupRefusalMessage(reason: string): string {
+  if (reason !== "client_disconnect_pending") return `client startup refused: ${reason}`;
+  const receipt = readDesktopDisconnectReceipt();
+  const valid = receipt.kind === "valid" ? receipt.value : null;
+  const command = valid?.keepCatalog ? "ocx disconnect --keep-catalog" : "ocx disconnect";
+  return `client startup refused: an ocx disconnect on this machine stopped part way${valid ? ` at phase ${valid.phase}` : ""}. `
+    + `Run ${command} again to finish it or roll it back. (code client_disconnect_pending)`;
 }
 
 /** Full snapshot CAS for work returning from an await, including selection and rotation state. */
@@ -156,9 +261,14 @@ export function inspectClientRotationRecoveryGate(
   }
 }
 
-export function commitClientConnection(
+/** True only when nothing sits at the config path, not even a dangling link. Reads and writes no config. */
+export function clientConfigAbsent(): boolean {
+  try { lstatSync(getConfigPath()); return false; } catch (error) { return isMissingPathError(error); }
+}
 
+export function commitClientConnection(
   state: OcxClientConnectionConfig,
+  { seedMissing = true }: { seedMissing?: boolean } = {},
 ): "committed" | "unchanged" {
   const outcome = mutatePersistedConfig(config => {
     const unchanged = config.runtimeRole === "client"
@@ -170,7 +280,8 @@ export function commitClientConnection(
     return { changed: !unchanged, value: undefined };
   });
   if (outcome.status === "committed" || outcome.status === "unchanged") return outcome.status;
-  if (outcome.status === "unavailable" && outcome.reason === "missing") {
+  // A file the mutation read and then missed was lost, and so was one the caller saw earlier (seedMissing: false).
+  if (outcome.status === "unavailable" && outcome.reason === "missing" && seedMissing && !outcome.lost) {
     // First ocx run on a fresh machine: ocx connect is the expected first command in
     // client mode, so there is no config.json yet. mutatePersistedConfig correctly
     // refuses to invent one (a lost config must fail closed), but a genuinely absent

@@ -19,7 +19,8 @@
  * long-lived proxy cannot grow without limit.
  */
 
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { thoughtSignatureReplaySalt } from "./thought-signature-replay";
 import type {
   OcxProviderConfig,
   OcxReasoningReplayIdentity,
@@ -27,9 +28,34 @@ import type {
 } from "../types";
 
 const MAX_ENTRIES = 64;
+const MAX_REPLAY_ENTRIES = 512;
+const MAX_REPLAY_KEY_BYTES = 4096;
+export const REASONING_REPLAY_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
+export interface NativeReasoningOwner { destination: string; credential: string }
+
+/** Bind exact ciphertext to the durable route that accepted it. */
+export function nativeReasoningTag(owner: NativeReasoningOwner | undefined, blob: string): string | undefined {
+  const salt = thoughtSignatureReplaySalt();
+  if (!owner || !salt || salt.length < 16 || blob.length === 0) return undefined;
+  return createHmac("sha256", salt).update("native-reasoning\0")
+    .update(JSON.stringify([owner.destination, owner.credential, createHash("sha256").update(blob).digest("hex")]))
+    .digest("hex");
+}
+
+export function nativeReasoningTagMatches(expected: string | undefined, presented: string | undefined): boolean {
+  if (!expected || !presented || !/^[a-f0-9]{64}$/.test(expected) || !/^[a-f0-9]{64}$/.test(presented)) return false;
+  return timingSafeEqual(Buffer.from(expected, "hex"), Buffer.from(presented, "hex"));
+}
+
+/** Digest of one reasoning ciphertext a destination refused, in the selective rejection memo's format. */
+export function reasoningCiphertextFingerprint(blob: string): string {
+  return createHash("sha256").update("reasoning-ciphertext\0").update(blob).digest("hex");
+}
 const MAX_TOTAL_BYTES = 256 * 1024;
 const TTL_MS = 60 * 60 * 1000;
+const MAX_REPLAY_AGE_MS = 6 * 60 * 60 * 1000;
 const OPAQUE_BLOB_REJECTION_TTL_MS = 5 * 60 * 1000;
+export const MAX_OPAQUE_BLOB_REJECTION_FINGERPRINTS = 256;
 const replayIdentityKey = randomBytes(32);
 const CREDENTIAL_HEADER_NAMES = new Set([
   "authorization",
@@ -47,10 +73,17 @@ const CREDENTIAL_HEADER_NAMES = new Set([
   "x-openai-project",
 ]);
 
-interface CacheEntry {
+interface ReasoningBlob {
   text: string;
   bytes: number;
-  at: number;
+  refs: number;
+}
+
+interface CacheEntry {
+  scopeKey: string;
+  blob: ReasoningBlob;
+  createdAt: number;
+  lastUsedAt: number;
 }
 
 interface ServingIdentityEntry {
@@ -62,9 +95,27 @@ interface ServingIdentityEntry {
 interface OpaqueBlobRejectionEntry {
   bytes: number;
   at: number;
+  /** Undefined retains the legacy blanket rejection; only payload digests are stored here. */
+  fingerprints?: ReadonlySet<string>;
+}
+
+export type ReasoningReplayOpaqueBlobRejection =
+  | { mode: "blanket" }
+  | { mode: "selective"; fingerprints: ReadonlySet<string> };
+
+/** Display-only bridge copies reduced to summaries during route binding, for this send only. */
+const displayOnlyReasoningCopies = new WeakSet<object>();
+
+export function rememberReasoningDisplayCopyForSend(record: object): void {
+  displayOnlyReasoningCopies.add(record);
+}
+
+export function wasReasoningDisplayCopyStrippedForSend(record: object): boolean {
+  return displayOnlyReasoningCopies.has(record);
 }
 
 const entries = new Map<string, CacheEntry>();
+const blobsByScope = new Map<string, Map<string, ReasoningBlob>>();
 const servingIdentities = new Map<string, ServingIdentityEntry>();
 const opaqueBlobRejections = new Map<string, OpaqueBlobRejectionEntry>();
 let totalBytes = 0;
@@ -118,14 +169,28 @@ function tupleForServingIdentity(
   ];
 }
 
-function keyFor(callId: string, scope: OcxReasoningReplayScopeRef | undefined): string | undefined {
+function keyFor(callId: string, scope: OcxReasoningReplayScopeRef | undefined) {
   const identity = tupleForIdentity(scope?.current);
-  if (!nonEmpty(callId) || !nonEmpty(scope?.clientThreadId) || !identity) return undefined;
-  return JSON.stringify([
-    scope.clientThreadId,
-    ...identity,
-    callId,
-  ]);
+  if (!nonEmpty(callId) || !nonEmpty(scope?.clientPrincipalId) || !nonEmpty(scope.clientThreadId) || !identity) return;
+  const fields = [scope.clientPrincipalId, scope.clientThreadId, ...identity];
+  if (callId.length > MAX_REPLAY_KEY_BYTES || fields.some(field => field.length > MAX_REPLAY_KEY_BYTES)) return;
+  const key = JSON.stringify([...fields, callId]);
+  if (Buffer.byteLength(key) > MAX_REPLAY_KEY_BYTES) return;
+  return { key, scopeKey: JSON.stringify(fields) };
+}
+
+function expired(entry: CacheEntry, at: number): boolean {
+  return at - entry.lastUsedAt >= TTL_MS || at - entry.createdAt >= MAX_REPLAY_AGE_MS;
+}
+
+function deleteEntry(key: string, entry: CacheEntry): void {
+  entries.delete(key);
+  entry.blob.refs--;
+  if (entry.blob.refs > 0) return;
+  const blobs = blobsByScope.get(entry.scopeKey)!;
+  blobs.delete(entry.blob.text);
+  if (!blobs.size) blobsByScope.delete(entry.scopeKey);
+  totalBytes -= entry.blob.bytes;
 }
 
 function deleteServingIdentity(threadId: string): void {
@@ -143,18 +208,21 @@ function sweepExpiredServingIdentities(at: number): void {
 
 function servingIdentityFor(
   scope: OcxReasoningReplayScopeRef | undefined,
-): { threadId: string; identity: string } | undefined {
+): { key: string; identity: string } | undefined {
   const threadId = scope?.clientThreadId;
   const identityTuple = tupleForServingIdentity(scope?.current);
   if (!nonEmpty(threadId) || !identityTuple) return undefined;
-  return { threadId, identity: JSON.stringify(identityTuple) };
+  // Preserve physical safeguards for keyless callers in a separate namespace. A caller's
+  // thread name cannot select an authenticated principal's serving or rejection history.
+  const key = JSON.stringify([nonEmpty(scope?.clientPrincipalId) ? scope.clientPrincipalId : null, threadId]);
+  return { key, identity: JSON.stringify(identityTuple) };
 }
 
 function opaqueBlobRejectionKeyFor(
   scope: OcxReasoningReplayScopeRef | undefined,
 ): string | undefined {
   const current = servingIdentityFor(scope);
-  return current ? JSON.stringify([current.threadId, current.identity]) : undefined;
+  return current ? JSON.stringify([current.key, current.identity]) : undefined;
 }
 
 function deleteOpaqueBlobRejection(key: string): void {
@@ -184,12 +252,60 @@ function sweepExpiredOpaqueBlobRejections(at: number): void {
 export function reasoningReplayServingIdentityChanged(
   scope: OcxReasoningReplayScopeRef | undefined,
 ): boolean {
+  return reasoningReplayServingIdentityChange(scope) !== undefined;
+}
+
+/** Known durable route differences; an unknown issuer never establishes compatibility. */
+export function reasoningReplayServingIdentityChange(
+  scope: OcxReasoningReplayScopeRef | undefined,
+): {
+  providerChanged: boolean;
+  destinationChanged: boolean;
+  adapterChanged: boolean;
+  modelChanged: boolean;
+  credentialChanged: boolean;
+} | undefined {
+  const current = servingIdentityFor(scope);
+  if (!current) return undefined;
+  const at = now();
+  sweepExpiredServingIdentities(at);
+  const previous = servingIdentities.get(current.key);
+  if (previous === undefined || previous.identity === current.identity) return undefined;
+  const before = JSON.parse(previous.identity) as ReasoningReplayIdentityTuple;
+  const after = JSON.parse(current.identity) as ReasoningReplayIdentityTuple;
+  return {
+    providerChanged: before[0] !== after[0],
+    destinationChanged: before[1] !== after[1],
+    adapterChanged: before[2] !== after[2],
+    modelChanged: before[3] !== after[3],
+    credentialChanged: before[4] !== after[4],
+  };
+}
+
+/**
+ * Whether the conversation's last serving route kept its items in a store this route cannot
+ * read: a different durable destination or credential.
+ *
+ * A replayed reasoning item's `rs_*` id names an item in that store. Once the store differs, a
+ * stateful Responses destination resolves the id against its own store and fails the turn with
+ * `Item with id … not found` (#5583), so the id is as foreign as the blob beside it. A change of
+ * provider label, adapter or model on the same destination and credential keeps the same store,
+ * and there the id remains resolvable. Unknown, expired, or evicted provenance is not a change.
+ */
+export function reasoningReplayItemStoreChanged(
+  scope: OcxReasoningReplayScopeRef | undefined,
+): boolean {
   const current = servingIdentityFor(scope);
   if (!current) return false;
   const at = now();
   sweepExpiredServingIdentities(at);
-  const previous = servingIdentities.get(current.threadId);
-  return previous !== undefined && previous.identity !== current.identity;
+  const previous = servingIdentities.get(current.key);
+  if (previous === undefined || previous.identity === current.identity) return false;
+  const storeOwner = (identity: string): string => {
+    const [, destination, , , credential] = JSON.parse(identity) as ReasoningReplayIdentityTuple;
+    return JSON.stringify([destination, credential]);
+  };
+  return storeOwner(previous.identity) !== storeOwner(current.identity);
 }
 
 /** Record the route only after it has successfully served the conversation. */
@@ -200,16 +316,16 @@ export function commitReasoningReplayServingIdentity(
   if (!current) return;
   const at = now();
   sweepExpiredServingIdentities(at);
-  const previous = servingIdentities.get(current.threadId);
-  const { threadId, identity } = current;
-  const bytes = Buffer.byteLength(JSON.stringify([threadId, identity]), "utf8");
+  const previous = servingIdentities.get(current.key);
+  const { key, identity } = current;
+  const bytes = Buffer.byteLength(JSON.stringify([key, identity]), "utf8");
   if (bytes > MAX_TOTAL_BYTES) {
-    deleteServingIdentity(threadId);
+    deleteServingIdentity(key);
     return;
   }
 
-  if (previous) deleteServingIdentity(threadId);
-  servingIdentities.set(threadId, { identity, bytes, at });
+  if (previous) deleteServingIdentity(key);
+  servingIdentities.set(key, { identity, bytes, at });
   servingIdentityTotalBytes += bytes;
   while (
     (servingIdentityTotalBytes > MAX_TOTAL_BYTES || servingIdentities.size > MAX_ENTRIES)
@@ -246,18 +362,60 @@ export function reasoningReplayOpaqueBlobRejectionMemoized(
   return opaqueBlobRejections.has(key);
 }
 
-/** Record only after a blobless retry succeeded for this durable serving identity. */
+/** Undefined means no live memo; a selective result owns a defensive copy of its digests. */
+export function getReasoningReplayOpaqueBlobRejection(
+  scope: OcxReasoningReplayScopeRef | undefined,
+): ReasoningReplayOpaqueBlobRejection | undefined {
+  const key = opaqueBlobRejectionKeyFor(scope);
+  if (!key) return undefined;
+  sweepExpiredOpaqueBlobRejections(now());
+  const entry = opaqueBlobRejections.get(key);
+  return entry === undefined ? undefined : entry.fingerprints === undefined ? { mode: "blanket" }
+    : { mode: "selective", fingerprints: new Set(entry.fingerprints) };
+}
+
+/** Incomplete, invalid or unbounded enumerations cannot safely narrow the legacy rejection. */
+function boundedRejectionFingerprints(fingerprints: ReadonlySet<string> | undefined): Set<string> | undefined {
+  if (fingerprints === undefined) return undefined;
+  const copy = new Set<string>();
+  try {
+    // The intrinsic validates a real Set without trusting an overridden iterator or size getter.
+    for (const value of Set.prototype.values.call(fingerprints) as IterableIterator<unknown>) {
+      if (typeof value !== "string" || value.length !== 64 || !/^[a-f0-9]{64}$/.test(value)
+        || copy.size >= MAX_OPAQUE_BLOB_REJECTION_FINGERPRINTS) return undefined;
+      copy.add(value);
+    }
+  } catch { return undefined; }
+  return copy.size > 0 ? copy : undefined;
+}
+
+/** Only a successful retry can justify a blanket rejection for this serving identity. */
 export function rememberReasoningReplayOpaqueBlobRejection(
   scope: OcxReasoningReplayScopeRef | undefined,
+  fingerprints?: ReadonlySet<string>,
+  evidence: "successful-retry" | "veto" = "successful-retry",
 ): void {
   const key = opaqueBlobRejectionKeyFor(scope);
   if (!key) return;
-  const bytes = Buffer.byteLength(key, "utf8");
-  if (bytes > MAX_TOTAL_BYTES) return;
+  const keyBytes = Buffer.byteLength(key, "utf8");
+  if (keyBytes > MAX_TOTAL_BYTES) return;
   const at = now();
   sweepExpiredOpaqueBlobRejections(at);
-  if (opaqueBlobRejections.has(key)) deleteOpaqueBlobRejection(key);
-  opaqueBlobRejections.set(key, { bytes, at });
+  const previous = opaqueBlobRejections.get(key);
+  let merged = previous && previous.fingerprints === undefined ? undefined : boundedRejectionFingerprints(fingerprints);
+  if (merged && previous?.fingerprints) {
+    for (const fingerprint of previous.fingerprints) {
+      merged.add(fingerprint);
+      if (merged.size > MAX_OPAQUE_BLOB_REJECTION_FINGERPRINTS) { merged = undefined; break; }
+    }
+  }
+  // A near-limit key can still retain its existing blanket memo if the digest set will not fit.
+  if (merged && keyBytes + merged.size * 64 > MAX_TOTAL_BYTES) merged = undefined;
+  // A veto cannot create a blanket rejection or refresh an existing blanket entry's expiry.
+  if (evidence === "veto" && !merged) return;
+  const bytes = keyBytes + (merged?.size ?? 0) * 64;
+  if (previous) deleteOpaqueBlobRejection(key);
+  opaqueBlobRejections.set(key, { bytes, at, ...(merged ? { fingerprints: merged } : {}) });
   opaqueBlobRejectionTotalBytes += bytes;
   while (
     (opaqueBlobRejectionTotalBytes > MAX_TOTAL_BYTES || opaqueBlobRejections.size > MAX_ENTRIES)
@@ -407,13 +565,13 @@ export function reasoningReplayKeyCredentialIdentity(
   return reasoningReplayCredentialIdentity("key", apiKey, provider.headers);
 }
 
-/** Replace only the holder snapshot so parsed-request copies observe rotations. */
+/** Bind physical identity independently of the principal required for plaintext cache access. */
 export function bindReasoningReplayScope(
   scope: OcxReasoningReplayScopeRef | undefined,
   identity: OcxReasoningReplayIdentity | undefined,
 ): void {
   if (!scope) return;
-  if (!identity || !keyFor("binding-check", { ...scope, current: identity })) {
+  if (!identity || !nonEmpty(scope.clientThreadId) || !tupleForIdentity(identity)) {
     delete scope.current;
     return;
   }
@@ -421,7 +579,7 @@ export function bindReasoningReplayScope(
 }
 
 /**
- * Record the raw reasoning text that preceded the given tool call.
+ * Return the stored string so subsequent parallel calls can reuse its allocation.
  *
  * Expired entries are swept on insert so the TTL bound holds even when a call
  * id is never read again.
@@ -430,71 +588,61 @@ export function rememberReasoningForCall(
   callId: string,
   text: string,
   scope?: OcxReasoningReplayScopeRef,
-): void {
-  // Never fall back to a process-wide namespace. Call ids are supplied by
-  // clients/providers and are therefore neither unique nor trustworthy; an
-  // unscoped entry could be recovered by an unrelated request that reuses the
-  // same id.
-  // Empty provider deltas are absence of new reasoning, not a request to erase a candidate.
-  const key = keyFor(callId, scope);
-  if (!key || typeof text !== "string" || text.length === 0) return;
-  const bytes = Buffer.byteLength(text, "utf8");
-  // A single entry larger than the whole budget would immediately evict itself.
-  if (bytes > MAX_TOTAL_BYTES) return;
+): string | undefined {
+  if (typeof text !== "string" || !text.length || text.length > REASONING_REPLAY_MAX_TOTAL_BYTES) return;
+  const address = keyFor(callId, scope);
+  if (!address) return;
+  const { key, scopeKey } = address;
   const at = now();
-  // Delete every due entry first so expired reasoning cannot linger until a
-  // later peek or capacity eviction.
-  for (const [key, entry] of entries) {
-    if (at - entry.at >= TTL_MS) {
-      entries.delete(key);
-      totalBytes -= entry.bytes;
-    }
+  for (const [candidate, entry] of entries) {
+    if (expired(entry, at)) deleteEntry(candidate, entry);
   }
+  const blobs = blobsByScope.get(scopeKey) ?? new Map<string, ReasoningBlob>();
+  let blob = blobs.get(text);
+  if (!blob) {
+    const bytes = Buffer.byteLength(text);
+    if (bytes > REASONING_REPLAY_MAX_TOTAL_BYTES) return;
+    // Detach substrings from larger responses without replacing unpaired UTF-16 surrogates.
+    blob = { text: Buffer.from(text, "utf16le").toString("utf16le"), bytes, refs: 0 };
+    blobs.set(blob.text, blob);
+    blobsByScope.set(scopeKey, blobs);
+    totalBytes += bytes;
+  }
+  blob.refs++;
   const previous = entries.get(key);
-  if (previous) totalBytes -= previous.bytes;
-  entries.set(key, { text, bytes, at });
-  totalBytes += bytes;
-  // Evict oldest-first until both caps hold (never evict the entry just written
-  // while it is the only one — the loop guards on size > 1).
-  while ((totalBytes > MAX_TOTAL_BYTES || entries.size > MAX_ENTRIES) && entries.size > 1) {
-    let oldestKey: string | undefined;
-    let oldestAt = Infinity;
-    for (const [candidateKey, entry] of entries) {
-      if (entry.at < oldestAt) {
-        oldestAt = entry.at;
-        oldestKey = candidateKey;
-      }
-    }
-    if (oldestKey === undefined) break;
-    const evicted = entries.get(oldestKey)!;
-    totalBytes -= evicted.bytes;
-    entries.delete(oldestKey);
+  if (previous) deleteEntry(key, previous);
+  entries.set(key, { scopeKey, blob, createdAt: at, lastUsedAt: at });
+  while (totalBytes > REASONING_REPLAY_MAX_TOTAL_BYTES || entries.size > MAX_REPLAY_ENTRIES) {
+    const [oldest, entry] = entries.entries().next().value!;
+    deleteEntry(oldest, entry);
   }
+  return blob.text;
 }
 
-/**
- * Read the recorded reasoning for a call id without removing it: retries after
- * a failed continuation reuse the same fallback.
- */
 export function peekReasoningForCall(
   callId: string,
   scope?: OcxReasoningReplayScopeRef,
 ): string | undefined {
-  const key = keyFor(callId, scope);
-  if (!key) return undefined;
+  const address = keyFor(callId, scope);
+  if (!address) return undefined;
+  const { key } = address;
   const entry = entries.get(key);
   if (!entry) return undefined;
-  if (now() - entry.at >= TTL_MS) {
-    entries.delete(key);
-    totalBytes -= entry.bytes;
+  const at = now();
+  if (expired(entry, at)) {
+    deleteEntry(key, entry);
     return undefined;
   }
-  return entry.text;
+  entry.lastUsedAt = at;
+  entries.delete(key);
+  entries.set(key, entry);
+  return entry.blob.text;
 }
 
 /** Test-only: reset the cache and optionally pin the clock. */
 export function clearReasoningReplayCacheForTests(clock?: (() => number) | null): void {
   entries.clear();
+  blobsByScope.clear();
   servingIdentities.clear();
   opaqueBlobRejections.clear();
   totalBytes = 0;

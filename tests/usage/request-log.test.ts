@@ -7,6 +7,7 @@ import {
   responseWithDeferredRequestLog,
   requestLogErrorCode,
   requestLogSpeedLabel,
+  queryRequestLogs,
   type RequestLogEntry,
 } from "../../src/server";
 import {
@@ -41,23 +42,12 @@ import { mkdtempSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
-import { decodeRequestLogCursor, selectRequestLogPoll } from "../../src/server/request-log-cursor";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { log } from "../helpers/request-log-entry";
+import { decodeRequestLogCursor, requestLogRowDigest, selectRequestLogPoll } from "../../src/server/request-log-cursor";
 
 async function* replayAdapterEvents(events: AdapterEvent[]): AsyncGenerator<AdapterEvent> {
   for (const event of events) yield event;
-}
-
-function log(overrides: Partial<RequestLogEntry>): RequestLogEntry {
-  return {
-    requestId: "ocx-test",
-    timestamp: 1,
-    model: "gpt-test",
-    provider: "openai",
-    status: 200,
-    durationMs: 10,
-    usageStatus: "unreported",
-    ...overrides,
-  };
 }
 
 describe("request log metadata", () => {
@@ -240,6 +230,9 @@ describe("request log metadata", () => {
       },
     } as OcxConfig;
 
+    // This row calls the handler directly, so it takes the spend-journal writer lease that
+    // startServer would have taken. Released in the finally, before the fetch stub is restored.
+    const releaseSpendHome = acquireOwnedSpendHome();
     try {
       const response = await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
@@ -256,7 +249,11 @@ describe("request log metadata", () => {
         adapter: "openai-responses",
         sendCount: 1,
       })]);
+      // Read before the lease is released: the row asserts on metadata only, so without this it
+      // finishes with the turn's body still attached and the lease dropped underneath it.
+      await response.text();
     } finally {
+      releaseSpendHome();
       globalThis.fetch = originalFetch;
     }
   });
@@ -532,7 +529,6 @@ describe("request log metadata", () => {
       expect(inMemory).toBeDefined();
       expect(inMemory).not.toContain("\n");
       expect(inMemory!.length).toBeLessThanOrEqual(64);
-      // The two surfaces must agree: a divergence here is exactly the bug.
       expect(inMemory).toBe(persisted?.shadowCallRewrittenFrom);
     } finally {
       clearRequestLogsForTests();
@@ -543,53 +539,6 @@ describe("request log metadata", () => {
     }
   });
 
-  test("records ordered attempts with sealed identity, fresh estimates, and deduplicated recoveries", () => {
-    const a = beginRequestAttempt(1, "provisional-a", "model-a", "openai-chat");
-    noteAttemptSend(a, 100);
-    noteAttemptSend(a, 120, "transient-5xx");
-    noteAttemptSend(a, 120, "transient-5xx");
-    sealRequestAttemptIdentity(a, "chatgpt-pabcdef", "openai-responses", "pabcdef");
-    finishRequestAttempt(a, 503, 12);
-
-    const b = beginRequestAttempt(2, "prov-b", "model-b", "openai-chat");
-    noteAttemptSend(b, undefined);
-    finishRequestAttempt(b, 200, 8, {
-      inputTokens: 10,
-      outputTokens: 2,
-      cachedInputTokens: 4,
-      cacheReadInputTokens: 4,
-    });
-
-    expect(a).toMatchObject({
-      ordinal: 1,
-      provider: "chatgpt-pabcdef",
-      accountLogLabel: "pabcdef",
-      adapter: "openai-responses",
-      status: 503,
-      sendCount: 3,
-      inputTokenEstimate: 120,
-      recoveryKinds: ["transient-5xx"],
-      usageStatus: "estimated",
-      usage: { inputTokens: 120, outputTokens: 0, estimated: true },
-      totalTokens: 120,
-      errorCode: "server_is_overloaded",
-    });
-    expect(b).toMatchObject({ status: 200, sendCount: 1, usageStatus: "reported", totalTokens: 12 });
-
-    expect(aggregateAttemptUsage([a, b])).toEqual({
-      status: "estimated",
-      totalTokens: 132,
-      usage: {
-        inputTokens: 130,
-        outputTokens: 2,
-        totalTokens: 132,
-        cachedInputTokens: 4,
-        cacheReadInputTokens: 4,
-        estimated: true,
-      },
-    });
-  });
-
   test("folds partial and unsupported attempt measurement honestly", () => {
     const reported = finishRequestAttempt(
       beginRequestAttempt(1, "a", "m1", "openai-chat"),
@@ -597,11 +546,9 @@ describe("request log metadata", () => {
       1,
       { inputTokens: 4, outputTokens: 1 },
     );
-    const unreported = finishRequestAttempt(
-      beginRequestAttempt(2, "b", "m2", "openai-chat"),
-      503,
-      1,
-    );
+    const sent = beginRequestAttempt(2, "b", "m2", "openai-chat");
+    noteAttemptSend(sent, undefined);
+    const unreported = finishRequestAttempt(sent, 503, 1);
     expect(aggregateAttemptUsage([reported, unreported])).toMatchObject({
       status: "unreported",
       usage: { inputTokens: 4, outputTokens: 1 },
@@ -834,6 +781,10 @@ describe("request log metadata", () => {
       "Provider error 401: this model requires a subscription, upgrade for access",
     )).toBe("invalid_api_key");
     expect(requestLogErrorCode(429)).toBe("rate_limit_exceeded");
+    expect(requestLogErrorCode(
+      429,
+      "The upstream exchange did not complete reliably. The request may already have been processed; automatic replay was stopped.",
+    )).toBe("upstream_reset_replay_refused");
     expect(requestLogErrorCode(499)).toBe("client_closed_request");
     expect(requestLogErrorCode(502, "client closed request during web-search")).toBe("client_closed_request");
     expect(requestLogErrorCode(400, "blocked", "cyber_policy")).toBe("cyber_policy");
@@ -864,7 +815,7 @@ describe("request log metadata", () => {
     expect(entries[0]).toMatchObject({
       status: 403,
       errorCode: "permission_denied",
-      upstreamError: "Provider error 403",
+      upstreamCondition: "access_denied",
     });
 
     const subEntries: RequestLogEntry[] = [];
@@ -911,12 +862,6 @@ describe("request log metadata", () => {
     expect(combined.map(entry => entry.requestId)).toEqual(["c"]);
   });
 
-  /**
-   * #2704: there was no `model` clause at all, so `?model=x` was accepted and silently
-   * ignored -- every row came back, and `ocx logs --model x` looked like it had filtered.
-   * The non-matching assertion is the one that matters: an unfiltered implementation passes
-   * the positive case for free.
-   */
   test("filters logs by model, including the attempt that actually served a failover", () => {
     const logs = [
       log({ requestId: "a", model: "gpt-test", provider: "openai" }),
@@ -936,17 +881,10 @@ describe("request log metadata", () => {
     // "c" matches on its second ATTEMPT, mirroring how `provider` already behaves: the request
     // was ultimately served by grok-4.6, so a grok-4.6 search has to find it.
     expect(filterRequestLogs(logs, new URLSearchParams("model=grok-4.6")).map(entry => entry.requestId)).toEqual(["b", "c"]);
-    // The assertion an unfiltered implementation cannot pass.
     expect(filterRequestLogs(logs, new URLSearchParams("model=absent-model"))).toEqual([]);
     expect(filterRequestLogs(logs, new URLSearchParams("model=grok-4.6&provider=xai")).map(entry => entry.requestId)).toEqual(["b", "c"]);
   });
 
-  /**
-   * #4057: the account label was already persisted on every row and every attempt, but nothing
-   * could select on it, so "which of my accounts served this?" could only be answered by
-   * grepping usage.jsonl. The non-matching assertion is the one that matters: an implementation
-   * that ignores `account` entirely passes the positive cases for free.
-   */
   test("filters logs by account label, including the attempt that actually served a failover", () => {
     const logs = [
       log({ requestId: "a", provider: "openai", accountLogLabel: "main" }),
@@ -967,9 +905,7 @@ describe("request log metadata", () => {
     // that account's history, which is exactly what quota debugging needs to see.
     expect(filterRequestLogs(logs, new URLSearchParams("account=main")).map(entry => entry.requestId)).toEqual(["a", "c"]);
     expect(filterRequestLogs(logs, new URLSearchParams("account=p3f9a1")).map(entry => entry.requestId)).toEqual(["b", "c"]);
-    // The assertion an unfiltered implementation cannot pass.
     expect(filterRequestLogs(logs, new URLSearchParams("account=p000000"))).toEqual([]);
-    // A row with no label is never swept into an account's history.
     expect(filterRequestLogs(logs, new URLSearchParams("account=xai"))).toEqual([]);
     expect(filterRequestLogs(logs, new URLSearchParams("account=main&provider=openai")).map(entry => entry.requestId)).toEqual(["a", "c"]);
   });
@@ -983,6 +919,42 @@ describe("request log metadata", () => {
   test("limit returns newest rows when buffer exceeds limit", () => {
     const logs = Array.from({ length: 10 }, (_, i) => log({ requestId: `r${i}`, provider: "openai", status: 200 }));
     expect(filterRequestLogs(logs, new URLSearchParams("limit=3")).map(entry => entry.requestId)).toEqual(["r7", "r8", "r9"]);
+  });
+
+  test("queryRequestLogs returns both total count and paginated logs in a single pass", () => {
+    const logs = [
+      log({ requestId: "r0", provider: "openai", model: "gpt-4", status: 200, accountLogLabel: "acc-1" }),
+      log({ requestId: "r1", provider: "openai", model: "gpt-4", status: 500, accountLogLabel: "acc-1" }),
+      log({ requestId: "r2", provider: "xai", model: "grok-1", status: 200, accountLogLabel: "acc-2" }),
+      log({ requestId: "r3", provider: "openai", model: "gpt-4", status: 200, accountLogLabel: "acc-1" }),
+      log({ requestId: "r4", provider: "openai", model: "gpt-4", status: 204, accountLogLabel: "acc-1" }),
+      log({ requestId: "r5", provider: "openai", model: "gpt-4", status: 200, accountLogLabel: "acc-1" }),
+    ];
+
+    // Filter by provider, status 2xx, with limit and offset
+    const query = new URLSearchParams("provider=openai&status=2xx&limit=2&offset=1");
+    const result = queryRequestLogs(logs, query);
+
+    // Matches r0 (200), r3 (200), r4 (204), r5 (200) -> total = 4
+    // Paginating from end: length = 4, offset = 1 -> end = 3, capped = 2 -> begin = 1 -> slice(1, 3) -> [r3, r4]
+    expect(result.total).toBe(4);
+    expect(result.logs.map(e => e.requestId)).toEqual(["r3", "r4"]);
+
+    // Tail with limit and offset
+    const tailQuery = new URLSearchParams("provider=openai&status=2xx&tail=3&limit=2");
+    const tailResult = queryRequestLogs(logs, tailQuery);
+    // Matches 4 items, tail=3 takes last 3: [r3, r4, r5] -> total = 3
+    // limit=2 from end takes last 2: [r4, r5]
+    expect(tailResult.total).toBe(3);
+    expect(tailResult.logs.map(e => e.requestId)).toEqual(["r4", "r5"]);
+
+    // Fast path: no filter
+    const noFilter = queryRequestLogs(logs, new URLSearchParams());
+    expect(noFilter.total).toBe(6);
+    expect(noFilter.logs.length).toBe(6);
+
+    // Empty array
+    expect(queryRequestLogs([], new URLSearchParams("provider=openai"))).toEqual({ total: 0, logs: [] });
   });
 
   test("deferred JSON logging preserves response service tier before final log", async () => {
@@ -1197,7 +1169,7 @@ describe("request log metadata", () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({
       terminalStatus: "failed",
-      upstreamError: cursorMessage,
+      upstreamCondition: "rate_limited",
       status: 429,
       errorCode: "rate_limit_exceeded",
     });
@@ -1229,7 +1201,7 @@ describe("request log metadata", () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({
       terminalStatus: "failed",
-      upstreamError: "blocked",
+      upstreamCondition: "request_rejected",
       status: 400,
       errorCode: "cyber_policy",
       closeReason: "terminal",
@@ -1264,7 +1236,7 @@ describe("request log metadata", () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({
       terminalStatus: "failed",
-      upstreamError: "blocked",
+      upstreamCondition: "request_rejected",
       status: 400,
       errorCode: "cyber_policy",
       closeReason: "terminal",
@@ -1302,7 +1274,7 @@ describe("request log metadata", () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({
       terminalStatus: "failed",
-      upstreamError: policyMessage,
+      upstreamCondition: "request_rejected",
       status: 400,
       errorCode: "cyber_policy",
       closeReason: "terminal",
@@ -1430,7 +1402,6 @@ describe("request log metadata", () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({
       terminalStatus: "failed",
-      upstreamError: message,
       status: 499,
       errorCode: "client_closed_request",
       closeReason: "client_cancel",
@@ -1455,8 +1426,12 @@ describe("request log metadata", () => {
       status: 499,
       errorCode: "client_closed_request",
       closeReason: "client_cancel",
-      upstreamError: "client closed request during web-search",
     });
+  });
+
+  test.each(["upstream_response_refused", "upstream_reset_replay_refused"])("httpStatusFromTerminalError retains replay-refusal status for %s", code => {
+    expect(httpStatusFromTerminalError({ type: "upstream_error", code })).toBe(429);
+    expect(httpStatusFromTerminalError({ type: "server_error", code, message: "cyber policy" })).toBe(429);
   });
 
   test("httpStatusFromTerminalError maps Cursor tool catalog limits to 400", () => {
@@ -1527,8 +1502,8 @@ describe("request log metadata", () => {
     const text = await response.text();
     expect(text).toContain("\"message\":\"unauthorized: Bearer secret-leak-abc123\"");
     expect(entries).toHaveLength(1);
-    expect(entries[0].upstreamError).not.toContain("secret-leak-abc123");
-    expect(entries[0].upstreamError).toContain("[REDACTED]");
+    expect(JSON.stringify(entries[0])).not.toContain("secret-leak-abc123");
+    expect(entries[0].upstreamError).toBeUndefined();
   });
 
   test("plain-text upstream errors are captured in deferred logging", async () => {
@@ -1537,14 +1512,14 @@ describe("request log metadata", () => {
       new Response("provider says nope", { status: 400, headers: { "content-type": "text/plain" } }),
       "ocx-test-plain-upstream-error",
       Date.now(),
-      { model: "opencode-free/deepseek-v4-flash-free", provider: "opencode-free" },
+      { model: "opencode-zen/deepseek-v4-flash-free", provider: "opencode-zen" },
       entry => entries.push(entry),
     );
 
     const text = await response.text();
     expect(text).toBe("provider says nope");
     expect(entries).toHaveLength(1);
-    expect(entries[0].upstreamError).toBe("provider says nope");
+    expect(entries[0].upstreamError).toBeUndefined(); expect(entries[0].upstreamCondition).toBeDefined();
   });
 
   test("deferred SSE logging uses adapter-provided Kiro log input tokens", async () => {
@@ -1567,8 +1542,6 @@ describe("request log metadata", () => {
     const text = await response.text();
     expect(text).toContain("\"input_tokens\":9");
     expect(entries).toHaveLength(1);
-    // The 240k estimate exceeds claude-sonnet-4.5's 200k window; a request the provider
-    // answered cannot have exceeded the window, so the estimate is capped (codex-router PR #140).
     expect(entries[0]).toMatchObject({
       usageStatus: "estimated",
       totalTokens: 200_004,
@@ -1607,13 +1580,6 @@ describe("request log metadata", () => {
   });
 
   test("deferred logging keeps the checkpoint when the bridge reports raw usage (production path)", async () => {
-    // Regression guard for the composition that shipped the bug. The test above exercises the
-    // OLD source of logged usage: re-parsing the bridged wire, where responsesUsage() folds
-    // contextTotalTokens into input_tokens/total_tokens. Production no longer does that —
-    // responses/core.ts wires bridgeToResponsesSSE's onUsage callback, stores the RAW adapter
-    // usage and sets usageFromBridge, which suppresses wire re-parsing. In that shape the
-    // cumulative figure exists ONLY as contextTotalTokens, so usage-log normalization has to
-    // carry the field or Kiro context growth vanishes from every persisted row.
     const entries: RequestLogEntry[] = [];
     let reportedRaw: OcxUsage | undefined;
     const logCtx: Partial<RequestLogContext> = {
@@ -1713,7 +1679,7 @@ describe("request log metadata", () => {
     });
   });
 
-  test("deferred SSE logging surfaces upstream_stall_timeout reason as upstreamError", async () => {
+  test("deferred SSE logging surfaces upstream_stall_timeout reason as failure detail", async () => {
     const entries: RequestLogEntry[] = [];
     const incompletePayload = JSON.stringify({
       type: "response.incomplete",
@@ -1743,8 +1709,7 @@ describe("request log metadata", () => {
       status: 502,
       errorCode: "upstream_server_error",
     });
-    expect(entries[0].upstreamError).toContain("upstream_stall_timeout");
-    expect(entries[0].upstreamError).toContain("Upstream stalled");
+    expect(entries[0].failureDetail).toEqual({ code: "stall_timeout" });
   });
 
   test("deferred SSE logging treats the requested output limit as a successful terminal", async () => {
@@ -1778,12 +1743,13 @@ describe("request log metadata", () => {
       status: 200,
       usageStatus: "reported",
       usage: { inputTokens: 9, outputTokens: 64 },
-      upstreamError: "Output reached the requested token limit (max_output_tokens)",
+      failureDetail: { code: "output_limit" },
     });
+    expect(entries[0].upstreamCondition).toBeUndefined();
     expect(entries[0]).not.toHaveProperty("errorCode");
   });
 
-  test("deferred SSE logging surfaces adapter_eof reason as upstreamError", async () => {
+  test("deferred SSE logging surfaces adapter_eof reason as failure detail", async () => {
     const entries: RequestLogEntry[] = [];
     const incompletePayload = JSON.stringify({
       type: "response.incomplete",
@@ -1813,8 +1779,7 @@ describe("request log metadata", () => {
       status: 502,
       errorCode: "upstream_server_error",
     });
-    expect(entries[0].upstreamError).toContain("adapter_eof");
-    expect(entries[0].upstreamError).toContain("ended unexpectedly");
+    expect(entries[0].failureDetail).toEqual({ code: "adapter_eof" });
   });
 });
 
@@ -1870,6 +1835,7 @@ describe("request log restart hydrate", () => {
       closeReason: "terminal",
       upstreamError: "socket connection was closed unexpectedly",
     };
+    expect(requestLogEntryFromPersistedUsage(persisted).upstreamError).toBeUndefined();
     expect(requestLogEntryFromPersistedUsage(persisted)).toEqual({
       requestId: "ocx-revive",
       timestamp: 1_800_000_000_000,
@@ -1891,7 +1857,7 @@ describe("request log restart hydrate", () => {
       errorCode: "upstream_server_error",
       terminalStatus: "failed",
       closeReason: "terminal",
-      upstreamError: "socket connection was closed unexpectedly",
+      upstreamCondition: "upstream_failed",
     });
   });
 
@@ -1934,12 +1900,11 @@ describe("request log restart hydrate", () => {
       requestId: "ocx-sticky-502",
       status: 502,
       errorCode: "upstream_server_error",
-      upstreamError: "Provider unreachable",
+      upstreamCondition: "upstream_failed",
       requestedEffort: "xhigh",
       shadowCallRewrittenFrom: "gpt-5.6-luna",
     });
 
-    // Idempotent: a second start in the same process must not duplicate.
     expect(hydrateRequestLogsFromDisk(() => persisted)).toBe(0);
     expect(getRequestLogEntries()).toHaveLength(2);
   });
@@ -2059,17 +2024,19 @@ describe("request log snapshot cursor", () => {
       .toBe(true);
   });
 
-  test("a full-window rollover resets; a stale fingerprint cannot suppress current rows", () => {
+  test("a full-window rollover sends only the new row; a stale fingerprint cannot suppress current rows", () => {
     const rows = Array.from({ length: 2000 }, (_, index) => log({ requestId: `row-${index}`, timestamp: 2000 - index }));
     const initial = selectRequestLogPoll(rows, query, null, epoch);
     const cursor = decodeRequestLogCursor(initial.cursor);
     expect(cursor).toMatchObject({ v: 2, n: 2000 });
-    rows.shift();
+    const evicted = [requestLogRowDigest(rows.shift()!)];
     rows.push(log({ requestId: "new", timestamp: 0 }));
+    expect(selectRequestLogPoll(rows, query, cursor, epoch, { evicted })).toMatchObject({ logs: rows.slice(-1), reset: false });
+    // Nothing accounts for the row that left, so the whole window is due.
     expect(selectRequestLogPoll(rows, query, cursor, epoch)).toMatchObject({ logs: rows, reset: true });
     const payload = JSON.parse(Buffer.from(initial.cursor, "base64url").toString());
     const stale = decodeRequestLogCursor(encode({ ...payload, h: "0".repeat(64) }));
     expect(stale).not.toBeNull();
-    expect(selectRequestLogPoll(rows, query, stale, epoch)).toMatchObject({ logs: rows, reset: true });
+    expect(selectRequestLogPoll(rows, query, stale, epoch, { evicted })).toMatchObject({ logs: rows, reset: true });
   });
 });

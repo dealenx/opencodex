@@ -8,44 +8,32 @@
  * pin the busy state and the reported outcome to a handler that settles independently.
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import type { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import ProviderUsage from "../src/components/provider-workspace/ProviderUsage";
 import ProviderAuthPanel from "../src/components/provider-workspace/ProviderAuthPanel";
 import { LanguageProvider } from "../src/i18n/provider";
+import { en } from "../src/i18n/en";
 import type { WorkspaceItem } from "../src/provider-workspace/catalog";
+import { planDisplayName } from "../src/provider-workspace/account-quota-table";
 import type { ProviderAuthHandlers } from "../src/components/provider-workspace/types";
 
-const globals = ["document", "window", "navigator", "localStorage", "sessionStorage", "IS_REACT_ACT_ENVIRONMENT"] as const;
-let previous: Record<(typeof globals)[number], unknown>;
+let dom: DomHarness;
 let win: Window;
 let host: HTMLElement;
 let root: Root | null = null;
 
 beforeEach(() => {
-  previous = Object.fromEntries(globals.map(key => [key, Reflect.get(globalThis, key)])) as typeof previous;
-  win = new Window({ url: "http://localhost/" });
-  Object.defineProperty(win.navigator, "language", { configurable: true, value: "en-US" });
-  Object.defineProperties(globalThis, {
-    document: { configurable: true, value: win.document },
-    window: { configurable: true, value: win },
-    navigator: { configurable: true, value: win.navigator },
-    localStorage: { configurable: true, value: win.localStorage },
-    sessionStorage: { configurable: true, value: win.sessionStorage },
-  });
-  (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-  host = win.document.createElement("div") as unknown as HTMLElement;
-  win.document.body.appendChild(host as never);
+  dom = installDom({ navigatorLanguage: "en-US", windowGlobals: ["sessionStorage"], createHost: true });
+  win = dom.window;
+  host = dom.host;
 });
 
 afterEach(async () => {
-  if (root) {
-    const current = root;
-    await act(async () => { current.unmount(); });
-    root = null;
-  }
-  for (const key of globals) Object.defineProperty(globalThis, key, { configurable: true, value: previous[key] });
+  await dom.teardown(root);
+  root = null;
 });
 
 function findButton(label: string): HTMLButtonElement | null {
@@ -89,6 +77,23 @@ test("the usage tab reports the real outcome, not the click", async () => {
 
   await act(async () => { settle(true); await Promise.resolve(); });
   expect(host.textContent).toContain("Quota check completed");
+});
+
+test("Anthropic account threshold editor uses its pool default, preserves zero, and resets with null", async () => {
+  const calls: Array<number | null> = [];
+  const item = { ...oauthItem, name: "anthropic", adapter: "anthropic" };
+  const handlers = authHandlers({ onAccountThreshold: async (_provider, _account, value) => { calls.push(value); return true; } });
+  const row = { id: "threshold-account", active: true, autoSwitchThresholdOverride: null, autoSwitchThreshold: 65 };
+  await render(<ProviderAuthPanel item={item} apiBase="" accounts={[row]} authHandlers={handlers} />);
+  const toggle = () => host.querySelector('[aria-label^="Override global usage threshold"]') as HTMLButtonElement;
+  expect(toggle()).not.toBeNull();
+  await act(async () => { toggle().click(); }); expect(calls).toEqual([65]);
+  await render(<ProviderAuthPanel item={item} apiBase="" accounts={[{ ...row, autoSwitchThresholdOverride: 0 }]} authHandlers={handlers} />);
+  const input = host.querySelector('#anthropic-threshold-threshold-account') as HTMLInputElement;
+  expect(input.value).toBe("0");
+  await act(async () => { toggle().click(); }); expect(calls).toEqual([65, null]);
+  await render(<ProviderAuthPanel item={item} apiBase="" accounts={[{ id: row.id, active: true }]} authHandlers={handlers} />);
+  expect(toggle()).toBeNull(); // Old servers do not acquire a synthetic capability.
 });
 
 test("a failed read is reported as a failure", async () => {
@@ -171,6 +176,35 @@ test("the accounts surface omits the control when the page cannot force a read",
   expect(findButton("Refresh quotas")).toBeNull();
 });
 
+test.each(["google-antigravity", "anthropic"])("%s OAuth accounts expose pause and resume controls", async provider => {
+  const calls: Array<{ provider: string; accountId: string; paused: boolean }> = [];
+  const handlers = authHandlers({
+    onPauseAccount: async (provider, row, paused) => { calls.push({ provider, accountId: row.id, paused }); },
+  });
+  const item = { ...oauthItem, name: provider };
+
+  await render(<ProviderAuthPanel item={item} apiBase="" accounts={[
+    { id: "ga-active", email: "a@example.test", active: true, paused: false },
+  ]} authHandlers={handlers} />);
+  const pause = findButton("Pause");
+  expect(pause).not.toBeNull();
+  await act(async () => { pause!.click(); });
+  expect(calls).toEqual([{ provider, accountId: "ga-active", paused: true }]);
+
+  await render(<ProviderAuthPanel item={item} apiBase="" accounts={[
+    { id: "ga-active", email: "a@example.test", active: true, paused: true },
+  ]} authHandlers={handlers} />);
+  const resume = findButton("Resume");
+  expect(resume).not.toBeNull();
+  // The paused explanation now lives in the account's detail row of the quota table, not on the Resume button.
+  expect(host.querySelector(".aqt-detail")?.textContent).toContain(en["pws.accountPausedHint"]);
+  expect(host.textContent).toContain(en["pws.accountPausedHint"]);
+  expect(host.textContent).not.toContain(en["codexAuth.pausedHint"]);
+  expect(en["pws.accountPausedHint"]).not.toBe(en["codexAuth.pausedHint"]);
+  await act(async () => { resume!.click(); });
+  expect(calls[1]).toEqual({ provider, accountId: "ga-active", paused: false });
+});
+
 test("API-key rows use independent shared credit readings and the same awaited refresh control", async () => {
   const { handler, settle } = deferredHandler();
   const credits = (remaining: number) => ({ updatedAt: Date.now() - 60_000,
@@ -217,4 +251,56 @@ test("changing active account discards the previous refresh feedback", async () 
   await act(async () => { settle(true); });
   expect(host.textContent).not.toContain("Quota check completed");
   expect(findButton("Refresh quotas")?.disabled).toBe(false);
+});
+
+test("Antigravity badges expose canonical tier IDs across locales and preserve account controls", async () => {
+  win.localStorage.setItem("ocx-lang", "zh");
+  const item = { ...oauthItem, name: "google-antigravity" };
+  const calls: string[] = [];
+  const handlers = authHandlers({
+    onPauseAccount: (_provider, _account, paused) => { calls.push(paused ? "pause" : "resume"); },
+    onReauth: (_provider, id) => { calls.push(id!); },
+  });
+  const row = { id: "ag-1", active: true, paused: false };
+  const view = (plan?: string | null, paused = false, needsReauth = false, pausingAccountId: string | null = null) =>
+    <ProviderAuthPanel item={item} apiBase="" accounts={[{ ...row, plan, paused, needsReauth }]}
+      pausingAccountId={pausingAccountId} authHandlers={handlers} />;
+  const main = () => host.querySelector(".aqt-account-main") as HTMLButtonElement;
+  // A known plan renders as a green badge in the Plan column; an unknown plan renders a muted placeholder instead.
+  const badge = () => host.querySelector(".aqt-plan .badge-green");
+  const control = (text: string) => Array.from(host.querySelectorAll("button")).find(button => button.textContent?.trim() === text) as HTMLButtonElement;
+
+  for (const plan of ["free-tier", "gemini-pro", "gemini-ultra", "standard-tier"]) {
+    await render(view(plan));
+    // The table shows the product name; the canonical upstream tier ID stays reachable in the badge tooltip.
+    const display = planDisplayName(plan)!;
+    expect(badge()?.textContent).toBe(display);
+    expect(badge()?.getAttribute("title")).toContain(plan);
+    expect(main().getAttribute("aria-label")).toContain(` — ${display} — `);
+    expect(main().getAttribute("aria-current")).toBe("true");
+    expect(main().disabled).toBe(false);
+  }
+  await act(async () => { control("暂停")!.click(); });
+  expect(calls).toEqual(["pause"]);
+
+  await render(view("gemini-pro", true));
+  expect(badge()?.textContent).toBe(planDisplayName("gemini-pro"));
+  expect(badge()?.getAttribute("title")).toContain("gemini-pro");
+  expect(main().disabled).toBe(true);
+  await act(async () => { control("恢复")!.click(); });
+  expect(calls).toEqual(["pause", "resume"]);
+
+  await render(view("gemini-pro", false, true));
+  expect(main().disabled).toBe(true);
+  await act(async () => { control("重新认证")!.click(); });
+  expect(calls).toEqual(["pause", "resume", "ag-1"]);
+
+  await render(view("gemini-pro", false, false, row.id));
+  expect(control("暂停")?.disabled).toBe(true);
+  expect(control("暂停")?.getAttribute("aria-busy")).toBe("true");
+  for (const plan of [null, undefined]) {
+    await render(view(plan));
+    expect(badge()).toBeNull();
+    expect(main().getAttribute("aria-label")).not.toMatch(/null|undefined|gemini-pro/);
+  }
 });

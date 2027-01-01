@@ -1,17 +1,12 @@
-/**
- * Multi-agent compatibility shims (follow-up to devlog/260709_v2_gated_ultra):
- * models are no longer v1-pinned by ocx, but legacy/v1-surface requests still need
- * the Proactive delegation prompt when they arrive with the synthetic top tier.
- */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { injectDeveloperMessage, multiAgentGuidanceText, sanitizeEncryptedContentInPlace } from "../../src/server/responses";
+import { injectDeveloperMessage, multiAgentGuidanceText, sanitizeEncryptedContentInPlace, stripAgentMessageCiphertextInPlace } from "../../src/server/responses";
 import { MULTI_AGENT_MODE_HINT_RECOMMENDATION } from "../../src/codex/multi-agent-mode-policy";
 import { parseRequest } from "../../src/responses/parser";
 import type { OcxParsedRequest } from "../../src/types";
-import { CODEX_ACCOUNT_BOUND_CATALOG_KIND, effectiveSubagentRoster } from "../../src/codex/catalog";
+import { CODEX_ACCOUNT_BOUND_CATALOG_KIND, effectiveSubagentRoster, MAX_SPAWN_AGENT_MODEL_OVERRIDES } from "../../src/codex/catalog";
 import { collectCodexAppServerCatalogState, resetCodexAppServerCatalogStateCache } from "../../src/codex/app-server-processes";
 import { setTrustedWindowsElevationExecutablesForTests } from "../../src/lib/windows-elevation";
 import { createWindowsPowerShellFixture, type WindowsPowerShellFixture } from "../helpers/windows-power-shell-fixture";
@@ -65,7 +60,6 @@ type CatalogFixtureModel = {
   accountBound?: boolean;
 };
 
-/** Write an injected-catalog fixture into the active CODEX_HOME. */
 function catalogFixture(dir: string, models: CatalogFixtureModel[]): void {
   writeFileSync(join(dir, "opencodex-catalog.json"), JSON.stringify({
     models: models.map((model, index) => ({
@@ -199,9 +193,6 @@ describe("multiAgentGuidanceText", () => {
       const text = await multiAgentGuidanceText(parsed, options, {
         collectCatalogState: async () => ({ state }),
       });
-      // #1395: withhold OpenCodex's disk-derived claims, but do not prohibit
-      // options the active spawn_agent tool advertises — the global catalog
-      // observation cannot be attributed to the request that triggered it.
       expect(text).toBeNull();
     }
 
@@ -261,8 +252,6 @@ describe("multiAgentGuidanceText", () => {
       const text = await multiAgentGuidanceText(parsed, options, {
         collectCatalogState: () => ({ state }),
       });
-      // No preferred model, no roster, no fallback, and no override prohibition.
-      // The active tool schema stays authoritative.
       expect(text).toBeNull();
     }
 
@@ -332,8 +321,6 @@ describe("multiAgentGuidanceText", () => {
       { subagentModels: configured },
     );
     expect(text).toContain('"gpt-5.6-sol"');
-    // Since upstream 6d4d9442c only an explicit "disabled" pin excludes a model.
-    // Unpinned (null) rows and "v1"-pinned rows are both eligible leaf workers.
     expect(text).toContain('"gpt-5.5"');
     expect(text).toContain('"gpt-5.6-terra"');
     expect(text).toContain('"gpt-5.6-luna"');
@@ -468,14 +455,14 @@ describe("multiAgentGuidanceText", () => {
   test("account projection never widens the five-model spawn candidate window", () => {
     const dir = codexHomeFixture(V2_ON);
     catalogFixture(dir, [
-      ...Array.from({ length: 5 }, (_, index) => ({
+      ...Array.from({ length: MAX_SPAWN_AGENT_MODEL_OVERRIDES }, (_, index) => ({
         slug: `filler-${index}`,
         priority: index,
       })),
-      { slug: "gpt-5.6-sol", visibility: "hide", priority: 5 },
+      { slug: "gpt-5.6-sol", visibility: "hide", priority: MAX_SPAWN_AGENT_MODEL_OVERRIDES },
       {
         slug: "desktop/gpt-5.6-sol",
-        priority: 6,
+        priority: MAX_SPAWN_AGENT_MODEL_OVERRIDES + 1,
         accountBound: true,
       },
     ]);
@@ -492,18 +479,18 @@ describe("multiAgentGuidanceText", () => {
   test("bare preference never chooses an exact account from a truncated projection", async () => {
     const dir = codexHomeFixture(V2_ON);
     catalogFixture(dir, [
-      ...Array.from({ length: 4 }, (_, index) => ({
+      ...Array.from({ length: MAX_SPAWN_AGENT_MODEL_OVERRIDES - 1 }, (_, index) => ({
         slug: `filler-${index}`,
         priority: index,
       })),
       {
         slug: "desktop/gpt-5.6-sol",
-        priority: 4,
+        priority: MAX_SPAWN_AGENT_MODEL_OVERRIDES - 1,
         accountBound: true,
       },
       {
         slug: "team/gpt-5.6-sol",
-        priority: 5,
+        priority: MAX_SPAWN_AGENT_MODEL_OVERRIDES,
         accountBound: true,
       },
     ]);
@@ -525,6 +512,8 @@ describe("multiAgentGuidanceText", () => {
 
   test("effective roster applies alias, visibility, v2 compatibility, stable priority, cap, and diagnostics", async () => {
     const dir = codexHomeFixture(V2_ON);
+    // Four eligible rows precede them, so these fill the window exactly.
+    const fillers = Array.from({ length: MAX_SPAWN_AGENT_MODEL_OVERRIDES - 4 }, (_, index) => `filler-${index}`);
     catalogFixture(dir, [
       { slug: "provider/vendor-model", efforts: ["high"], priority: 0 },
       { slug: "eligible-a", efforts: ["high"], priority: 1 },
@@ -534,7 +523,7 @@ describe("multiAgentGuidanceText", () => {
       // is a capability-based exclusion, so the disabled row carries that role now.
       { slug: "disabled-model", efforts: ["high"], priority: 3, multiAgentVersion: "disabled" },
       { slug: "v1-model", efforts: ["high"], priority: 4, multiAgentVersion: "v1" },
-      { slug: "filler-a", efforts: ["high"], priority: 5 },
+      ...fillers.map(slug => ({ slug, efforts: ["high"], priority: 5 })),
       { slug: "displaced-model", efforts: ["high"], priority: 6 },
     ]);
     const configured = [
@@ -551,7 +540,7 @@ describe("multiAgentGuidanceText", () => {
       "eligible-a",
       "eligible-b",
       "v1-model",
-      "filler-a",
+      ...fillers,
     ]);
     expect(effective.advertised.map(model => model.model)).toEqual(["provider/vendor-model"]);
     expect(effective.excluded).toEqual([
@@ -694,7 +683,6 @@ describe("multiAgentGuidanceText", () => {
       parsedFixture({ tools: [{ name: "spawn_agent" }] }),
       { injectionModel: "anthropic/claude-sonnet-5", subagentModels: roster },
     );
-    // differing ladders -> per-model annotation
     expect(v2).toContain('"gpt-5.6-sol" (high/max/ultra)');
     expect(v2).toContain('"anthropic/claude-sonnet-5" (low/medium/high/xhigh)');
     expect(v2).not.toContain("missing/model"); // not in the catalog -> omitted
@@ -713,7 +701,6 @@ describe("multiAgentGuidanceText", () => {
     const v1Tools = [{ name: "spawn_agent", namespace: "multi_agent_v1" }, { name: "send_input", namespace: "multi_agent_v1" }];
     const unset = await multiAgentGuidanceText(parsedFixture({ reasoning: "max", tools: v1Tools }));
     expect(unset).not.toContain("Available models");
-    // an UNRESOLVED roster does not fire guidance on v2 either
     expect(await multiAgentGuidanceText(parsedFixture({ tools: [{ name: "spawn_agent" }] }), { subagentModels: ["nope/none"] })).toBeNull();
   });
 
@@ -778,7 +765,6 @@ describe("multiAgentGuidanceText", () => {
     // v1 ignores injectionPrompt entirely — it only mirrors the upstream Proactive text
     expect(v1).toContain("Proactive multi-agent delegation is active");
     expect(v1).not.toContain("V1 BODY");
-    // gates unchanged: custom prompt does NOT make a bare v2 surface fire
     expect(await multiAgentGuidanceText(parsedFixture({ tools: [{ name: "spawn_agent" }] }), { injectionPrompt: custom })).toBeNull();
   });
 
@@ -1368,16 +1354,17 @@ describe("injectDeveloperMessage", () => {
 });
 
 describe("sanitizeEncryptedContentInPlace", () => {
-  const fernetFixture = (): string => {
+  const fernetFixture = (index = 0): string => {
     const raw = Buffer.alloc(73, 0x5a);
     raw[0] = 0x80;
     raw.writeBigUInt64BE(1_720_000_000n, 1);
+    raw.writeUInt32BE(index, 25);
     const unpadded = raw.toString("base64url");
     return `${unpadded}${"=".repeat((4 - (unpadded.length % 4)) % 4)}`;
   };
 
   test("plaintext parked in encrypted slots becomes input_text; real blobs survive", () => {
-    const blob = "gAAAAAB".padEnd(120, "Qw1_-=");
+    const blob = fernetFixture();
     const input = [
       { type: "message", role: "user", content: [
         { type: "encrypted_content", encrypted_content: "[CXC-LEAF-GUARD] plain text with spaces" },
@@ -1477,6 +1464,63 @@ describe("sanitizeEncryptedContentInPlace", () => {
     expect(sanitizeEncryptedContentInPlace(input)).toBe(0);
     const parts = (input[0] as { content: Array<Record<string, unknown>> }).content;
     expect(parts[0]).toEqual({ type: "encrypted_content", encrypted_content: fernet });
+  });
+
+  test("65 valid runs omit the mixed slot without emitting a token suffix", () => {
+    const tokens = Array.from({ length: 65 }, (_, index) => fernetFixture(index));
+    const withinLimit = [{ type: "message", role: "user", content: [
+      { type: "encrypted_content", encrypted_content: `preamble.${tokens.slice(0, 64).join(".")}` },
+    ] }];
+    expect(sanitizeEncryptedContentInPlace(withinLimit)).toBe(1);
+    const withinParts = (withinLimit[0] as { content: Array<Record<string, unknown>> }).content;
+    expect(withinParts.length).toBeLessThanOrEqual(129);
+    expect(withinParts.filter(part => part.type === "encrypted_content")).toHaveLength(64);
+    const input = [{ type: "message", role: "user", content: [
+      { type: "encrypted_content", encrypted_content: `preamble.${tokens.join(".")}` },
+    ] }];
+
+    expect(sanitizeEncryptedContentInPlace(input)).toBe(1);
+    const parts = (input[0] as { content: Array<Record<string, unknown>> }).content;
+    expect(parts).toEqual([{ type: "input_text", text: "[encrypted content omitted]" }]);
+    const serialized = JSON.stringify(input);
+    for (const token of tokens) expect(serialized).not.toContain(token);
+  });
+
+  test("65 valid runs in an agent message normalize without forwarding token text", () => {
+    const tokens = Array.from({ length: 65 }, (_, index) => fernetFixture(index));
+    const input = [{ type: "agent_message", id: "a1", author: "/root", recipient: "/root/worker", content: [
+      { type: "encrypted_content", encrypted_content: `preamble.${tokens.join(".")}` },
+    ] }];
+
+    expect(sanitizeEncryptedContentInPlace(input)).toBe(1);
+    expect(input[0]).toMatchObject({ type: "message", role: "user" });
+    expect(stripAgentMessageCiphertextInPlace(input)).toBe(0);
+    const serialized = JSON.stringify(input);
+    for (const token of tokens) expect(serialized).not.toContain(token);
+  });
+
+  test("65 valid runs in a raw agent slot are omitted before lowering", () => {
+    const tokens = Array.from({ length: 65 }, (_, index) => fernetFixture(index));
+    const input = [{ type: "agent_message", content: [
+      { type: "encrypted_content", encrypted_content: `preamble.${tokens.join(".")}` },
+    ] }];
+    expect(stripAgentMessageCiphertextInPlace(input)).toBe(1);
+    expect((input[0] as { content: unknown[] }).content).toEqual([
+      { type: "input_text", text: "[encrypted content omitted]" },
+    ]);
+    for (const token of tokens) expect(JSON.stringify(input)).not.toContain(token);
+  });
+
+  test("65 valid runs in agent text are omitted before lowering", () => {
+    const tokens = Array.from({ length: 65 }, (_, index) => fernetFixture(index));
+    const input = [{ type: "agent_message", content: [
+      { type: "input_text", text: `preamble.${tokens.join(".")}` },
+    ] }];
+    expect(stripAgentMessageCiphertextInPlace(input)).toBe(1);
+    expect((input[0] as { content: unknown[] }).content).toEqual([
+      { type: "input_text", text: "[encrypted content omitted]" },
+    ]);
+    for (const token of tokens) expect(JSON.stringify(input)).not.toContain(token);
   });
 });
 

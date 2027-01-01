@@ -4,6 +4,7 @@ import * as oauthModule from "../../src/oauth";
 mock.module("../../src/oauth", () => ({ ...oauthModule, getValidAccessToken: async () => "vision-cache-token" }));
 
 import { parseRequest } from "../../src/responses/parser";
+import { routeAllowedByScope } from "../../src/server/admission-model-scope";
 import type { OcxConfig, OcxContentPart, OcxProviderConfig } from "../../src/types";
 import {
   describeImagesInPlace,
@@ -17,6 +18,8 @@ import {
   setVisionDescriptionCache,
   setVisionDescriptionCacheLimitsForTests,
   shouldResolveOpenAiVisionSidecar,
+  planVisionSidecar,
+  requiresVisionPreprocessing,
   visionDescriptionRetainedStoreSnapshot,
   type VisionPlan,
 } from "../../src/vision";
@@ -41,6 +44,50 @@ const textOnlyProvider: OcxProviderConfig = {
   apiKey: "routed",
   noVisionModels: ["text-model"],
 };
+
+test("direct image admission preprocesses proven-negative capability without guessing unknown custom models", () => {
+  const config = {
+    port: 10100, defaultProvider: "custom", providers: {
+      custom: { adapter: "openai-chat", baseUrl: "https://custom.test/v1" },
+      declared: {
+        adapter: "openai-chat", baseUrl: "https://declared.test/v1",
+        modelInputModalities: { vision: ["text", "image"] },
+      },
+      openrouter: { adapter: "openai-chat", baseUrl: "https://openrouter.ai/api/v1" },
+    },
+  } as OcxConfig;
+  expect(requiresVisionPreprocessing(config, config.providers.custom!, "unknown-model", "custom")).toBe(false);
+  expect(requiresVisionPreprocessing(config, config.providers.declared!, "vision", "declared")).toBe(false);
+  const runtimePositive = {
+    ...config.providers.custom!,
+    modelCapabilities: { runtimeVision: { inputModalities: ["text", "image"] } },
+  };
+  expect(requiresVisionPreprocessing(config, runtimePositive, "runtimeVision", "custom")).toBe(false);
+  expect(requiresVisionPreprocessing(
+    config, config.providers.openrouter!, "openai/gpt-5.4-mini", "openrouter",
+  )).toBe(true);
+});
+
+test("routed vision sidecar rejects proven-blind models without guessing unknown configured models", () => {
+  const main: OcxProviderConfig = {
+    adapter: "openai-chat", baseUrl: "https://main.test/v1", noVisionModels: ["blind"],
+  };
+  const helper: OcxProviderConfig = { adapter: "openai-chat", baseUrl: "https://helper.test/v1" };
+  const request = parseRequest({
+    model: "main/blind",
+    input: [{ type: "message", role: "user", content: [{ type: "input_image", image_url: DATA_A }] }],
+  });
+  const config = {
+    port: 10100, defaultProvider: "main", providers: { main, helper },
+    visionSidecar: { enabled: true, backend: "routed", model: "helper/unknown" },
+  } as OcxConfig;
+  expect(planVisionSidecar(config, main, "blind", request, undefined, { providerName: "main" })?.backend).toBe("routed");
+  config.providers.helper!.modelInputModalities = { blind: ["text"], vision: ["text", "image"] };
+  config.visionSidecar!.model = "helper/blind";
+  expect(planVisionSidecar(config, main, "blind", request, undefined, { providerName: "main" })).toBeUndefined();
+  config.visionSidecar!.model = "helper/vision";
+  expect(planVisionSidecar(config, main, "blind", request, undefined, { providerName: "main" })?.backend).toBe("routed");
+});
 
 function plan(overrides: Partial<VisionPlan> = {}): VisionPlan {
   return {
@@ -73,6 +120,81 @@ test("vision sidecar auth stays lazy for no-image and disabled branches", () => 
     withImage,
   )).toBe(false);
   expect(shouldResolveOpenAiVisionSidecar(cfg, textOnlyProvider, "text-model", withImage)).toBe(true);
+});
+
+test("vision auth and planning agree on a routed describer and its legacy fallback", () => {
+  const cfg: OcxConfig = { port: 10100, defaultProvider: "routed", providers: {
+    routed: textOnlyProvider, sighted: {
+      adapter: "openai-chat", baseUrl: "https://vision.test/v1", apiKey: "vision-key",
+      modelInputModalities: { "vision-model": ["text", "image"] },
+    },
+  }, visionSidecar: { enabled: true, backend: "routed", model: "sighted/vision-model" } };
+  const request = parseRequest({ model: "routed/text-model",
+    input: [{ type: "message", role: "user", content: [{ type: "input_image", image_url: DATA_A }] }],
+  });
+  expect(planVisionSidecar(cfg, textOnlyProvider, "text-model", request)?.backend).toBe("routed");
+  expect(shouldResolveOpenAiVisionSidecar(cfg, textOnlyProvider, "text-model", request)).toBe(false);
+  cfg.visionSidecar!.model = "legacy-bare-model";
+  expect(shouldResolveOpenAiVisionSidecar(cfg, textOnlyProvider, "text-model", request)).toBe(true);
+  expect(planVisionSidecar(cfg, textOnlyProvider, "text-model", request, plan().forwardSidecar)?.backend).toBe("openai");
+});
+
+test("vision admission distinguishes an unavailable route from a refused route", () => {
+  const config: OcxConfig = {
+    port: 10100, defaultProvider: "main",
+    providers: { main: textOnlyProvider, helper: { adapter: "openai-chat", baseUrl: "https://helper.test/v1" } },
+    visionSidecar: { backend: "routed", model: "helper/vision" },
+  };
+  const request = parsed([{ type: "input_image", image_url: DATA_A }]);
+  const scope = { providers: ["openai"], models: ["openai/gpt-6-luna"] };
+  const forward = plan().forwardSidecar;
+  const resolveAuth = () => shouldResolveOpenAiVisionSidecar(config, textOnlyProvider, "text-model", request, "main", scope);
+  const makePlan = () => planVisionSidecar(config, textOnlyProvider, "text-model", request, forward, { admissionScope: scope });
+
+  expect(resolveAuth()).toBe(false);
+  expect(makePlan()).toBeUndefined();
+  delete config.providers.helper;
+  expect(resolveAuth()).toBe(true);
+  expect(makePlan()?.settings.model).toBe("gpt-6-luna");
+  // A key scoped to the previous default keeps its descriptions, on the model it allows.
+  scope.models = ["openai/gpt-5.6-luna"];
+  expect(resolveAuth()).toBe(true);
+  expect(makePlan()?.settings.model).toBe("gpt-5.6-luna");
+  scope.models = ["openai/gpt-5.6-luna", "openai/gpt-6-luna"];
+  expect(makePlan()?.settings.model).toBe("gpt-6-luna");
+  scope.models = ["openai/another-model"];
+  expect(resolveAuth()).toBe(false);
+  expect(makePlan()).toBeUndefined();
+  scope.providers = ["main"];
+  scope.models = [];
+  expect(resolveAuth()).toBe(false);
+  expect(makePlan()).toBeUndefined();
+});
+
+test("routed vision honors the host credential and every inherited caller scope", () => {
+  const config: OcxConfig = {
+    port: 10100, defaultProvider: "main",
+    providers: { main: textOnlyProvider, helper: { adapter: "openai-chat", baseUrl: "https://helper.test/v1" } },
+    visionSidecar: { backend: "routed", model: "helper/vision" },
+    apiKeys: [{ id: "fixture", key: "fixture-secret", name: "Fixture", createdAt: "2026-01-01T00:00:00Z", allowedProviders: ["main"] }],
+  };
+  config.providers.helper!.inputModalities = ["text"];
+  const request = parsed([{ type: "input_image", image_url: DATA_A }]);
+  const forward = plan().forwardSidecar;
+  expect(shouldResolveOpenAiVisionSidecar(config, textOnlyProvider, "text-model", request)).toBe(false);
+  expect(planVisionSidecar(config, textOnlyProvider, "text-model", request, forward)).toBeUndefined();
+  config.apiKeys![0]!.allowedProviders = ["helper"];
+  config.providers.helper!.inputModalities = ["text", "image"];
+  const advisorAdmissionPolicy = {
+    modelScope: { providers: ["main"], models: [] as string[] },
+    allowMeteredComboTargets: false, meteredRequiresComboOptIn: false, fallbackPolicies: [],
+  };
+  const options = { admissionScope: { providers: ["helper"], models: ["helper/vision"] }, advisorAdmissionPolicy };
+  expect(planVisionSidecar(config, textOnlyProvider, "text-model", request, forward, options)).toBeUndefined();
+  advisorAdmissionPolicy.modelScope.providers = ["helper"];
+  const permitted = planVisionSidecar(config, textOnlyProvider, "text-model", request, forward, options);
+  expect(permitted?.backend).toBe("routed");
+  expect(routeAllowedByScope(permitted?.advisorAdmissionPolicy?.modelScope, { providerName: "helper", modelId: "other" })).toBe(false);
 });
 
 function parsed(parts: Array<Record<string, unknown>>) {

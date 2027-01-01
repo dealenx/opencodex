@@ -1,8 +1,3 @@
-// 260718: Codex-facing slug codec for providers whose NATIVE model ids contain "/"
-// (zenmux `moonshotai/kimi-k3-free`, openrouter `anthropic/...`, nvidia `moonshotai/...`).
-// Codex's models-manager metadata lookup tolerates exactly one "/", so two-slash slugs
-// lost tagging; the proxy aliases inner slashes to "_" and decodes bijectively.
-// Plan: devlog/_plan/260718_slash_model_id_codec/000_plan.md.
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
   decodeRoutedModelId,
@@ -18,7 +13,10 @@ import {
 import { knownModelIdsForProvider, routeModel } from "../../src/router";
 import { buildCatalogEntries, resetCatalogRuntimeStateForTests } from "../../src/codex/catalog";
 import { clearModelCache, setCached } from "../../src/codex/model-cache";
+import { NEUTRAL_IDENTITY_LINE } from "../../src/adapters/identity";
 import { getModelMetadata } from "../../src/generated/model-metadata";
+import { PROVIDER_REGISTRY } from "../../src/providers/registry";
+import { registryModelIdKeys } from "../../src/providers/registry/model-ids";
 import type { RawEntry } from "../../src/codex/catalog";
 import type { OcxConfig } from "../../src/types";
 
@@ -64,18 +62,14 @@ describe("slug-codec primitives", () => {
 
   test("decode precedence: native exact > unique alias > pass-through", () => {
     const known = ["moonshotai/kimi-k3-free", "a-b", "a/b"];
-    // Native exact (raw selector back-compat) — wins even over the alias it collides with.
     expect(decodeRoutedModelId("a-b", known)).toBe("a-b");
     expect(decodeRoutedModelId("moonshotai/kimi-k3-free", known)).toBe("moonshotai/kimi-k3-free");
-    // Unique alias match decodes.
     expect(decodeRoutedModelId("moonshotai-kimi-k3-free", known)).toBe("moonshotai/kimi-k3-free");
-    // Unknown ids pass through unchanged (honest upstream error, never a blind decode).
     expect(decodeRoutedModelId("unknown/model-x", known)).toBe("unknown/model-x");
     expect(decodeRoutedModelId("moonshotai/kimi-k4", known)).toBe("moonshotai/kimi-k4");
   });
 
   test("ambiguous alias (no native plain form) refuses to guess", () => {
-    // Both `x/y/z` and `x/y-z` encode to `x-y-z`; no native `x-y-z` exists.
     const known = ["x/y/z", "x/y-z"];
     expect(decodeRoutedModelId("x-y-z", known)).toBe("x-y-z");
   });
@@ -119,6 +113,44 @@ describe("slug-codec primitives", () => {
 });
 
 describe("routeModel decode (proxy layer)", () => {
+  const fixtureId = "slug-codec-registry-fixture";
+  const fixtureBaseUrl = "https://slug-codec-registry.fixture.example/v1";
+  const mutableRegistry = PROVIDER_REGISTRY as unknown as Array<Record<string, unknown>>;
+
+  function withSyntheticRegistryEntry(
+    fields: Record<string, unknown>,
+    assertion: (config: OcxConfig) => void,
+  ): void {
+    // A disposable row prevents decode tests from changing any shipped provider metadata.
+    mutableRegistry.push({
+      id: fixtureId,
+      label: "Slug codec registry fixture",
+      adapter: "openai-chat",
+      baseUrl: fixtureBaseUrl,
+      authKind: "key",
+      preserveCustomDestination: true,
+      ...fields,
+    });
+    const config: OcxConfig = {
+      port: 10100,
+      defaultProvider: fixtureId,
+      providers: {
+        [fixtureId]: {
+          adapter: "openai-chat",
+          baseUrl: fixtureBaseUrl,
+          authMode: "key",
+          apiKey: "k",
+        },
+      },
+    };
+    try {
+      assertion(config);
+    } finally {
+      const index = mutableRegistry.findIndex(entry => entry.id === fixtureId);
+      if (index >= 0) mutableRegistry.splice(index, 1);
+    }
+  }
+
   test("encoded zenmux slug decodes to the native id via the registry seed (cold cache)", () => {
     const route = routeModel(zenmuxConfig(), "zenmux/moonshotai-kimi-k3-free");
     expect(route.providerName).toBe("zenmux");
@@ -145,8 +177,89 @@ describe("routeModel decode (proxy layer)", () => {
     };
     const route = routeModel(config, "nvidia/moonshotai-kimi-k2.6");
     expect(route.modelId).toBe("moonshotai/kimi-k2.6");
-    // And the raw form still routes to the same native id.
     expect(routeModel(config, "nvidia/moonshotai/kimi-k2.6").modelId).toBe("moonshotai/kimi-k2.6");
+  });
+
+  test("every classified direct registry map independently seeds selector decoding", () => {
+    const cases = [
+      ["modelWireDefaults", "openai-chat"],
+      ["modelResponsesUpstreamStreaming", false],
+      ["modelResponsesTerminalRepair", { graceMs: 25 }],
+      ["modelSupportsServiceTier", true],
+      ["modelSupportsReasoningSummaries", false],
+      ["modelSupportsVerbosity", true],
+      ["modelContextWindows", 100_000],
+      ["modelDisplayNames", "Synthetic display name"],
+      ["modelInputModalities", ["text"]],
+      ["modelMaxOutputTokens", 8_000],
+      ["modelReasoningEfforts", ["low"]],
+      ["modelDefaultReasoningEfforts", "low"],
+      ["modelReasoningEffortMap", { low: "low" }],
+      ["virtualModels", { wireModelId: "wire-target", reasoningMode: "pro" }],
+      ["modelMaxInputTokens", 100_000],
+    ] as const;
+    const nativeIds = new Map<string, string>();
+    const fields = Object.fromEntries(cases.map(([field, value], index) => {
+      const nativeId = `vendor/${field}-${index}`;
+      nativeIds.set(field, nativeId);
+      return [field, { [nativeId]: value }];
+    }));
+
+    withSyntheticRegistryEntry(fields, config => {
+      for (const [field] of cases) {
+        const nativeId = nativeIds.get(field)!;
+        const route = routeModel(config, `${fixtureId}/${encodeRoutedModelId(nativeId)}`);
+        expect(route.modelId, field).toBe(nativeId);
+      }
+    });
+  });
+
+  test("the nested key-auth service-tier map seeds selector decoding", () => {
+    const nativeId = "vendor/nested-service-tier-model";
+    withSyntheticRegistryEntry({
+      keyAuthServiceTier: { modelSupportsServiceTier: { [nativeId]: true } },
+    }, config => {
+      expect(routeModel(config, `${fixtureId}/${encodeRoutedModelId(nativeId)}`).modelId).toBe(nativeId);
+    });
+  });
+
+  test("the collected ids are frozen and the registry entry is left untouched", () => {
+    // The helper documents a frozen result and promises not to mutate registry data. A caller
+    // that could push into the returned array, or a helper that sorted the entry's own maps in
+    // place, would be editing shared process-wide registry state from a decode path.
+    const metaMuse = PROVIDER_REGISTRY.find(entry => entry.id === "meta-muse")!;
+    const before = JSON.stringify(metaMuse);
+    const ids = registryModelIdKeys(metaMuse);
+    expect(Object.isFrozen(ids)).toBe(true);
+    expect(() => (ids as string[]).push("vendor/injected")).toThrow();
+    expect(JSON.stringify(metaMuse)).toBe(before);
+  });
+
+  test("decode hints preserve unknown pass-through and ambiguous-selector rejection", () => {
+    withSyntheticRegistryEntry({
+      modelWireDefaults: { "a/b-c": "openai-chat" },
+      modelDisplayNames: { "a-b/c": "Ambiguous sibling" },
+    }, config => {
+      expect(routeModel(config, `${fixtureId}/unknown-model`).modelId).toBe("unknown-model");
+      expect(() => routeModel(config, `${fixtureId}/a-b-c`)).toThrow(/ambiguous/);
+    });
+  });
+
+  test("a provider with a mismatched transport inherits no registry decode hints", () => {
+    const nativeId = "vendor/transport-guarded-model";
+    withSyntheticRegistryEntry({ modelDisplayNames: { [nativeId]: "Transport guarded" } }, config => {
+      config.providers[fixtureId]!.baseUrl = "https://unrelated.example/v1";
+      expect(routeModel(config, `${fixtureId}/${encodeRoutedModelId(nativeId)}`).modelId)
+        .toBe(encodeRoutedModelId(nativeId));
+    });
+  });
+
+  test("a registry decode hint alone does not publish a catalog row", () => {
+    const nativeId = "vendor/decode-hint-only";
+    withSyntheticRegistryEntry({ modelDisplayNames: { [nativeId]: "Decode hint only" } }, () => {
+      const entries = buildCatalogEntries(nativeTemplate(), [], []);
+      expect(entries.some(entry => entry.slug === `${fixtureId}/${encodeRoutedModelId(nativeId)}`)).toBe(false);
+    });
   });
 
   test("defaultModel encoded fallback routes to the native id", () => {
@@ -173,6 +286,96 @@ describe("routeModel decode (proxy layer)", () => {
     const route = routeModel(config, "vendor-m-2");
     expect(route.providerName).toBe("other");
     expect(route.modelId).toBe("vendor/m-2");
+  });
+
+  test("modelDisplayNames keys decode a provider-qualified slug with a cold live cache", () => {
+    const config: OcxConfig = {
+      port: 10100,
+      defaultProvider: "other",
+      providers: {
+        other: {
+          adapter: "openai-chat",
+          baseUrl: "https://example.com/v1",
+          apiKey: "k",
+          modelDisplayNames: { "vendor/m-3": "Vendor M3" },
+        },
+      },
+    };
+    const route = routeModel(config, "other/vendor-m-3");
+    expect(route.providerName).toBe("other");
+    expect(route.modelId).toBe("vendor/m-3");
+  });
+
+  test("a stale modelDisplayNames key does not shadow a configured id", () => {
+    const config: OcxConfig = {
+      port: 10100,
+      defaultProvider: "other",
+      providers: {
+        other: {
+          adapter: "openai-chat",
+          baseUrl: "https://example.com/v1",
+          apiKey: "k",
+          models: ["a-b"],
+          modelDisplayNames: { "a/b": "Stale A/B" },
+        },
+      },
+    };
+    expect(routeModel(config, "other/a-b").modelId).toBe("a-b");
+  });
+
+  test("a stale modelDisplayNames key does not shadow a retained id", () => {
+    const config: OcxConfig = {
+      port: 10100,
+      defaultProvider: "other",
+      providers: {
+        other: {
+          adapter: "openai-chat",
+          baseUrl: "https://example.com/v1",
+          apiKey: "k",
+          retainModels: ["a-b"],
+          modelDisplayNames: { "a/b": "Stale A/B" },
+        },
+      },
+    };
+    expect(routeModel(config, "other/a-b").modelId).toBe("a-b");
+  });
+
+  test("an encoded slash-valued retained id wins over a stale display-name key", () => {
+    const config: OcxConfig = {
+      port: 10100,
+      defaultProvider: "other",
+      providers: {
+        other: {
+          adapter: "openai-chat",
+          baseUrl: "https://example.com/v1",
+          apiKey: "k",
+          retainModels: ["a/b"],
+          modelDisplayNames: { "a-b": "Stale A-B" },
+        },
+      },
+    };
+    expect(routeModel(config, "other/a-b").modelId).toBe("a/b");
+    config.providers.other!.retainModels = ["x/y-z", "x-y/z"];
+    config.providers.other!.modelDisplayNames = { "x/y-z": "Stale" };
+    expect(routeModel(config, "other/x-y-z").modelId).toBe("x-y-z");
+  });
+
+  test("a stale modelDisplayNames key does not break an existing default alias", () => {
+    const config: OcxConfig = {
+      port: 10100,
+      defaultProvider: "other",
+      providers: {
+        other: {
+          adapter: "openai-chat",
+          baseUrl: "https://example.com/v1",
+          apiKey: "k",
+          defaultAliases: true,
+          models: ["vendor/claude-opus-5"],
+          modelDisplayNames: { "vendor/claude-opus-5-old": "Stale Opus" },
+        },
+      },
+    };
+    expect(routeModel(config, "other/opus").modelId).toBe("vendor/claude-opus-5");
   });
 
   test("knownModelIdsForProvider unions config, registry, and hint-map ids", () => {
@@ -239,11 +442,6 @@ describe("routeModel decode (proxy layer)", () => {
   });
 
   test("commandcode API-key preset decodes its native slash ids from the registry effort table", () => {
-    // Regression: the `commandcode` (API-key) registry entry must share the official
-    // reasoning-facts table with the OAuth `command-code` entry. Without it the router's
-    // known-ids source misses `deepseek/deepseek-v4-pro` / `zai-org/GLM-5.3`, so the
-    // Codex-facing slugs (`commandcode/deepseek-deepseek-v4-pro`) pass through unchanged
-    // and upstream rejects them with `unsupported_model`.
     const prov = {
       adapter: "openai-chat",
       baseUrl: "https://api.commandcode.ai/provider/v1",
@@ -252,9 +450,9 @@ describe("routeModel decode (proxy layer)", () => {
       liveModels: true,
     };
     const ids = knownModelIdsForProvider("commandcode", prov);
-    expect(ids).toContain("deepseek/deepseek-v4-pro");
+    expect(ids).toContain("deepseek/deepseek-v4-flash");
     expect(ids).toContain("zai-org/GLM-5.3");
-    expect(decodeRoutedModelId("deepseek-deepseek-v4-pro", ids)).toBe("deepseek/deepseek-v4-pro");
+    expect(decodeRoutedModelId("deepseek-deepseek-v4-flash", ids)).toBe("deepseek/deepseek-v4-flash");
     expect(decodeRoutedModelId("zai-org-GLM-5.3", ids)).toBe("zai-org/GLM-5.3");
   });
 });
@@ -268,8 +466,11 @@ describe("catalog emission (Codex-facing)", () => {
     expect(routed?.slug).toBe("zenmux/moonshotai-kimi-k3-free");
     expect((routed?.slug as string).split("/")).toHaveLength(2);
     expect(routed?.display_name).toBe("zenmux/moonshotai-kimi-k3-free");
-    // Identity text uses the NATIVE model name, not the encoded alias.
-    expect(String(routed?.base_instructions)).toContain("moonshotai/kimi-k3-free");
+    // #5217: the identity text is model-neutral on disk. Codex replays a stored instruction block
+    // into a sub-agent spawned on a DIFFERENT model, so a baked-in id would misname that worker;
+    // the destination model is named at request time instead, for the native id and the alias alike.
+    expect(String(routed?.base_instructions)).toContain(NEUTRAL_IDENTITY_LINE);
+    expect(String(routed?.base_instructions)).not.toContain("powered by the");
   });
 
   test("jawcode metadata resolves on the native id (template + null-template)", () => {
@@ -300,7 +501,6 @@ describe("catalog emission (Codex-facing)", () => {
       const slugs = first.map(e => e.slug);
       expect(slugs).toEqual(["p/a-b"]);
       expect(warning).toHaveBeenCalledTimes(1);
-      // Second build: dedupe holds and the warning does not re-fire.
       const second = buildCatalogEntries(nativeTemplate(), [], models);
       expect(second.map(e => e.slug)).toEqual(["p/a-b"]);
       expect(warning).toHaveBeenCalledTimes(1);
@@ -341,7 +541,6 @@ describe("#2491 one selection resolver reports what it actually matched", () => 
     const viaDash = resolveSlugSelection("p", "a-b", both);
     expect(viaDash.ambiguous).toBe(true);
     expect(viaDash.matched.sort()).toEqual(["a-b", "a/b"]);
-    // The caller can still prefer the row the operator literally typed.
     expect(viaDash.exact).toBe("a-b");
 
     const viaSlash = resolveSlugSelection("p", "a/b", both);
@@ -356,7 +555,6 @@ describe("#2491 one selection resolver reports what it actually matched", () => 
   });
 
   test("an id absent from an incomplete roster still reports no match rather than guessing", () => {
-    // Live discovery can omit a published id; the resolver must not invent one.
     const match = resolveSlugSelection("p", "missing", ["a-b"]);
     expect(match.matched).toEqual([]);
     expect(match.exact).toBeUndefined();
@@ -366,7 +564,6 @@ describe("#2491 one selection resolver reports what it actually matched", () => 
   test("a nested-slash id resolves through its fully encoded form", () => {
     const match = resolveSlugSelection("p", "x-y-z", ["x/y/z"]);
     expect(match.matched).toEqual(["x/y/z"]);
-    // Encoded-only: the operator did not type the native spelling.
     expect(match.exact).toBeUndefined();
   });
 

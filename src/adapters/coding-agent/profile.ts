@@ -1,19 +1,16 @@
-import { existsSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { existsSync, statSync } from "node:fs";
+import { posix, win32 } from "node:path";
 
 /**
- * One region-isolated official coding-agent CLI target (§三十一).
- *
- * A profile is the ONLY place a family encodes its per-region differences (binary, credential env
- * var, canonical destination, install hint). Adapters stay profile-driven so there is no scattered
- * `if (provider === "codebuddy-cn")` branching, and so a family's Global and CN variants share one
- * adapter and one parser (§十三).
+ * One region-isolated official coding-agent CLI target (§三十一). A profile is the ONLY place a family
+ * encodes its per-region differences (binary, credential env var, canonical destination, install
+ * hint).
  */
 export interface CodingAgentProviderProfile {
   /** Canonical OpenCodex provider id this profile serves. */
   providerId: string;
   /** Vendor family; selects the arg/env builder in the family adapter. */
-  family: "codebuddy" | "qoder";
+  family: "claude" | "codebuddy" | "qoder" | "step";
   /** Region; drives the vendor's own region switch and keeps credentials deterministic. */
   region: "global" | "cn";
   /** Human label for diagnostics/error copy (never sent upstream). */
@@ -26,8 +23,12 @@ export interface CodingAgentProviderProfile {
   canonicalBaseUrl: string;
   /** Executable names to resolve on PATH, in preference order. */
   binaryCandidates: readonly string[];
-  /** Official credential environment variable consumed by the CLI. */
-  tokenEnv: string;
+  /**
+   * Official credential environment variable consumed by the CLI. Omitted when the CLI owns its own
+   * sign-in (Claude Code reads the operator's `claude` session), where the adapter neither requires
+   * nor injects a key and has no secret to redact.
+   */
+  tokenEnv?: string;
   /** Install command surfaced when the CLI is missing (§二十六). */
   installHint: string;
   /** Official documentation for the automation surface. */
@@ -37,6 +38,22 @@ export interface CodingAgentProviderProfile {
 /** Test seam: report the resolved path of a candidate executable, or undefined. */
 export type WhichFn = (candidate: string) => string | undefined;
 
+/** Test seams for {@link whichFromPath}; production reads the live process environment. */
+interface PathLookupDeps {
+  env?: Record<string, string | undefined>;
+  platform?: NodeJS.Platform;
+  exists?: (path: string) => boolean;
+}
+
+// Windows extension order inside ONE PATH directory. A `.cmd` re-parses argv through cmd.exe and whatever
+// it forwards to, and a vendor dispatcher that hops through PowerShell drops empty-string arguments.
+const WINDOWS_PATH_EXTENSIONS = [".exe", ".cmd", ".bat", ""] as const;
+
+/** A `.cmd`/`.bat` target: launched through cmd.exe rather than as a native image. */
+export function isBatchDispatcher(path: string): boolean {
+  return /\.(?:cmd|bat)$/i.test(path);
+}
+
 const binaryCache = new Map<string, string>();
 
 /** Reset the discovery cache (tests, or an explicit provider re-check). */
@@ -45,16 +62,27 @@ export function clearCodingAgentBinaryCache(): void {
 }
 
 /** Default PATH scan: return the first existing executable path for a candidate name. */
-export function whichFromPath(candidate: string): string | undefined {
-  const pathVar = process.env.PATH ?? "";
+function isExistingFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function whichFromPath(candidate: string, deps: PathLookupDeps = {}): string | undefined {
+  const platform = deps.platform ?? process.platform;
+  const exists = deps.exists ?? (platform === "win32" ? existsSync : isExistingFile);
+  const pathApi = platform === "win32" ? win32 : posix;
+  const pathVar = (deps.env ?? process.env).PATH ?? "";
   if (!pathVar) return undefined;
-  const extensions = process.platform === "win32" ? [".cmd", ".exe", ".bat", ""] : [""];
-  for (const dir of pathVar.split(delimiter)) {
+  const extensions = platform === "win32" ? WINDOWS_PATH_EXTENSIONS : [""];
+  for (const dir of pathVar.split(pathApi.delimiter)) {
     if (!dir) continue;
     for (const ext of extensions) {
-      const full = join(dir, `${candidate}${ext}`);
+      const full = pathApi.join(dir, `${candidate}${ext}`);
       try {
-        if (existsSync(full)) return full;
+        if (exists(full)) return full;
       } catch {
         // An unreadable PATH entry must not abort discovery; skip it.
       }
@@ -64,25 +92,27 @@ export function whichFromPath(candidate: string): string | undefined {
 }
 
 /**
- * Discover the CLI executable BEFORE a request is sent (§二十六), so a missing CLI is a clear
- * pre-flight error rather than a mid-turn ENOENT. Only positive hits are cached (§三十): a CLI
- * installed after startup is found on the next turn instead of being masked by a cached negative.
+ * Discover the CLI executable BEFORE a request is sent (§二十六), so a missing CLI is a clear pre-flight
+ * error rather than a mid-turn ENOENT.
  */
 export function resolveCodingAgentBinary(
   profile: CodingAgentProviderProfile,
   which: WhichFn = whichFromPath,
 ): string | undefined {
+  const cached = binaryCache.get(profile.providerId);
+  // A package update can replace a previously resolved path with a launcher shim.
+  if (cached && (profile.providerId !== "claude-cli" || which("claude") === cached)) return cached;
+  let dispatcher: string | undefined;
   for (const candidate of profile.binaryCandidates) {
-    const cacheKey = `${profile.providerId}:${candidate}`;
-    const cached = binaryCache.get(cacheKey);
-    if (cached) return cached;
     const resolved = which(candidate);
-    if (resolved) {
-      binaryCache.set(cacheKey, resolved);
+    if (!resolved) continue;
+    if (!isBatchDispatcher(resolved)) {
+      binaryCache.set(profile.providerId, resolved);
       return resolved;
     }
+    dispatcher ??= resolved;
   }
-  return undefined;
+  return dispatcher;
 }
 
 /**

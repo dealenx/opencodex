@@ -1,16 +1,12 @@
 import { useEffect, useState } from "react";
+import { formatBytes as formatSharedBytes } from "../format-bytes";
 import { formatUptime } from "../formatUptime";
+import { cachedNumberFormat } from "../intl-formatters";
 import { IconActivity } from "../icons";
-import { useI18n, type Locale, type TFn } from "../i18n/shared";
+import { useI18n, type Locale, type TFn } from "../i18n/translation-context";
 import { createBoundedFetch, type BoundedFetch } from "../bounded-fetch";
+import { confirmAction } from "../action-dialogs";
 import { startVisibilityPoll } from "../visibility-poll";
-
-/**
- * Memory observability card. Polls GET /api/system/memory (#314 WP3) every 5s
- * and renders scalar diagnostics. Also hosts the confirm-gated Drain & restart
- * action (#563): longer 60s drain, then respawn via ensure/service — not the
- * short /api/stop teardown path.
- */
 
 interface MemorySample {
   at: number;
@@ -59,43 +55,8 @@ interface SystemMemory {
 
 type RestartPhase = "idle" | "draining" | "reconnecting" | "error";
 
-/**
- * Render a byte count with a binary-scaled unit; non-finite/zero inputs render as "0 B".
- * The divisor is 1024, so the labels must be the binary ones (KiB/MiB/...). Labelling a
- * 1024-scaled value "KB" misreports it by ~2.4% per step, which is exactly the kind of drift a
- * memory diagnostic must not introduce. The number itself goes through the active locale so it
- * matches every other figure on this dashboard.
- */
-const byteNumberFormats = new Map<string, Intl.NumberFormat>();
-function byteNumberFormat(locale: Locale, fractionDigits: number): Intl.NumberFormat {
-  const key = `${locale}:${fractionDigits}`;
-  let fmt = byteNumberFormats.get(key);
-  if (!fmt) {
-    fmt = new Intl.NumberFormat(locale, {
-      minimumFractionDigits: fractionDigits,
-      maximumFractionDigits: fractionDigits,
-    });
-    byteNumberFormats.set(key, fmt);
-  }
-  return fmt;
-}
-const plainNumberFormats = new Map<string, Intl.NumberFormat>();
-function plainNumberFormat(locale: Locale): Intl.NumberFormat {
-  let fmt = plainNumberFormats.get(locale);
-  if (!fmt) {
-    fmt = new Intl.NumberFormat(locale);
-    plainNumberFormats.set(locale, fmt);
-  }
-  return fmt;
-}
-
 function formatBytes(bytes: number, locale: Locale): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-  const exp = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  const value = bytes / 1024 ** exp;
-  const formatted = byteNumberFormat(locale, exp === 0 ? 0 : 1).format(value);
-  return `${formatted} ${units[exp]}`;
+  return formatSharedBytes(bytes, locale, { fixed: true });
 }
 
 /** Render a millisecond age via the locale-aware uptime formatter; invalid/negative ages render as "—". */
@@ -141,11 +102,6 @@ function Stat({ label, value, sub, tone }: { label: string; value: string; sub?:
   );
 }
 
-/**
- * Headline pressure gauge: observed memory against the watchdog warn threshold.
- * The scalar cells below answer "what is allocated"; this answers "is that a
- * problem", which is the only question a glance at this panel should need.
- */
 function MemoryPressure({
   observedBytes,
   thresholdBytes,
@@ -275,10 +231,6 @@ export default function MemoryObservabilityCard({ apiBase }: { apiBase: string }
       }
     };
     void fetchMemory();
-    // Hidden tabs show no one the paint: no timer, no /api/system/memory traffic.
-    // The restart-reconnect loop below is the deliberate exception — it exists to
-    // notice the server coming back while nobody watches, is bounded, and only runs
-    // while a restart is actually in progress.
     const stop = startVisibilityPoll(() => void fetchMemory(), 5000);
     return () => {
       cancelled = true;
@@ -355,27 +307,26 @@ export default function MemoryObservabilityCard({ apiBase }: { apiBase: string }
     };
   }, [apiBase, restartPhase, restartFromPid, t]);
 
-  const confirmRestart = () => {
+  const confirmRestart = async () => {
     const count = data?.activeTurnCount ?? 0;
     const lines = [
       t("dash.mem.restartConfirm", { count, seconds: DRAIN_TIMEOUT_S }),
     ];
     if (noSupervisor) lines.push(t("dash.mem.restartNoSupervisor"));
-    if (!window.confirm(lines.join("\n\n"))) return;
-    void (async () => {
-      setRestartError(null);
-      setRestartFromPid(typeof data?.pid === "number" ? data.pid : null);
-      setRestartPhase("draining");
-      try {
-        const res = await fetch(`${apiBase}/api/system/restart`, { method: "POST" });
-        if (!res.ok) throw new Error("restart_failed");
-        // Proxy will drain then exit; memory poll will trip reconnecting or pid change.
-      } catch {
-        setRestartPhase("error");
-        setRestartFromPid(null);
-        setRestartError(t("dash.mem.restartFailed"));
-      }
-    })();
+    // Blank lines still separate the paragraphs; the dialog renders each as its own <p>.
+    if (!(await confirmAction({ message: lines.join("\n\n"), tone: "danger" }))) return;
+    setRestartError(null);
+    setRestartFromPid(typeof data?.pid === "number" ? data.pid : null);
+    setRestartPhase("draining");
+    try {
+      const res = await fetch(`${apiBase}/api/system/restart`, { method: "POST" });
+      if (!res.ok) throw new Error("restart_failed");
+      // Proxy will drain then exit; memory poll will trip reconnecting or pid change.
+    } catch {
+      setRestartPhase("error");
+      setRestartFromPid(null);
+      setRestartError(t("dash.mem.restartFailed"));
+    }
   };
 
   if (unavailable && !data && restartPhase === "idle") {
@@ -425,14 +376,14 @@ export default function MemoryObservabilityCard({ apiBase }: { apiBase: string }
             <span className="mem-inflight">
               <span className="mem-inflight-label">{t("dash.mem.inFlight")}</span>
               <span className="mem-inflight-value mono">
-                {typeof activeTurns === "number" ? plainNumberFormat(locale).format(activeTurns) : "—"}
+                {typeof activeTurns === "number" ? cachedNumberFormat(locale).format(activeTurns) : "—"}
               </span>
             </span>
             <button
               type="button"
               className="btn btn-ghost btn-sm"
               disabled={busy}
-              onClick={confirmRestart}
+              onClick={() => { void confirmRestart(); }}
             >
               {t("dash.mem.restart")}
             </button>
@@ -481,7 +432,7 @@ export default function MemoryObservabilityCard({ apiBase }: { apiBase: string }
         <div className="muted text-label" style={{ margin: "14px 0 6px" }}>{t("dash.mem.store")}</div>
         <div className="muted text-control" style={{ marginBottom: 10 }}>{t("dash.mem.storeHint")}</div>
         <div className="stat-row">
-          <Stat label={t("dash.mem.storeEntries")} value={responseState ? plainNumberFormat(locale).format(responseState.count) : "—"} />
+          <Stat label={t("dash.mem.storeEntries")} value={responseState ? cachedNumberFormat(locale).format(responseState.count) : "—"} />
           <Stat label={t("dash.mem.storeTotal")} value={responseState ? formatBytes(responseState.totalBytes, locale) : "—"} />
           <Stat label={t("dash.mem.storeLargest")} value={responseState ? formatBytes(responseState.largestBytes, locale) : "—"} />
           <Stat

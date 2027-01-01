@@ -8,7 +8,10 @@ import {
   resolveTrustedWindowsSystemDirectory,
 } from "../lib/windows-elevation";
 import { atomicWriteFile } from "./atomic-write";
+import { INIT_PID_NAMESPACE_SCOPE, ownerScope, rootOverlayUpperdirFromMountinfo, samePidSpace } from "../lib/process-holder.mjs";
+import { readWindowsProcessCommandLineNative } from "./windows-process-command-line";
 import { getConfigDir, hardenConfigDir } from "./paths";
+import { registerOwnHome, unregisterOwnerRegistryHome } from "./owner-registry";
 
 export function getPidPath(): string {
   return join(getConfigDir(), "ocx.pid");
@@ -25,36 +28,171 @@ function ensureProcessStateDir(): void {
   else hardenConfigDir();
 }
 
+/** Moving the assignment after the write would let a failed write fail open. */
+let publishedOwnershipRecords = false;
+
+export function hasPublishedOwnershipRecords(): boolean {
+  return publishedOwnershipRecords;
+}
+
+/**
+ * Where the owner of a runtime record ran, as digests that store none of their inputs (#8552).
+ *
+ * Every container runs the proxy as PID 1, so a PID alone cannot say whether a record came from
+ * this container's previous run or from another container serving the same state volume. The
+ * `host` name must match, and on Linux at least one of two stronger facts as well
+ * ({@link sameRuntimeOwnerScope}):
+ *
+ * - `network` with `boot`, the network namespace within one boot: a container restarted inside
+ *   its Kubernetes pod keeps it, because the pod sandbox owns it. Namespace inode numbers repeat
+ *   across machines and boots, so the boot id has to match too;
+ * - `container`, the writable layer of the overlay mounted at `/` (its `upperdir`), counted only
+ *   when its path carries a random 64-hex layer id (Docker's `overlay2` driver, containers/storage
+ *   for Podman and CRI-O): a container started again keeps it, across a host reboot as well, and
+ *   no other container ever mounts it, not even one sharing its network (`--network container:`)
+ *   or its pod. A layer named by a sequence number (containerd's overlayfs snapshotter, which
+ *   nodes built alike hand out identically) or a host whose own root is an overlay proves nothing
+ *   beyond one machine, so it is not used; nor is a container id, which a container joined to
+ *   another's network sees in mountinfo.
+ *
+ * A replacement pod, a second container with a fixed `hostname`, or another node matches neither.
+ * Processes that share one network namespace (host networking, pod sidecars, WSL distros, which
+ * share one VM) can match on `network`; for them the loopback probe still finds a listening owner.
+ * Elsewhere the PID space is the whole machine and the host name suffices. Linux evidence that
+ * cannot be read yields a per-process value that matches no other lifetime, so the self-record
+ * proof fails closed.
+ *
+ * `pidNamespace` is the PID namespace, which neither of the others identifies: a host-network container
+ * shares the host's network namespace but numbers its own processes. It decides whether a recorded PID
+ * can be compared with the process holding that number here ({@link sameRuntimePidSpace}).
+ */
+export interface RuntimeOwnerScope {
+  host: string;
+  boot?: string;
+  network?: string;
+  container?: string;
+  pidNamespace?: string;
+}
+
+export function runtimeOwnerScope(): RuntimeOwnerScope {
+  return ownerScope();
+}
+
+export { INIT_PID_NAMESPACE_SCOPE, rootOverlayUpperdirFromMountinfo };
+
+export function sameRuntimeOwnerScope(recorded: unknown, own: RuntimeOwnerScope): boolean {
+  if (!recorded || typeof recorded !== "object" || Array.isArray(recorded)) return false;
+  const record = recorded as Record<string, unknown>;
+  if (typeof record.host !== "string" || record.host !== own.host) return false;
+  if (own.network === undefined && own.container === undefined) {
+    return record.boot === undefined && record.network === undefined && record.container === undefined;
+  }
+  return (own.network !== undefined && record.network === own.network && own.boot !== undefined && record.boot === own.boot)
+    || (own.container !== undefined && record.container === own.container);
+}
+
+/**
+ * Whether a recorded owner scope proves the record's PID was issued in the PID space this process
+ * inspects, so evidence about the process now at that number speaks about the recorded owner (#9230).
+ *
+ * Elsewhere the PID space is the whole machine, and the host suffices. On Linux the PID namespace must
+ * match, and within the same boot unless it is the initial namespace: other namespace inodes repeat
+ * across boots and machines, while within one boot an equal inode is either the same namespace or one
+ * that replaced a namespace already gone, together with every process in it. A network namespace or
+ * container layer alone is not enough: a host-network container shares the host's network namespace,
+ * and a RollingUpdate's old pod is PID 1 in its own PID namespace just like this one (#8552). Records
+ * written before the field existed, and absent, malformed or partial scopes, are "no".
+ */
+export function sameRuntimePidSpace(recorded: unknown, own: RuntimeOwnerScope): boolean {
+  return samePidSpace(recorded, own);
+}
+
 export function writePid(pid: number): void {
   ensureProcessStateDir();
+  publishedOwnershipRecords = true;
   atomicWriteFile(getPidPath(), String(pid));
 }
 
+export type ClientStopOwner = { nonce: string; pid: number; startTime: string };
+
 export type RuntimePortState = {
+  engine?: string;
   pid: number;
   port: number;
   hostname?: string;
+  role?: string;
+  /** OS creation identity of a standalone owner, when available. */
+  startTime?: string;
+  /** Absolute relaunch prefix written by runtimes that identify their serving install. */
+  command?: string[];
   /** Per-process proof key; protected by the config directory and never served. */
   attestationSecret?: string;
+  /** A Link runtime is draining; new and in-flight sync commits must stand down. */
+  clientStopping?: true;
+  /** Parent stop: true while active, false after it finishes with this runtime still fenced. */
+  clientStopRequested?: boolean;
+  /** This stop's exact deferred-teardown nonce and OS process incarnation. */
+  clientStopOwner?: ClientStopOwner;
+  /** Stable serving Link fingerprint, or null for a native Hub client. */
+  clientLinkOwner?: string | null;
+  /**
+   * Fresh for every publication of a client runtime, including the rollback of a failed restart.
+   * A sync compares the whole record before each commit, so one captured before a restart cannot
+   * commit into the runtime that serves again afterwards (src/client/sync-runtime.ts).
+   */
+  servingGeneration?: string;
+  /**
+   * The owner a client runtime classified from positive evidence (src/client/runtime-restart.ts
+   * recordedRestartOwner: desktop, service-manager or none), or legacy-flag for a bare OCX_SERVICE=1
+   * (#8545). Absent for runtimes older than this field; `ocx disconnect` restarts only a runtime whose
+   * record states a proven owner, and gives the re-register advice for legacy-flag. Any string is
+   * accepted here so a later value never invalidates the record.
+   */
+  restartOwner?: string;
+  siblingOfPort?: number;
+  /**
+   * {@link runtimeOwnerScope} of the owner, stamped by {@link writeRuntimePort} when this process
+   * writes its own record. Not validated here: a malformed value must not hide a live owner from
+   * status, stop or liveness, and the one reader that uses it (`observeProxyLiveness`) accepts
+   * only an exact match ({@link sameRuntimeOwnerScope}).
+   */
+  ownerScope?: RuntimeOwnerScope;
 };
 
-function isValidRuntimePortState(value: unknown): value is RuntimePortState {
+export function isValidRuntimePortState(value: unknown): value is RuntimePortState {
   if (!value || typeof value !== "object") return false;
   const state = value as Record<string, unknown>;
   const hostnameOk = state.hostname === undefined || typeof state.hostname === "string";
   const attestationOk = state.attestationSecret === undefined || isLocalAttestationSecret(state.attestationSecret);
+  const siblingOk = state.siblingOfPort === undefined
+    || (Number.isInteger(state.siblingOfPort) && Number(state.siblingOfPort) > 0 && Number(state.siblingOfPort) <= 65535);
   return Number.isSafeInteger(state.pid)
     && Number(state.pid) > 0
     && Number.isInteger(state.port)
     && Number(state.port) > 0
     && Number(state.port) <= 65535
+    && (state.engine === undefined || typeof state.engine === "string")
     && hostnameOk
-    && attestationOk;
+    && attestationOk
+    && (state.clientStopping === undefined || state.clientStopping === true)
+    && (state.clientStopRequested === undefined || (typeof state.clientStopRequested === "boolean" && state.clientStopping === true))
+    && (state.servingGeneration === undefined || (typeof state.servingGeneration === "string" && state.servingGeneration.length <= 64))
+    && (state.restartOwner === undefined || (typeof state.restartOwner === "string" && state.restartOwner.length <= 64))
+    && siblingOk;
 }
 
 export function writeRuntimePort(state: RuntimePortState): void {
   ensureProcessStateDir();
-  atomicWriteFile(getRuntimePortPath(), JSON.stringify(state, null, 2) + "\n");
+  publishedOwnershipRecords = true;
+  // Only the owner can say where it runs; a record written on another process's behalf keeps
+  // whatever identity it already carried.
+  const ownerScope = state.pid === process.pid ? runtimeOwnerScope() : state.ownerScope;
+  const record = { ...state, ...(state.pid === process.pid ? { engine: "ts" } : {}), ...(ownerScope === undefined ? {} : { ownerScope }) };
+  atomicWriteFile(getRuntimePortPath(), JSON.stringify(record, null, 2) + "\n");
+  // The record proves this home's owner only to a reader that knows where it lives.
+  // One pointer in the shared registry makes the record findable from every home;
+  // it is best-effort because ownership never depends on the registry write landing.
+  registerOwnHome();
 }
 
 export function parsePidFile(raw: string): number | null {
@@ -83,14 +221,21 @@ export function readRuntimePort(expectedPid?: number): RuntimePortState | null {
   }
 }
 
-export function removePid(expectedPid?: number): void {
+export function removePid(expectedPid?: number, beforeMutation?: () => void): void {
   if (expectedPid !== undefined && readPidFileValue() !== expectedPid) return;
-  try { unlinkSync(getPidPath()); } catch { /* ignore */ }
+  const path = getPidPath();
+  beforeMutation?.();
+  try { unlinkSync(path); } catch { /* ignore */ }
 }
 
-export function removeRuntimePort(expectedPid?: number): void {
+export function removeRuntimePort(expectedPid?: number, beforeMutation?: () => void): void {
   if (expectedPid !== undefined && readRuntimePort(expectedPid) === null) return;
-  try { unlinkSync(getRuntimePortPath()); } catch { /* ignore */ }
+  const path = getRuntimePortPath();
+  beforeMutation?.();
+  try { unlinkSync(path); } catch { /* ignore */ }
+  // The record is gone, so the registry pointer names a dead home. Retire it
+  // beside the record or stale pointers accumulate toward the reader's cap.
+  unregisterOwnerRegistryHome(getConfigDir(), beforeMutation);
 }
 
 /**
@@ -110,16 +255,21 @@ export function removeRuntimePortIfPidIs(snapshotPid: number | null): void {
   try { unlinkSync(getRuntimePortPath()); } catch { /* ignore */ }
 }
 
-export function isOcxStartCommandLine(commandLine: string): boolean {
+/** Does this command line belong to an opencodex process at all, whatever it is doing? */
+export function isOcxCommandLine(commandLine: string): boolean {
   const normalized = commandLine.toLowerCase().replace(/\\/g, "/");
   // Keep legacy source launches and npm's in-place Windows rename recognizable:
   // a service wrapper may respawn from `.opencodex-*` during a global update.
-  const hasOcxEntrypoint = normalized.includes("src/cli.ts")
+  return normalized.includes("src/cli.ts")
     || normalized.includes("src/cli/index.ts")
     || normalized.includes("@bitkyc08/opencodex")
     || /@bitkyc08\/\.opencodex-/.test(normalized)
-    || /(?:^|[\s/"'])(?:ocx|opencodex)(?:\.cmd)?(?:$|[\s"'])/.test(normalized);
-  return hasOcxEntrypoint && /(?:^|[\s"'])start(?:$|[\s"'])/.test(normalized);
+    || /(?:^|[\s/"'])(?:ocx|opencodex)(?:\.cmd|\.exe)?(?:$|[\s"'])/.test(normalized);
+}
+
+export function isOcxStartCommandLine(commandLine: string): boolean {
+  const normalized = commandLine.toLowerCase().replace(/\\/g, "/");
+  return isOcxCommandLine(commandLine) && /(?:^|[\s"'])start(?:$|[\s"'])/.test(normalized);
 }
 
 /** Avoid spawning WMIC/PowerShell on every short liveness poll. */
@@ -167,14 +317,20 @@ export function ocxStartProcessCacheSizeForTests(): number {
   return ocxStartProcessCache.size;
 }
 
-function isLikelyOcxStartProcess(pid: number): boolean {
+export type OcxStartIdentityObservation = "match" | "mismatch" | "unverifiable";
+
+export function inspectOcxStartProcessIdentity(pid: number): OcxStartIdentityObservation {
   const cached = ocxStartProcessCache.get(pid);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) return cached ? "match" : "mismatch";
   const commandLine = readProcessCommandLine(pid);
-  if (commandLine === undefined) return false;
+  if (commandLine === undefined) return "unverifiable";
   const ok = isOcxStartCommandLine(commandLine);
   ocxStartProcessCache.set(pid, ok);
-  return ok;
+  return ok ? "match" : "mismatch";
+}
+
+function isLikelyOcxStartProcess(pid: number): boolean {
+  return inspectOcxStartProcessIdentity(pid) === "match";
 }
 
 export function readPid(): number | null {
@@ -227,6 +383,26 @@ export function verifyPidIdentity(candidatePid: number): number | null {
   return isLikelyOcxStartProcess(candidatePid) ? candidatePid : null;
 }
 
+/**
+ * Is this PID an opencodex process, rather than merely a live one?
+ *
+ * `process.kill(pid, 0)` answers "does this number name a process", which is not the same
+ * question. PIDs are reused, so a recorded owner that exited can have its number handed to
+ * an unrelated process, and bare liveness then reports the owner as still running forever.
+ *
+ * Deliberately uncached, unlike {@link isLikelyOcxStartProcess}. That cache exists because
+ * liveness polling asks about the same PID many times a second; this is asked once per
+ * outstanding teardown receipt in a short-lived `ocx stop`, so the cache would only add an
+ * unswept map. The Windows WMIC/PowerShell probe cost is the point rather than a regression:
+ * the runtime contract requires the identity check, not the cheap one, before acting on
+ * stale state.
+ */
+export function isLikelyOcxProcess(pid: number): boolean {
+  const commandLine = readProcessCommandLine(pid);
+  if (commandLine === undefined) return false;
+  return isOcxCommandLine(commandLine);
+}
+
 type ProcessCommandLineExec = (
   executable: string,
   args: string[],
@@ -251,10 +427,41 @@ export function setProcessCommandLinePlatformForTests(next: NodeJS.Platform | nu
   processCommandLinePlatformForTests = next;
 }
 
-function readProcessCommandLine(pid: number): string | undefined {
+type ProcessCommandLineNative = (pid: number) => string | undefined;
+let processCommandLineNativeForTests: ProcessCommandLineNative | null = null;
+
+/** Replace the in-process Windows command-line read; null restores the real one. */
+export function setProcessCommandLineNativeForTests(next: ProcessCommandLineNative | null): void {
+  processCommandLineNativeForTests = next;
+}
+
+/** The in-process Windows read, or undefined so the spawned probes take their turn. */
+function readNativeWindowsCommandLine(pid: number): string | undefined {
+  try {
+    if (processCommandLineNativeForTests) return processCommandLineNativeForTests(pid);
+    // A platform override means a test drives the spawned probes with fakes; the real native
+    // read would answer about this machine's process instead and bypass them.
+    if (processCommandLinePlatformForTests !== null) return undefined;
+    return readWindowsProcessCommandLineNative(pid);
+  } catch {
+    // A failed native read must leave the spawned probes their turn, not end the lookup.
+    return undefined;
+  }
+}
+
+/** A caller with a deadline can share its remaining time across all subprocess fallbacks. */
+export function readProcessCommandLine(pid: number, remainingMs: () => number = () => Infinity): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  const run = (executable: string, args: string[], capMs: number): string | undefined => {
+    const timeout = Math.floor(Math.min(capMs, remainingMs()));
+    if (timeout <= 0) return undefined;
+    return processCommandLineExec(executable, args, {
+      encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], timeout, windowsHide: true,
+    });
+  };
   const platform = processCommandLinePlatformForTests ?? process.platform;
   try {
+    if (remainingMs() <= 0) return undefined;
     if (platform === "linux") {
       try {
         const output = readFileSync(`/proc/${pid}/cmdline`, "utf-8");
@@ -265,36 +472,47 @@ function readProcessCommandLine(pid: number): string | undefined {
       }
     }
     if (platform === "win32") {
-      // WMIC is the fast path. Newer Windows images may omit it, so fall back to
+      // The in-process read answers in milliseconds. Get-CimInstance Win32_Process has been
+      // measured at 3.6-5.3 s on a busy machine, past the 3 s bound below, so without it a
+      // live runtime reads as unverified wherever WMIC is gone.
+      const native = readNativeWindowsCommandLine(pid);
+      if (native) return native;
+      // WMIC is the next path. Newer Windows images may omit it, so fall back to
       // the trusted fixed PowerShell binary without consulting PATH or env roots.
       const wmic = join(resolveTrustedWindowsSystemDirectory(), "wbem", "WMIC.exe");
       try {
-        const output = processCommandLineExec(wmic, [
+        const output = run(wmic, [
           "process", "where", `ProcessId=${pid}`, "get", "CommandLine", "/VALUE",
-        ], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000, windowsHide: true });
+        ], 3000);
+        if (output === undefined) return undefined;
         const match = /^CommandLine=(.*)$/m.exec(output.replace(/\r/g, ""));
         const value = match?.[1]?.trim();
         if (value) return value;
       } catch {
         /* WMIC missing or failed — fall through */
       }
-      const output = processCommandLineExec(resolveTrustedWindowsPowerShellExe(), [
-        "-NoProfile",
-        "-NoLogo",
-        "-NonInteractive",
-        "-Command",
-        `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}").CommandLine`,
-      ], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000, windowsHide: true });
-      return output.trim() || undefined;
+      // One bounded retry: a transient CIM timeout answers "unreadable" for an
+      // unchanged process and turns a guarded stop into a false approval-changed.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const output = run(resolveTrustedWindowsPowerShellExe(), [
+            "-NoProfile",
+            "-NoLogo",
+            "-NonInteractive",
+            "-Command",
+            `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}").CommandLine`,
+          ], 3000);
+          return output?.trim() || undefined;
+        } catch {
+          /* timed out or CIM unavailable — try once more, then unreadable */
+        }
+      }
+      return undefined;
     }
     for (const ps of ["/bin/ps", "/usr/bin/ps"]) {
       try {
-        const output = processCommandLineExec(ps, ["-p", String(pid), "-o", "command="], {
-          encoding: "utf-8",
-          stdio: ["ignore", "pipe", "ignore"],
-          timeout: 1000,
-          windowsHide: true,
-        });
+        const output = run(ps, ["-p", String(pid), "-o", "command="], 1000);
+        if (output === undefined) return undefined;
         const value = output.trim();
         if (value) return value;
       } catch {

@@ -1,20 +1,23 @@
-import { existsSync, readFileSync } from "node:fs";
-import { invalidateCodexModelsCache, syncCatalogModels } from "./catalog";
+import { existsSync } from "node:fs";
+import { invalidateCodexModelsCache, syncCatalogModels } from "./catalog/retained-sync";
 import type { ComboCatalogOmission } from "./catalog/aggregation";
-import { CODEX_MODELS_CACHE_PATH } from "./paths";
-import { atomicWriteFile } from "../config";
 import type { OcxConfig } from "../types";
-import type { CodexCatalogSyncOptions } from "./catalog/sync";
+import type { CodexCatalogSyncOptions } from "./catalog/retained-sync";
 
-export interface CodexCatalogRefreshResult {
+interface CodexCatalogRefreshResult {
   added: number;
   path: string;
   catalogExists: boolean;
   catalogWritten: boolean;
   cacheSynced: boolean;
   comboOmissions: ComboCatalogOmission[];
-  /** Desired OFF observed under K during the catalog commit; no cache write either. */
-  skippedReason?: "desired_disabled";
+  refreshOutcome?: "committed" | "refused";
+  /**
+   * Desired OFF observed under K during the catalog commit, or a write refused because it would
+   * empty routed namespaces config.json does not back (#6529); no cache write either way.
+   */
+  skippedReason?: "desired_disabled" | "recovery_pending" | "unbacked_routed_removal" | "foreign_owner" | "owner_unknown";
+  protectedRoutedNamespaces?: number;
 }
 
 interface RefreshDeps {
@@ -28,11 +31,6 @@ const defaultDeps: RefreshDeps = {
   invalidateCodexModelsCache,
   existsSync,
 };
-
-export function syncCodexModelsCacheFromCatalog(catalogPath: string): void {
-  const content = readFileSync(catalogPath, "utf8");
-  atomicWriteFile(CODEX_MODELS_CACHE_PATH, content);
-}
 
 /**
  * Rebuild Codex's on-disk model catalog and force Codex's models cache stale
@@ -49,9 +47,9 @@ export async function refreshCodexModelCatalog(
   const catalogExists = deps.existsSync(result.path);
   const catalogWritten = result.catalogWritten === true;
   const comboOmissions = result.comboOmissions ?? [];
-  if (result.skippedReason === "desired_disabled") {
-    // The commit path observed OFF under K. Invalidate nothing: rewriting the
-    // models cache here would be exactly the routed-cache write the skip refused.
+  if (result.skippedReason !== undefined || result.refreshOutcome === "refused") {
+    // The commit path observed OFF, or an unbacked routed removal, under K. Invalidate
+    // nothing: rewriting the models cache here would be exactly the write the skip refused.
     return { ...result, catalogExists, catalogWritten: false, cacheSynced: false, comboOmissions };
   }
   if (!catalogExists) {

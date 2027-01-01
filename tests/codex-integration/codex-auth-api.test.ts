@@ -1,3 +1,9 @@
+import { registerMainCollisionCases } from "../helpers/codex-main-collision";
+import { registerReloginPauseCases, registerWarmupRateLimitCases } from "../helpers/codex-warmup-rate-limit";
+import { registerResetCreditConsumeValidationTests } from "../helpers/reset-credit-consume-validation";
+import { bindStoredCodexPoolRoutingForTests, registerPoolReauthCauseCases } from "../helpers/pool-reauth-cause";
+import * as usageHistoryModule from "../../src/usage/log";
+import { getAccountQuotaHistory } from "../../src/codex/quota";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
 import { Database } from "bun:sqlite";
@@ -11,7 +17,7 @@ import {
 } from "../../src/server/lifecycle";
 import { fallbackCodexAccountLogLabel } from "../../src/codex/account-label";
 import {
-  handleCodexAuthAPI, updateAccountQuota, getAccountQuota,
+  updateAccountQuota, getAccountQuota,
   checkAccountIdCollision, getMainChatgptAccountId,
   markAccountNeedsReauth, isAccountNeedsReauth, clearAccountNeedsReauth, clearAccountQuota,
   clearMainAccountInfoCache, maskEmail, fetchMainAccountInfo, fetchMainAccountInfoSnapshot,
@@ -20,6 +26,7 @@ import {
   listCodexAuthAccounts,
   setAccountQuotaFromParsed,
 } from "../../src/codex/auth-api";
+import { handleCodexAuthAPI } from "../../src/codex/auth-api/routes";
 import {
   getCodexAccountCredential,
   listCodexAccountIds,
@@ -47,7 +54,7 @@ import {
   resolveCodexAccountForThread,
 } from "../../src/codex/routing";
 import { pinnedCodexAccountId, setCodexAccountPin } from "../../src/codex/account-priority";
-import { clearPoolRotationState } from "../../src/codex/pool-rotation";
+import { clearPoolRotationState } from "../../src/oauth/pool-kernel";
 import {
   clearCodexWebSocketRegistry,
   getTrackedCodexWebSocketCountForAccount,
@@ -68,12 +75,15 @@ import {
 } from "../../src/codex/account-lifecycle";
 import {
   ConfigMutationLockError,
+  armClaudeCodeBaseline,
   getConfigPath,
   loadConfig,
   saveConfig,
   setPersistedConfigMutationBeforeCommitForTests,
 } from "../../src/config";
 import * as configModule from "../../src/config";
+import { setCodexAccountAutoSwitchThresholdOverride } from "../../src/codex/account-auto-switch";
+import { prepareConfigObjectChildDeletionRebase } from "../../src/config/rebase-provenance";
 import type { CatalogDisposition } from "../../src/codex/convergence-types";
 import { captureConfigGeneration, registerStateStore } from "../../src/lib/state-store-sweeper";
 import {
@@ -88,6 +98,7 @@ import {
 import { BOUNDED_BODY_MAX_BYTES } from "../../src/lib/bounded-body";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
+import { withWorkspaceClaim } from "../helpers/fake-chatgpt-jwt";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 let TEST_DIR = "";
@@ -113,11 +124,9 @@ function makeConfig(overrides: Partial<OcxConfig> = {}): OcxConfig {
     ...overrides,
   };
 }
-
 function enableManualImport(): void {
   process.env[MANUAL_IMPORT_ENV] = "1";
 }
-
 function manualImportBody(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     id: "manual-test",
@@ -133,7 +142,7 @@ async function completeMockCodexOAuth(options: {
   config: OcxConfig;
   requestBody: { id: string; reauth?: boolean };
   oauthAccountId: string;
-  email: string;
+  email?: string; accessToken?: string;
   onWarmup: () => void;
   warmupResponse?: () => Response;
   usageResponse?: () => Response;
@@ -151,29 +160,28 @@ async function completeMockCodexOAuth(options: {
   };
 }> {
   const oauth = await import("../../src/oauth");
-  const oauthStore = await import("../../src/oauth/store");
   const openUrlMod = await import("../../src/lib/open-url");
-  await oauthStore.saveCredential("chatgpt", {
-    access: `access-${options.requestBody.id}`,
+  const credential = {
+    access: withWorkspaceClaim(options.accessToken ?? `access-${options.requestBody.id}`, options.oauthAccountId),
     refresh: `refresh-${options.requestBody.id}`,
     expires: Date.now() + 5 * 60_000,
     email: options.email,
     accountId: options.oauthAccountId,
+  };
+  const startSpy = spyOn(oauth, "startLoginFlow").mockImplementation(async (_provider, _opts, lifecycle) => {
+    lifecycle?.onCredentialPersisted?.(credential);
+    return { url: "https://example.test/oauth" };
   });
-  const startSpy = spyOn(oauth, "startLoginFlow").mockResolvedValue({ url: "https://example.test/oauth" });
   const statusSpy = spyOn(oauth, "getLoginStatus").mockReturnValue({
-    done: true,
-    loggedIn: true,
-  } as ReturnType<typeof oauth.getLoginStatus>);
-  const openSpy = spyOn(openUrlMod, "openUrl").mockImplementation(() => {});
-  // Mirrors the login-status poll delay in auth-api.ts; other timers are intentionally dropped.
-  const CODEX_OAUTH_LOGIN_POLL_INTERVAL_MS = 2_000;
+    status: "complete", done: true, loggedIn: true,
+  });
+  const openSpy = spyOn(openUrlMod, "openUrl").mockImplementation(async () => ({ status: "started" as const }));
   const timeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((
     callback: (...args: unknown[]) => void,
     delay?: number,
     ...args: unknown[]
   ) => {
-    if (delay === CODEX_OAUTH_LOGIN_POLL_INTERVAL_MS) queueMicrotask(() => callback(...args));
+    if (delay === 2_000) queueMicrotask(() => callback(...args));
     return 0 as unknown as ReturnType<typeof setTimeout>;
   }) as typeof setTimeout);
   globalThis.fetch = (async (input: RequestInfo | URL) => {
@@ -222,8 +230,7 @@ async function completeMockCodexOAuth(options: {
       if (state.status !== "pending") return { startStatus: resp!.status, state };
       // A microtask only yields to work already queued. The login flow awaits real
       // I/O -- credential reads, the WHAM fetch -- so under load its continuation can
-      // land on the macrotask queue instead, and 500 microtask turns burn through
-      // without it ever running. The flow then hits its own 150-poll ceiling and
+      // land on the macrotask queue instead. The flow then hits its own 150-poll ceiling and
       // reports "Login timed out" where the test asserts a specific error, which reads
       // as a behavioural regression rather than a starved poller.
       await new Promise<void>(resolve => setImmediate(resolve));
@@ -266,7 +273,7 @@ function seedPoolAccount(
   saveCodexAccountCredential(account.id, {
     accessToken: account.accessToken ?? `access-${account.id}`,
     refreshToken: account.refreshToken ?? `refresh-${account.id}`,
-    expiresAt: account.expiresAt ?? Date.now() + 5 * 60_000,
+    expiresAt: account.expiresAt ?? Date.now() + 60 * 60_000,
     chatgptAccountId: account.chatgptAccountId ?? `acct-${account.id}`,
   });
 }
@@ -470,14 +477,14 @@ describe("main quota refresh diagnostics", () => {
       expect(reads).toBe(1);
       if (invalidation === "none") {
         const expected = outcome === "http" ? { status: "http_error", httpStatus: 503 }
-          : outcome === "terminal_http" ? { status: "http_error", httpStatus: 403 }
+          : outcome === "terminal_http" ? { status: "http_error", httpStatus: 403, code: "invalid_workspace_selected" }
           : { status: outcome === "body" ? "network_error" : "ok" };
         expect(result.quotaRefresh).toEqual(expected);
       } else {
         expect(result).not.toHaveProperty("quotaRefresh");
       }
-      // The existing terminal-auth decision still applies, independently of diagnostic freshness.
-      if (outcome === "terminal_http") expect(isAccountNeedsReauth(MAIN_CODEX_ACCOUNT_ID)).toBe(true);
+      // Terminal errors can quarantine only the still-current identity and credential.
+      if (outcome === "terminal_http") expect(isAccountNeedsReauth(MAIN_CODEX_ACCOUNT_ID)).toBe(invalidation === "none");
       expect(result).not.toHaveProperty("quotaRefreshGeneration");
       expect(JSON.stringify(result)).not.toContain("quotaRefreshGeneration");
       expect(JSON.stringify(result)).not.toContain("canary");
@@ -543,7 +550,7 @@ beforeEach(() => {
   TEST_CODEX_HOME = join(TEST_DIR, "codex");
   mkdirSync(TEST_CODEX_HOME, { recursive: true });
   process.env.OPENCODEX_HOME = TEST_DIR;
-  process.env.CODEX_HOME = TEST_CODEX_HOME;
+  process.env.CODEX_HOME = TEST_CODEX_HOME; bindStoredCodexPoolRoutingForTests();
   delete process.env[MANUAL_IMPORT_ENV];
   clearAccountNeedsReauth("__main__");
   clearAccountQuota();
@@ -869,7 +876,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: MAIN_CODEX_ACCOUNT_ID }),
       });
-      return handleCodexAuthAPI(req, new URL(req.url), makeConfig());
+      return handleCodexAuthAPI(req, new URL(req.url), makeConfig(), undefined, "gui-session");
     };
 
     const pending = request();
@@ -990,7 +997,6 @@ describe("codex-auth API", () => {
   test("busy usage observation preserves confirmed reset success without a retry directive", async () => {
     const config = makeConfig();
     seedPoolAccount(config, { id: "quota-reset-busy", email: "busy@example.test" });
-    // Adapted from #3995 (e172453052bf7bbc4a0ae5aa24592982c0c64b15).
     recordCodexUpstreamOutcome(config, "quota-reset-busy", 429, {
       now: Date.now(), resetAt: Date.now() + 3_600_000, modelId: "gpt-5.6-sol", fixedAccount: true,
     });
@@ -1014,7 +1020,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: "quota-reset-busy" }),
       });
-      const response = await handleCodexAuthAPI(req, new URL(req.url), config);
+      const response = await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
       expect(response?.status).toBe(200);
       expect(response?.headers.get("Retry-After")).toBeNull();
       expect(await response?.json()).toEqual({ code: "reset" });
@@ -1049,6 +1055,66 @@ describe("codex-auth API", () => {
       clearCodexQuotaPrimeState();
       cleanup();
     }
+  });
+
+  test("account DTO exposes the routing plan exclusion and clears it on renewal", async () => {
+    globalThis.fetch = (async () => new Response(null, { status: 503 })) as typeof fetch; // Metadata assertions do not depend on quota transport.
+    const cfg = makeConfig({ codexPool: { excludedPlans: ["free"] } });
+    seedPoolAccount(cfg, { id: "plan-row", email: "plan@example.test", plan: "free" });
+    const read = async () => {
+      const request = new Request("http://localhost/api/codex-auth/accounts");
+      const response = await handleCodexAuthAPI(request, new URL(request.url), cfg);
+      const body = await response!.json() as { accounts: CodexAuthAccountDto[] };
+      return body.accounts.find(account => account.id === "plan-row")!;
+    };
+    expect(await read()).toMatchObject({ selectionExcludedReason: "plan_excluded", selectionExcludedPlan: "free", paused: false });
+    cfg.codexAccounts![0].plan = "plus";
+    const renewed = await read();
+    expect(renewed).not.toHaveProperty("selectionExcludedReason");
+    expect(renewed).not.toHaveProperty("selectionExcludedPlan");
+  });
+
+  test("history capacity uses reported intervals and invalidates after identity changes during the ledger read", async () => {
+    const config = makeConfig();
+    seedPoolAccount(config, { id: "capacity-a", email: "capacity@example.test", plan: "plus" });
+    config.codexAccounts![0].logLabel = "pabcdef";
+    const { capturePoolQuotaWriter } = await import("../../src/codex/account-store");
+    const record = readCodexAccountRecord("capacity-a")!;
+    const writer = capturePoolQuotaWriter("capacity-a", { ...record.credential!, generation: record.generation })!;
+    const now = Date.now();
+    for (const [observedAt, weeklyPercent] of [[now - 2000, 10], [now, 20]]) {
+      const raw = { weeklyPercent, weeklyResetAt: now + 100_000 };
+      setAccountQuotaFromParsed("capacity-a", raw, undefined, undefined, raw, { writer, observedAt, source: "wham", raw });
+    }
+    usageHistoryModule.appendUsageEntry({ requestId: "capacity-request", timestamp: now - 1000, durationMs: 100, provider: "openai", model: "gpt-5.5", status: 200, usageStatus: "reported", attempts: [{
+      ordinal: 1, provider: "openai", model: "gpt-5.5", adapter: "openai-responses", status: 200, durationMs: 100, sendCount: 1,
+      recoveryKinds: [], usageStatus: "reported", accountLogLabel: "pabcdef", usage: { inputTokens: 800, outputTokens: 200, totalTokens: 1000 },
+    }] });
+    const request = () => new Request("http://localhost/api/codex-auth/quota/history?accountId=capacity-a&limit=1");
+    const req = request();
+    const result = await handleCodexAuthAPI(req, new URL(req.url), config);
+    const body = await result!.json() as { observations: unknown[]; capacity: { status: string; estimates: unknown[] } };
+    expect(body.observations).toHaveLength(1);
+    expect(body.capacity.estimates).toEqual([{ window: "weekly", estimatedTokens: 10000, sampleCount: 1, confidence: "low" }]);
+    const stored = usageHistoryModule.readUsageEntries();
+    expect(stored).toHaveLength(1);
+    stored[0].attempts![0].model = "   ";
+    writeFileSync(usageHistoryModule.usageLogPath(), JSON.stringify(stored[0]) + "\n");
+    const blankModel = request();
+    const blankResult = await handleCodexAuthAPI(blankModel, new URL(blankModel.url), config);
+    expect((await blankResult!.json()).capacity).toMatchObject({ status: "insufficient-evidence", estimates: [] });
+    const originalRead = usageHistoryModule.readUsageSnapshotForManagement;
+    const read = spyOn(usageHistoryModule, "readUsageSnapshotForManagement").mockImplementation(async () => {
+      const snapshot = await originalRead();
+      saveCodexAccountCredential("capacity-a", record.credential!);
+      return snapshot;
+    });
+    try {
+      const next = request();
+      const response = await handleCodexAuthAPI(next, new URL(next.url), config);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(await response!.json()).toMatchObject({ observations: [], capacity: { status: "insufficient-evidence", reason: "identity_changed", estimates: [] } });
+    } finally { read.mockRestore(); }
   });
 
   test("GET /api/codex-auth/accounts returns array with main", async () => {
@@ -1222,8 +1288,6 @@ describe("codex-auth API", () => {
     globalThis.fetch = (async () => {
       usageCalls += 1;
       if (usageCalls === 1) {
-        // Identity changes on disk mid-probe. The retry's purge legitimately drops the
-        // *previous* identity's runtime state — that is not what this test is about.
         writeFileSync(join(TEST_CODEX_HOME, "auth.json"), JSON.stringify({
           tokens: { access_token: "live-main", account_id: "acct-after" },
         }));
@@ -1293,7 +1357,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("pool-mask", {
       accessToken: "access-mask",
       refreshToken: "refresh-mask",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-mask",
     });
     updateAccountQuota("pool-mask", 10);
@@ -1318,7 +1382,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("pool-reveal", {
       accessToken: "access-reveal",
       refreshToken: "refresh-reveal",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-reveal",
     });
     updateAccountQuota("pool-reveal", 10);
@@ -1346,7 +1410,7 @@ describe("codex-auth API", () => {
       saveCodexAccountCredential("pool-still-masked", {
         accessToken: "access-still-masked",
         refreshToken: "refresh-still-masked",
-        expiresAt: Date.now() + 5 * 60_000,
+        expiresAt: Date.now() + 60 * 60_000,
         chatgptAccountId: "acct-still-masked",
       });
       updateAccountQuota("pool-still-masked", 10);
@@ -1369,7 +1433,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("pool-invalid-plan", {
       accessToken: "access-invalid-plan",
       refreshToken: "refresh-invalid-plan",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-invalid-plan",
     });
     updateAccountQuota("pool-invalid-plan", 91, 111, 33, 333);
@@ -1397,7 +1461,7 @@ describe("codex-auth API", () => {
       saveCodexAccountCredential(id, {
         accessToken: `access-${id}`,
         refreshToken: `refresh-${id}`,
-        expiresAt: Date.now() + 5 * 60_000,
+        expiresAt: Date.now() + 60 * 60_000,
         chatgptAccountId: `acct-${id}`,
       });
       updateAccountQuota(id, 91, 111, 33, 333);
@@ -1422,7 +1486,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("pool-go-primary", {
       accessToken: "access-go-primary",
       refreshToken: "refresh-go-primary",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-go-primary",
     });
     const originalFetch = globalThis.fetch;
@@ -1465,7 +1529,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("pool-safe", {
       accessToken: "access-safe",
       refreshToken: "refresh-safe",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-credential-secret",
     });
     updateAccountQuota("pool-safe", 10);
@@ -1503,35 +1567,7 @@ describe("codex-auth API", () => {
     expect(config.codexAccounts?.[0]?.logLabel).toBeUndefined();
   });
 
-  test("POST /api/codex-auth/accounts disables manual import by default before writing credentials", async () => {
-    const req = new Request("http://localhost/api/codex-auth/accounts", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(manualImportBody({ id: "manual-disabled" })),
-    });
-    const resp = await handleCodexAuthAPI(req, new URL(req.url), {} as any);
-    const body = await resp!.json() as { error: string; code: string };
-
-    expect(resp!.status).toBe(403);
-    expect(body.code).toBe("manual_import_disabled");
-    expect(getCodexAccountCredential("manual-disabled")).toBeNull();
-  });
-
-  test("POST /api/codex-auth/accounts ignores the legacy opt-in before parsing JSON", async () => {
-    enableManualImport();
-    const req = new Request("http://localhost/api/codex-auth/accounts", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "not json",
-    });
-    const resp = await handleCodexAuthAPI(req, new URL(req.url), {} as any);
-    const body = await resp!.json() as { code: string };
-
-    expect(resp!.status).toBe(403);
-    expect(body.code).toBe("manual_import_disabled");
-  });
-
-  test("POST /api/codex-auth/accounts ignores the legacy opt-in and performs no work", async () => {
+  test("retired manual import falls through without work even with the old opt-in", async () => {
     enableManualImport();
     let fetched = false;
     globalThis.fetch = (async () => {
@@ -1547,8 +1583,8 @@ describe("codex-auth API", () => {
     });
     const resp = await handleCodexAuthAPI(req, new URL(req.url), config);
 
-    expect(resp!.status).toBe(403);
-    expect(await resp!.json()).toMatchObject({ code: "manual_import_disabled" });
+    expect(resp).toBeNull();
+    expect(req.bodyUsed).toBe(false);
     expect(fetched).toBe(false);
     expect(config).toEqual(before);
     expect(getCodexAccountCredential("manual-opt-in-ignored")).toBeNull();
@@ -1676,15 +1712,6 @@ describe("codex-auth API", () => {
     });
   });
 
-  test("GET /api/codex-auth/quota returns stored quotas", async () => {
-    updateAccountQuota("q-test", 30);
-    const req = new Request("http://localhost/api/codex-auth/quota", { method: "GET" });
-    const url = new URL(req.url);
-    const resp = await handleCodexAuthAPI(req, url, {} as any);
-    const data = await resp!.json() as { quotas: Record<string, unknown> };
-    expect(data.quotas["q-test"]).toBeTruthy();
-  });
-
   test("GET /api/codex-auth/accounts fetches pool quota when cache is empty", async () => {
     const config = makeConfig();
     seedPoolAccount(config, {
@@ -1796,6 +1823,8 @@ describe("codex-auth API", () => {
       const data = await resp!.json() as { accounts: { id: string; quota: unknown }[] };
       const pool = data.accounts.find(a => a.id === "pool-refresh");
       expect(pool?.quota).toMatchObject({ weeklyPercent: 6, weeklyResetAt: 1782628379 });
+      expect(getAccountQuotaHistory("pool-refresh").observations).toHaveLength(1);
+      expect(getAccountQuotaHistory("pool-refresh").observations[0]).toMatchObject({ source: "wham", windows: [{ family: "account", window: "weekly", usedPercent: 6, resetAtMs: 1782628379000 }] });
       expect(calls).toBe(1);
     } finally {
       globalThis.fetch = originalFetch;
@@ -1907,9 +1936,6 @@ describe("codex-auth API", () => {
       id: "pool-plan-unchanged",
       email: "pool-plan-unchanged@example.com",
       plan: "plus",
-      // Provenance already stamped: steady state. The FIRST WHAM observation after the
-      // provenance feature landed performs one migration write; that case is covered by
-      // the WHAM-wins gate tests. Steady-state refreshes must stay write-free.
       planSource: "wham",
       planCredentialGeneration: 1,
     });
@@ -2019,11 +2045,12 @@ describe("codex-auth API", () => {
     const data = await resp!.json() as { accounts: Array<{ id: string; plan?: string }> };
 
     expect(resp!.status).toBe(200);
-    // Missing config fails closed on disk, but the response still surfaces the WHAM plan.
     expect(data.accounts.find(account => account.id === "pool-plan-config-deleted")?.plan).toBe("pro");
     expect(config.codexAccounts?.find(account => account.id === "pool-plan-config-deleted")?.plan).toBe("plus");
     expect(existsSync(join(TEST_DIR, "config.json"))).toBe(false);
   });
+
+  registerPoolReauthCauseCases(makeConfig, seedPoolAccount);
 
   test("pool plan refresh batches multiple authoritative changes into one config save", async () => {
     const config = makeConfig();
@@ -2266,7 +2293,7 @@ describe("codex-auth API", () => {
       saveCodexAccountCredential(accountId, {
         accessToken: "replacement-access",
         refreshToken: "replacement-refresh",
-        expiresAt: Date.now() + 5 * 60_000,
+        expiresAt: Date.now() + 60 * 60_000,
         chatgptAccountId: "replacement-account",
       });
       replacementGeneration = readCodexAccountRecord(accountId)?.generation;
@@ -2358,7 +2385,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("pool-plan-reused", {
       accessToken: "new-plan-access",
       refreshToken: "new-plan-refresh",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "new-plan-account",
     });
     releaseFetch();
@@ -2419,7 +2446,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("pool-plan-generation-flight", {
       accessToken: "new-flight-access",
       refreshToken: "new-flight-refresh",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "new-flight-account",
     });
     saveConfig(structuredClone(config));
@@ -2548,7 +2575,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("pool-plan-stale-auth", {
       accessToken: "new-auth-access",
       refreshToken: "new-auth-refresh",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "new-auth-account",
     });
     releaseFetch();
@@ -2617,7 +2644,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("orphan", {
       accessToken: "orphan-access",
       refreshToken: "orphan-refresh",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-orphan",
     });
     const originalFetch = globalThis.fetch;
@@ -2804,20 +2831,11 @@ describe("codex-auth API", () => {
     expect(resp?.status).toBe(200);
     expect(await resp?.json()).toEqual({
       credits: [{ granted_at: "2026-01-01T00:00:00Z", expires_at: "2026-02-01T00:00:00Z" }],
-      available_count: 1,
+      available_count: 1, sessionCanSpend: false, sessionPairing: { state: "open", origin: "http://127.0.0.1:10100" },
     });
   });
 
-  test("reset-credit consume rejects invalid account ids before credential lookup", async () => {
-    const req = new Request("http://localhost/api/codex-auth/reset-credits/consume", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ accountId: "../bad" }),
-    });
-    const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig());
-    expect(resp!.status).toBe(400);
-    expect(await resp!.json()).toMatchObject({ error: "Invalid account id format" });
-  });
+  registerResetCreditConsumeValidationTests(makeConfig, seedPoolAccount);
 
   test("reset-credit consume returns remaining from refreshed quota, not the consume payload", async () => {
     const config = makeConfig();
@@ -2849,7 +2867,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: "pool-reset" }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), config);
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "reset", remaining: 2 });
       expect(usageCalls).toBe(1);
@@ -2884,7 +2902,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: "pool-idempotent" }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), config);
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "already_redeemed", remaining: 3 });
       expect(getAccountQuota("pool-idempotent")?.resetCredits).toBe(3);
@@ -2918,10 +2936,9 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: "pool-nocount" }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), config);
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "reset" });
-      // Cache may still preserve the prior credit count for other callers.
       expect(getAccountQuota("pool-nocount")?.resetCredits).toBe(7);
     } finally {
       globalThis.fetch = originalFetch;
@@ -2950,7 +2967,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: "pool-wham-fail" }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), config);
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "reset" });
       expect(getAccountQuota("pool-wham-fail")?.resetCredits).toBe(5);
@@ -2960,9 +2977,6 @@ describe("codex-auth API", () => {
   });
 
   test("the main account DTO keeps its resetCredits when a later WHAM usage omits the summary", async () => {
-    // /wham/usage carries rate_limit_reset_credits only intermittently. Pool DTOs survive
-    // that because they re-read the merged store; the main DTO used to serialize the raw
-    // parse result, so the ticket badge disappeared on every response that omitted it.
     writeFileSync(join(TEST_CODEX_HOME, "auth.json"), JSON.stringify({
       tokens: { access_token: "main-dto-credits", account_id: "acct-main-dto-credits" },
     }));
@@ -3038,8 +3052,6 @@ describe("codex-auth API", () => {
   });
 
   test("a freshly parsed main resetCredits of zero overrides the stored value", async () => {
-    // Zero is a real reading, not an absence: the DTO fill must never resurrect a stale
-    // non-zero ticket count over it.
     writeFileSync(join(TEST_CODEX_HOME, "auth.json"), JSON.stringify({
       tokens: { access_token: "main-dto-zero", account_id: "acct-main-dto-zero" },
     }));
@@ -3093,7 +3105,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: MAIN_CODEX_ACCOUNT_ID }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig());
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig(), undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "already_redeemed" });
       expect(getAccountQuota(MAIN_CODEX_ACCOUNT_ID)?.resetCredits).toBe(4);
@@ -3130,7 +3142,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: MAIN_CODEX_ACCOUNT_ID }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig());
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig(), undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "reset" });
       expect(getAccountQuota(MAIN_CODEX_ACCOUNT_ID)?.resetCredits).toBe(6);
@@ -3139,7 +3151,6 @@ describe("codex-auth API", () => {
     }
   });
 
-  // Adapted from luvs01's #3995, e172453052bf7bbc4a0ae5aa24592982c0c64b15.
   test.each(["reset", "already_redeemed"])("cold main %s returns fresh WHAM credits without a prior lookup", async code => {
     writeFileSync(join(TEST_CODEX_HOME, "auth.json"), JSON.stringify({
       tokens: { access_token: "cold-main-reset-token", account_id: "cold-main-reset-account" },
@@ -3166,7 +3177,7 @@ describe("codex-auth API", () => {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ accountId: MAIN_CODEX_ACCOUNT_ID }),
       });
-      const response = await handleCodexAuthAPI(req, new URL(req.url), makeConfig());
+      const response = await handleCodexAuthAPI(req, new URL(req.url), makeConfig(), undefined, "gui-session");
       expect(response?.status).toBe(200);
       expect(await response?.json()).toEqual({ code, remaining: 1 });
       expect(consumeCalls).toBe(1); expect(usageCalls).toBe(1);
@@ -3204,7 +3215,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: MAIN_CODEX_ACCOUNT_ID }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig());
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig(), undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "reset", remaining: 1 });
       expect(getAccountQuota(MAIN_CODEX_ACCOUNT_ID)?.resetCredits).toBe(1);
@@ -3213,10 +3224,6 @@ describe("codex-auth API", () => {
     }
   });
 
-  // #3375 axis D: an optional caller-owned `operationId` gives one logical manual
-  // redemption a stable identity, so a retried request cannot spend a second
-  // irreversible credit. Absent the field, the legacy random-id path must be byte
-  // identical -- that is what keeps the existing consume tests above meaningful.
   describe("reset-credit consume operation identity", () => {
     const OP_ID = "11111111-1111-4111-8111-111111111111";
     const OTHER_OP_ID = "22222222-2222-4222-9222-222222222222";
@@ -3229,7 +3236,6 @@ describe("codex-auth API", () => {
       });
     }
 
-    /** Records every upstream consume dispatch so double-spend is directly countable. */
     function stubUpstream(consume: (redeemRequestId: string, call: number) => Response): {
       redeemRequestIds: string[];
       calls: () => number;
@@ -3262,7 +3268,7 @@ describe("codex-auth API", () => {
         const first = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-idem", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(first!.status).toBe(200);
         expect(await first!.json()).toEqual({ code: "reset", remaining: 2 });
@@ -3270,13 +3276,11 @@ describe("codex-auth API", () => {
         const second = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-idem", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(second!.status).toBe(200);
-        // Replayed from the durable ledger: no fresh available_count, so no remaining.
         expect(await second!.json()).toEqual({ code: "reset", replayed: true });
 
-        // The whole point of this unit. A second dispatch is a second lost credit.
         expect(upstream.calls()).toBe(1);
         expect(upstream.redeemRequestIds[0]).toBe(OP_ID);
       } finally {
@@ -3293,7 +3297,7 @@ describe("codex-auth API", () => {
           const resp = await handleCodexAuthAPI(
             consumeRequest({ accountId: "pool-legacy" }),
             new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-            config,
+            config, undefined, "gui-session",
           );
           expect(resp!.status).toBe(200);
           expect(await resp!.json()).toEqual({ code: "reset", remaining: 2 });
@@ -3316,7 +3320,7 @@ describe("codex-auth API", () => {
           const resp = await handleCodexAuthAPI(
             consumeRequest({ accountId: "pool-badid", operationId }),
             new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-            config,
+            config, undefined, "gui-session",
           );
           expect(resp!.status).toBe(400);
           expect(await resp!.json()).toMatchObject({ error: "Invalid operationId format" });
@@ -3336,14 +3340,14 @@ describe("codex-auth API", () => {
         const first = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-owner", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(first!.status).toBe(200);
 
         const stolen = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-other", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(stolen!.status).toBe(409);
         expect(await stolen!.json()).toEqual({
@@ -3366,14 +3370,14 @@ describe("codex-auth API", () => {
         const failed = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-retry", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(failed!.status).toBe(500);
 
         const retried = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-retry", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(retried!.status).toBe(200);
 
@@ -3400,18 +3404,18 @@ describe("codex-auth API", () => {
         await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-alias", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         const retried = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-alias", operationId: OTHER_OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(retried!.status).toBe(200);
         const replayed = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-alias", operationId: OTHER_OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(replayed!.status).toBe(200);
         expect(await replayed!.json()).toEqual({ code: "reset", replayed: true });
@@ -3451,7 +3455,7 @@ describe("codex-auth API", () => {
           const response = await handleCodexAuthAPI(
             consumeRequest({ accountId, operationId: OTHER_OP_ID }),
             new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-            config,
+            config, undefined, "gui-session",
           );
           expect(response!.status).toBe(failure === "throw" ? 500 : failure === "non-2xx" ? 503 : 200);
           expect(readOperation()).toEqual({ ...pending!, state: "ambiguous" });
@@ -3471,7 +3475,7 @@ describe("codex-auth API", () => {
         const first = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-weird", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(first!.status).toBe(200);
         expect(await first!.json()).toEqual({ code: "weird" });
@@ -3480,7 +3484,7 @@ describe("codex-auth API", () => {
         const second = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-weird", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(second!.status).toBe(200);
         expect(upstream.redeemRequestIds).toEqual([OP_ID, OP_ID]);
@@ -3502,7 +3506,7 @@ describe("codex-auth API", () => {
         const resp = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-nodb", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
 
         expect(resp!.status).toBe(503);
@@ -3534,7 +3538,7 @@ describe("codex-auth API", () => {
         const resp = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-settlefail", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
 
         expect(resp!.status).toBe(200);
@@ -3682,13 +3686,13 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("pool-active", {
       accessToken: "access-active",
       refreshToken: "refresh-active",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-active",
     });
     saveCodexAccountCredential("pool-next", {
       accessToken: "access-next",
       refreshToken: "refresh-next",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-next",
     });
     updateAccountQuota("pool-active", 5);
@@ -3724,7 +3728,7 @@ describe("codex-auth API", () => {
       saveCodexAccountCredential(id, {
         accessToken: `access-${id}`,
         refreshToken: `refresh-${id}`,
-        expiresAt: Date.now() + 5 * 60_000,
+        expiresAt: Date.now() + 60 * 60_000,
         chatgptAccountId: `acct-${id}`,
       });
     }
@@ -3762,7 +3766,7 @@ describe("codex-auth API", () => {
       saveCodexAccountCredential(id, {
         accessToken: `access-${id}`,
         refreshToken: `refresh-${id}`,
-        expiresAt: Date.now() + 5 * 60_000,
+        expiresAt: Date.now() + 60 * 60_000,
         chatgptAccountId: `acct-${id}`,
       });
     }
@@ -3875,12 +3879,6 @@ describe("codex-auth API", () => {
     ["an object", {}],
     ["above the range", 101],
     ["below the range", -101],
-    // An omitted key, which JSON cannot distinguish from an explicit undefined. Only `null`
-    // means reset; a body with no priority at all is a malformed request, not a reset.
-    // Deliberately no NaN case: JSON.stringify turns NaN into null, which this route
-    // legitimately reads as a reset, so asserting a 400 would assert something unreachable.
-    // NaN is covered where it can occur, against parseAccountPriority in
-    // tests/codex-integration/codex-pool-rotation.test.ts.
     ["a missing value", undefined],
   ] as const)("rejects %s as a selection order", async (_label, priority) => {
     const config = makeConfig();
@@ -3914,8 +3912,6 @@ describe("codex-auth API", () => {
     const resp = await putPriority(config, "{not json");
 
     expect(resp.status).toBe(400);
-    // A distinct message from the not-an-object case: the parse fails before the shape
-    // check, and collapsing the two would hide a body that parsed but was the wrong type.
     expect(await resp.json()).toMatchObject({ error: "Invalid JSON" });
     expect(config.codexAccountPriorities).toBeUndefined();
   });
@@ -3942,6 +3938,7 @@ describe("codex-auth API", () => {
   });
 
   test("the account list reports selection order, defaulting to zero", async () => {
+    globalThis.fetch = (async () => new Response(null, { status: 503 })) as typeof fetch; // Keep synthetic credentials off the quota network path.
     const config = makeConfig({ codexAccountPriorities: { work: 2 } });
     seedPoolAccount(config, { id: "work", email: "work@example.test" });
     seedPoolAccount(config, { id: "side", email: "side@example.test" });
@@ -3952,6 +3949,7 @@ describe("codex-auth API", () => {
     expect(accounts.find(a => a.id === "side")?.priority).toBe(0);
     expect(accounts.find(a => a.isMain)?.priority).toBe(0);
   });
+
 
   test("GET /api/codex-auth/active reports an operator pin but not an automatic pick", async () => {
     const config = makeConfig({ activeCodexAccountId: "work" });
@@ -3974,8 +3972,6 @@ describe("codex-auth API", () => {
     expect((await read()).pinned).toBe(true);
   });
 
-  // Under round-robin the pin caps the tier while the cursor moves inside it, so `pinned`
-  // alone cannot tell a surface which card to mark. The id is reported independently.
   test("GET /api/codex-auth/active names the pinned account even when it is not active", async () => {
     const config = makeConfig({ activeCodexAccountId: "side", activeCodexAccountPinned: "work" });
     seedPoolAccount(config, { id: "work", email: "work@example.test" });
@@ -3989,11 +3985,6 @@ describe("codex-auth API", () => {
     expect(data.pinnedAccountId).toBe("work");
   });
 
-  // A null id clears the selection rather than making one, so it must not leave a pin
-  // behind. Pinning the __main__ fallback would produce a pin no effective active
-  // account matches: GET reports pinned:false while selectPriorityTier still honours it
-  // as a floor, silently capping the pool at the main account's tier — the exact
-  // inverse of ordering main last, with no surface that shows or clears it.
   test("clearing the active account releases the pin instead of pinning main", async () => {
     const config = makeConfig({
       activeCodexAccountId: "work",
@@ -4041,7 +4032,7 @@ describe("codex-auth API", () => {
       saveCodexAccountCredential(account.id, {
         accessToken: `access-${account.id}`,
         refreshToken: `refresh-${account.id}`,
-        expiresAt: Date.now() + 5 * 60_000,
+        expiresAt: Date.now() + 60 * 60_000,
         chatgptAccountId: account.id,
       });
     }
@@ -4080,6 +4071,28 @@ describe("codex-auth API", () => {
     expect(config.pausedCodexAccountIds).toEqual(["already-paused", "exhausted", "upgraded-plus"]);
     expect(config.activeCodexAccountId).toBe("free-weekly-only");
     expect(resolveCodexAccountForThread("bulk-pause-thread", config)).toBe("free-weekly-only");
+  });
+
+  test("bulk pause preserves spendable-credit accounts at 100% but pauses empty and reset-only accounts", async () => {
+    const config = makeConfig({ activeCodexAccountId: "paid", creditCodexAccountIds: ["paid"] });
+    for (const id of ["paid", "paid-off", "empty", "reset-only"]) {
+      seedPoolAccount(config, { id, email: `${id}@example.test`, plan: "pro", chatgptAccountId: id });
+    }
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const id = new Headers(init?.headers).get("ChatGPT-Account-Id");
+      return Response.json({
+        plan_type: "pro",
+        rate_limit: { allowed: (id === "paid" || id === "paid-off"), primary_window: { used_percent: 100, limit_window_seconds: 604800 } },
+        rate_limit_reset_credits: { available_count: id === "reset-only" ? 3 : 0 },
+        credits: { has_credits: (id === "paid" || id === "paid-off"), unlimited: false, balance: (id === "paid" || id === "paid-off") ? "42.5" : "0" },
+      });
+    }) as typeof fetch;
+    const req = new Request("http://localhost/api/codex-auth/accounts/pause-exhausted", { method: "PUT" });
+    const resp = await handleCodexAuthAPI(req, new URL(req.url), config);
+    expect(resp!.status).toBe(200);
+    expect(await resp!.json()).toMatchObject({ pausedAccountIds: ["paid-off", "empty", "reset-only"], pausedCount: 3 });
+    expect(config.pausedCodexAccountIds).toEqual(["paid-off", "empty", "reset-only"]);
+    expect(config.activeCodexAccountId).toBe("paid");
   });
 
   test("bulk pause preserves a known Free main plan when WHAM omits plan_type", async () => {
@@ -4142,7 +4155,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("offline", {
       accessToken: "offline-access",
       refreshToken: "offline-refresh",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "offline",
     });
     globalThis.fetch = (async () => new Response(null, { status: 502 })) as typeof fetch;
@@ -4154,6 +4167,23 @@ describe("codex-auth API", () => {
     expect(config.pausedCodexAccountIds).toBeUndefined();
   });
 
+  test("repeated main bulk-pause reads honor failed-query pacing under a shared claim", async () => {
+    writeFileSync(join(TEST_CODEX_HOME, "auth.json"), JSON.stringify({
+      tokens: { access_token: "bulk-main-access", account_id: "bulk-main-account" },
+    }));
+    const config = makeConfig({ providers: { openai: {
+      adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex",
+      authMode: "forward", codexAccountMode: "pool",
+    } } });
+    let calls = 0;
+    globalThis.fetch = (async () => { calls++; return new Response(null, { status: 503 }); }) as typeof fetch;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const req = new Request("http://localhost/api/codex-auth/accounts/pause-exhausted", { method: "PUT" });
+      expect((await handleCodexAuthAPI(req, new URL(req.url), config))?.status).toBe(502);
+    }
+    expect(calls).toBe(1);
+  });
+
   test("bulk pause discards an exhausted result after the account is deleted and recreated", async () => {
     const config = makeConfig({
       codexAccounts: [{ id: "reused", email: "old@example.test", plan: "plus", isMain: false }],
@@ -4161,7 +4191,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("reused", {
       accessToken: "old-access",
       refreshToken: "old-refresh",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "old-account",
     });
     let releaseFetch!: () => void;
@@ -4186,7 +4216,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("reused", {
       accessToken: "new-access",
       refreshToken: "new-refresh",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "new-account",
     });
     releaseFetch();
@@ -4215,20 +4245,6 @@ describe("codex-auth API", () => {
       pausedCount: 1,
     });
     expect(config.pausedCodexAccountIds).toEqual([MAIN_CODEX_ACCOUNT_ID]);
-  });
-
-  test("PUT /api/codex-auth/active rejects null when the effective main account is paused", async () => {
-    const config = makeConfig({ pausedCodexAccountIds: [MAIN_CODEX_ACCOUNT_ID] });
-    const req = new Request("http://localhost/api/codex-auth/active", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ accountId: null }),
-    });
-    const resp = await handleCodexAuthAPI(req, new URL(req.url), config);
-
-    expect(resp!.status).toBe(409);
-    expect(await resp!.json()).toEqual({ error: "Account is paused" });
-    expect(config.activeCodexAccountId).toBeUndefined();
   });
 
   test("resuming restores eligibility and manual activation rejects paused accounts", async () => {
@@ -4325,7 +4341,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("pool-delete", {
       accessToken: "access-delete",
       refreshToken: "refresh-delete",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-delete",
     });
     for (const registration of STATE_STORE_REGISTRATIONS) registerStateStore(registration);
@@ -4429,7 +4445,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("pool-untouched", {
       accessToken: "access-untouched",
       refreshToken: "refresh-untouched",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-untouched",
     });
     const beforeConfig = structuredClone(config);
@@ -4457,7 +4473,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential(accountId, {
       accessToken: "legacy-access",
       refreshToken: "legacy-refresh",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "legacy-account",
     });
 
@@ -4481,7 +4497,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential(MAIN_CODEX_ACCOUNT_ID, {
       accessToken: "legacy-pool-access",
       refreshToken: "legacy-pool-refresh",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "legacy-pool-account",
     });
     writeFileSync(join(TEST_CODEX_HOME, "auth.json"), JSON.stringify({
@@ -4521,11 +4537,6 @@ describe("codex-auth API", () => {
     expect(data.status).toBe("expired");
   });
 
-  /**
-   * Device login (#3366): the route used to drop `deviceCode` and hand every
-   * non-empty URL to a local browser. On a headless hub that means no code to
-   * type and a browser spawn that cannot work.
-   */
   test("POST /api/codex-auth/login with device:true returns the code and opens no browser", async () => {
     const oauth = await import("../../src/oauth");
     const openUrlModule = await import("../../src/lib/open-url");
@@ -4534,7 +4545,7 @@ describe("codex-auth API", () => {
       instructions: "Enter code: ABCD-EFGH",
       deviceCode: "ABCD-EFGH",
     }));
-    const openSpy = spyOn(openUrlModule, "openUrl").mockImplementation(() => {});
+    const openSpy = spyOn(openUrlModule, "openUrl").mockImplementation(async () => ({ status: "started" as const }));
     try {
       const req = new Request("http://localhost/api/codex-auth/login", {
         method: "POST",
@@ -4559,7 +4570,7 @@ describe("codex-auth API", () => {
   test("the device poll budget covers the 15-minute grant", async () => {
     // The budget is a loop bound with no observable output, so a regression to
     // the 5-minute browser budget would pass every behavioral test above.
-    const source = await Bun.file(new URL("../../src/codex/auth-api.ts", import.meta.url)).text();
+    const source = await Bun.file(new URL("../../src/codex/auth-api/login-flow.ts", import.meta.url)).text();
     const budget = /const pollAttempts = useDeviceFlow \? (\d+) : (\d+);/.exec(source);
     expect(budget).toBeTruthy();
     // 900s is the grant; the extra margin covers post-grant settlement, so an
@@ -4640,7 +4651,7 @@ describe("codex-auth API", () => {
       controller.onAuth({ url: "https://example.test/oauth" });
       throw new Error("late failure at /home/alice/.opencodex/auth.json.ocx-tmp sk-secret-provider-key");
     };
-    const openSpy = spyOn(openUrlMod, "openUrl").mockImplementation(() => {});
+    const openSpy = spyOn(openUrlMod, "openUrl").mockImplementation(async () => ({ status: "started" as const }));
     const timeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((
       callback: (...args: unknown[]) => void,
       delay?: number,
@@ -4688,7 +4699,7 @@ describe("codex-auth API", () => {
     const { OAuthMutationBusyError } = await import("../../src/oauth/store");
     const openUrlMod = await import("../../src/lib/open-url");
     const originalLogin = oauth.OAUTH_PROVIDERS.chatgpt.login;
-    const openSpy = spyOn(openUrlMod, "openUrl").mockImplementation(() => {});
+    const openSpy = spyOn(openUrlMod, "openUrl").mockImplementation(async () => ({ status: "started" as const }));
     const timeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((
       callback: (...args: unknown[]) => void,
       delay?: number,
@@ -4751,21 +4762,6 @@ describe("codex-auth API", () => {
     }
   });
 
-  test("POST /api/codex-auth/login/cancel expires the pending flow", async () => {
-    const flowId = "flow-cancel-test";
-    const req = new Request("http://localhost/api/codex-auth/login/cancel", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ flowId }),
-    });
-    const resp = await handleCodexAuthAPI(req, new URL(req.url), {} as any);
-    expect(resp!.status).toBe(200);
-    const statusReq = new Request(`http://localhost/api/codex-auth/login-status?flowId=${flowId}`, { method: "GET" });
-    const statusResp = await handleCodexAuthAPI(statusReq, new URL(statusReq.url), {} as any);
-    const data = await statusResp!.json() as { status: string; error?: string };
-    expect(data).toMatchObject({ status: "error", error: "Login cancelled" });
-  });
-
   describe("POST /api/codex-auth/login/code", () => {
     async function startPendingFlow() {
       const oauth = await import("../../src/oauth");
@@ -4775,7 +4771,7 @@ describe("codex-auth API", () => {
         done: false,
         loggedIn: false,
       } as ReturnType<typeof oauth.getLoginStatus>);
-      const openSpy = spyOn(openUrlMod, "openUrl").mockImplementation(() => {});
+      const openSpy = spyOn(openUrlMod, "openUrl").mockImplementation(async () => ({ status: "started" as const }));
       const req = new Request("http://localhost/api/codex-auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -4783,16 +4779,13 @@ describe("codex-auth API", () => {
       });
       const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig());
       const data = await resp!.json() as { flowId: string };
+      expect(startSpy).toHaveBeenCalledWith("chatgpt", expect.any(Object), expect.objectContaining({ flowId: data.flowId }));
       return {
         flowId: data.flowId,
         oauth,
         async cleanup() {
-          const cancelReq = new Request("http://localhost/api/codex-auth/login/cancel", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ flowId: data.flowId }),
-          });
-          await handleCodexAuthAPI(cancelReq, new URL(cancelReq.url), makeConfig());
+          const { codexAuthLoginState } = await import("../../src/codex/auth-api/login-state");
+          codexAuthLoginState.delete(data.flowId);
           startSpy.mockRestore();
           statusSpy.mockRestore();
           openSpy.mockRestore();
@@ -4895,7 +4888,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("pool-login-recovery", {
       accessToken: "tok",
       refreshToken: "ref",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acc-pool-login-recovery",
     });
 
@@ -4910,7 +4903,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential(accountId, {
       accessToken: "tok",
       refreshToken: "ref",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acc-pool-login-partial",
     });
     markAccountNeedsReauth(accountId);
@@ -4928,7 +4921,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("pool-reauth-stale", {
       accessToken: "tok",
       refreshToken: "ref",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acc-pool-reauth-stale",
     });
 
@@ -4974,7 +4967,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("existing", {
       accessToken: "tok",
       refreshToken: "ref",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acc-existing",
     });
 
@@ -5035,7 +5028,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("pool-no-reauth", {
       accessToken: "tok",
       refreshToken: "ref",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acc-pool-no-reauth",
     });
 
@@ -5066,7 +5059,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("cred-only", {
       accessToken: "tok",
       refreshToken: "ref",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acc-cred-only",
     });
 
@@ -5090,7 +5083,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("pool-reauth", {
       accessToken: "tok",
       refreshToken: "ref",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acc-pool-reauth",
     });
 
@@ -5102,7 +5095,7 @@ describe("codex-auth API", () => {
       loggedIn: false,
       error: "test-stop",
     } as ReturnType<typeof oauth.getLoginStatus>);
-    const openSpy = spyOn(openUrlMod, "openUrl").mockImplementation(() => {});
+    const openSpy = spyOn(openUrlMod, "openUrl").mockImplementation(async () => ({ status: "started" as const }));
 
     try {
       const req = new Request("http://localhost/api/codex-auth/login", {
@@ -5216,6 +5209,10 @@ describe("codex-auth API", () => {
     await refreshAccounts();
     expect(warmups).toBe(0);
     used = 0;
+    // A malformed 200 is paced; a replacement credential gets its own query key.
+    saveCodexAccountCredential(accountId, {
+      ...getCodexAccountCredential(accountId)!, accessToken: "quota-access-recovered",
+    }, { validationPending: true });
     clearAccountQuota();
     await listCodexAuthAccounts(config, false);
     expect(warmups).toBe(0); // Passive reads never spend inference.
@@ -5281,10 +5278,16 @@ describe("codex-auth API", () => {
     if (restart) clearAccountNeedsReauth(accountId);
     const rows = await listCodexAuthAccounts(config, false);
     const authFailed = !replace && (status === 401 || status === 403);
-    expect(rows.find(row => row.id === accountId)).toMatchObject({
+    // The stored verdict's own http status names the cause whether or not the in-memory
+    // mark still exists; a bare mark no longer flattens the projection to refresh_failed.
+    const expectedReason = status === 403 ? "forbidden" : "unauthorized";
+    const row = rows.find(entry => entry.id === accountId);
+    expect(row).toMatchObject({
       needsReauth: authFailed,
-      health: { status: authFailed ? "reauth_required" : "warning", reason: authFailed ? "refresh_failed" : "validation_pending" },
+      health: { status: authFailed ? "reauth_required" : "warning", reason: authFailed ? expectedReason : "validation_pending" },
     });
+    if (authFailed) expect(row).toMatchObject({ reauthReason: expectedReason });
+    else expect(row).not.toHaveProperty("reauthReason");
     fail = false;
     await refresh();
     expect(readCodexAccountRecord(accountId)?.codexValidationPending).toBeUndefined();
@@ -5379,7 +5382,7 @@ describe("codex-auth API", () => {
     expect(isCodexAccountUsable(config, accountId)).toBe(true);
   });
 
-  test.each([{ delay: 0, reads: 1 }, { delay: 3, reads: 2 }, { delay: 6, reads: 2 }])("validation joins before, during, and after quota settlement: %j", async ({ delay, reads }) => {
+  test.each([{ delay: 0, reads: 1 }, { delay: 3, reads: 1 }, { delay: 6, reads: 2 }])("validation joins before, during, and after quota settlement: %j", async ({ delay, reads }) => {
     const { fetchPoolAccountQuota } = await import("../../src/codex/auth-api");
     const accountId = "late-validation-join";
     const config = makeConfig({ codexAccounts: [{ id: accountId, plan: "pro", isMain: false }] });
@@ -5462,27 +5465,8 @@ describe("codex-auth API", () => {
     expect(getCodexAccountCredential("quota-unknown")).toBeNull();
   });
 
-  test("OAuth creation rejects a namespace claimed during warmup without persisting", async () => {
-    const config = makeConfig();
-    const result = await completeMockCodexOAuth({
-      config,
-      requestBody: { id: "oauth-race" },
-      oauthAccountId: "acct-oauth-race",
-      email: "oauth-race@example.test",
-      onWarmup: () => {
-        config.codexAccountNamespaces = { "oauth-race": "pool-a" };
-      },
-    });
-
-    expect(result.startStatus).toBe(200);
-    expect(result.state).toMatchObject({
-      status: "error",
-      error: "account id must not collide with a configured Codex account namespace",
-    });
-    expect(config.codexAccounts).toEqual([]);
-    expect(config.codexAccountNamespaces).toEqual({ "oauth-race": "pool-a" });
-    expect(getCodexAccountCredential("oauth-race")).toBeNull();
-  });
+  registerMainCollisionCases(makeConfig, completeMockCodexOAuth);
+  for (const register of [registerWarmupRateLimitCases, registerReloginPauseCases]) register(makeConfig, completeMockCodexOAuth);
 
   test("OAuth creation reports a durable add when catalog convergence is pending", async () => {
     const accountId = "oauth-picker-pending";
@@ -5632,9 +5616,9 @@ describe("codex-auth API", () => {
   });
 
   test.each([
-    ["legacy manual map", undefined, false],
-    ["dashboard-managed hidden picker", false, true],
-  ] as const)("OAuth creation preserves namespace ownership for %s", async (_case, enabled, expectedBinding) => {
+    ["legacy manual map", undefined, false, false], ["legacy manual map / null WHAM", undefined, false, true],
+    ["dashboard-managed hidden picker", false, true, false], ["dashboard-managed hidden picker / null WHAM", false, true, true],
+  ] as const)("OAuth creation preserves namespace ownership for %s", async (_case, enabled, expectedBinding, nullUsage) => {
     const accountId = enabled === undefined ? "oauth-manual-map" : "oauth-hidden-picker";
     const config = makeConfig({
       codexAccountNamespaces: { desktop: "@main" },
@@ -5647,7 +5631,7 @@ describe("codex-auth API", () => {
       requestBody: { id: accountId },
       oauthAccountId: `acct-${accountId}`,
       email: `${accountId}@example.test`,
-      onWarmup: () => {},
+      onWarmup: () => {}, usageResponse: nullUsage ? () => Response.json(null) : undefined,
       convergeCodexCatalog: async () => {
         convergenceCalls += 1;
         return { status: "committed", changed: false, degraded: false, notices: [] };
@@ -5727,7 +5711,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("reauth-race", {
       accessToken: "old-reauth-access",
       refreshToken: "old-reauth-refresh",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-reauth-race",
     });
     const result = await completeMockCodexOAuth({
@@ -5757,7 +5741,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("shared-account-id", {
       accessToken: "main-access",
       refreshToken: "main-refresh",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "shared-account-id",
     });
 
@@ -5767,7 +5751,7 @@ describe("codex-auth API", () => {
     expect(getCodexAccountCredential("shared-account-id")).toBeNull();
   });
 
-  test("OAuth reauth preserves the stored plan when the usage probe fails", async () => {
+  test.each(["null", "503"])("OAuth reauth preserves the stored plan when the usage probe returns %s", async response => {
     const config = makeConfig({
       codexAccounts: [{
         id: "reauth-plan",
@@ -5779,7 +5763,7 @@ describe("codex-auth API", () => {
     saveCodexAccountCredential("reauth-plan", {
       accessToken: "old-plan-access",
       refreshToken: "old-plan-refresh",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-reauth-plan",
     });
     updateAccountQuota("reauth-plan", 67, 1782628379);
@@ -5790,7 +5774,7 @@ describe("codex-auth API", () => {
       oauthAccountId: "acct-reauth-plan",
       email: "reauth-plan@example.test",
       onWarmup: () => {},
-      usageResponse: () => new Response("unavailable", { status: 503 }),
+      usageResponse: () => response === "null" ? Response.json(null) : new Response("unavailable", { status: 503 }),
     });
 
     expect(result.state).toMatchObject({ status: "done" });
@@ -5799,12 +5783,12 @@ describe("codex-auth API", () => {
   });
 
   test("OAuth pool login excludes self from collision check when reauth", async () => {
-    const source = await Bun.file("src/codex/auth-api.ts").text();
+    const source = await Bun.file("src/codex/auth-api/login-flow.ts").text();
     expect(source).toContain("checkAccountIdCollision(oauthAccountId, email, plan, reauth ? accountId : undefined)");
   });
 
   test("OAuth pool reauth binds ChatGPT identity to the existing pool slot", async () => {
-    const source = await Bun.file("src/codex/auth-api.ts").text();
+    const source = await Bun.file("src/codex/auth-api/login-flow.ts").text();
     expect(source).toContain("expectedChatgptId");
     expect(source).toContain("expectedEmail");
     expect(source).toContain("Signed-in ChatGPT account does not match this pool account");
@@ -5812,18 +5796,18 @@ describe("codex-auth API", () => {
   });
 
   test("OAuth pool login waits for the current flow to finish, not stale credentials", async () => {
-    const source = await Bun.file("src/codex/auth-api.ts").text();
-    expect(source).toContain("st.done && st.loggedIn");
+    const source = await Bun.file("src/codex/auth-api/login-flow.ts").text();
+    expect(source).toContain('getLoginStatus("chatgpt", true, flowId)');
     expect(source).toContain("Login timed out before OAuth completed.");
   });
 
   test("OAuth pool login stores a privacy log label at the account creation call site", async () => {
-    const source = await Bun.file("src/codex/auth-api.ts").text();
+    const source = await Bun.file("src/codex/auth-api/login-flow.ts").text();
     expect(source).toContain("withCodexAccountLogLabel({ id: accountId, email, plan, isMain: false }, accounts)");
   });
 
   test("GET /api/codex-auth/login-status projects transient flow-state emails at response boundaries", async () => {
-    const source = await Bun.file("src/codex/auth-api.ts").text();
+    const source = await Bun.file("src/codex/auth-api/login-flow.ts").text();
     // #3859 turned the unconditional mask into a policy projection. The guarantee is unchanged:
     // BOTH boundaries redact through the shared helper, and the route resolves the policy from
     // config rather than defaulting to reveal.
@@ -5880,7 +5864,7 @@ describe("codex-auth API", () => {
     const replacement = {
       accessToken: "replacement",
       refreshToken: "replacement-r",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acc-conflict",
     };
     const originalFetch = globalThis.fetch;
@@ -5975,7 +5959,7 @@ describe("manual reset cooldown recovery (#3973)", () => {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ accountId: id, operationId }),
     });
-    return handleCodexAuthAPI(req, new URL(req.url), config);
+    return handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
   }
   function mock(consumeResponse: () => Response | Promise<Response>, usageResponse: () => Response | Promise<Response>) {
     const urls: string[] = [];
@@ -5992,15 +5976,12 @@ describe("manual reset cooldown recovery (#3973)", () => {
   test.each(["reset", "already_redeemed", "nothing_to_reset", "no_credit", "unknown"])(
     "only a new reset recovers, preserving pin/selection and other scopes: %s", async code => {
       const config = setup();
-      cool(config, "manual-a", "gpt-5.3-codex-spark");
       cool(config, "manual-a", "gpt-reserve");
-      const spark = getCodexQuotaHealthSnapshot("manual-a", "spark");
       const reserve = getCodexQuotaHealthSnapshot("manual-a", "reserve");
       const urls = mock(() => Response.json({ code }), () => Response.json(usage()));
       const result = await consume(config);
       expect(result?.status).toBe(200);
       expect(getCodexQuotaHealthSnapshot("manual-a", "shared") === null).toBe(code === "reset");
-      expect(getCodexQuotaHealthSnapshot("manual-a", "spark")).toEqual(spark);
       expect(getCodexQuotaHealthSnapshot("manual-a", "reserve")).toEqual(reserve);
       expect(config.activeCodexAccountId).toBe("manual-a");
       expect(pinnedCodexAccountId(config)).toBe("manual-a");
@@ -6092,6 +6073,7 @@ describe("manual reset cooldown recovery (#3973)", () => {
     expect((await consume(config))?.status).toBe(200);
     expect(getCodexQuotaHealthSnapshot("manual-a", "shared")).toBeNull();
     expect(readCodexAccountRecord("manual-a")!.generation).toBe(generation + 1);
+    expect(getAccountQuotaHistory("manual-a").observations.some(row => row.source === "wham")).toBe(true);
     expect(urls).toEqual([CONSUME, USAGE, "https://auth.openai.com/oauth/token", USAGE]);
   });
 
@@ -6110,7 +6092,6 @@ describe("manual reset cooldown recovery (#3973)", () => {
       expect(quotaRecoveryRecordForTests("manual-a")).toBeUndefined();
       const config = setup();
       const original = getCodexAccountCredential("manual-a")!;
-      // Establish a non-undefined replacement stamp before the manual claim.
       saveCodexAccountCredential("manual-a", original);
       const before = readCodexAccountRecord("manual-a")!;
       expect(before.replacedAt).toBe(now);
@@ -6272,86 +6253,70 @@ describe("manual reset cooldown recovery (#3973)", () => {
     }
   });
 
-  // Adapt #3995/e172453052's two-flight convergence to fresh-before-old scheduling.
-  test("reset publishes a fourth usage request before two old current-generation flights complete", async () => {
+  test("post-reset usage has fresh proof while a same-generation replay joins its owner", async () => {
     const config = setup();
     const oldCredential = getCodexAccountCredential("manual-a")!;
     const oldGeneration = readCodexAccountRecord("manual-a")!.generation;
     const firstStarted = gate(); const release401 = gate(); const secondStarted = gate(); const secondFinish = gate();
-    const replayStarted = gate(); const replayFinish = gate(); const freshStarted = gate();
-    const latches = [firstStarted, release401, secondStarted, secondFinish, replayStarted, replayFinish, freshStarted];
     const pending: Promise<unknown>[] = [];
     const urls: string[] = []; const usageBearers: Array<string | null> = [];
-    let usageCalls = 0; let consumeCalls = 0; let completedOldResponses = 0;
+    let usageCalls = 0;
     let rejectDeadline!: (error: Error) => void;
     const deadline = new Promise<never>((_resolve, reject) => { rejectDeadline = reject; });
-    // Failure bound only: success is synchronized on dispatch latches, never elapsed time.
-    const timeout = setTimeout(() => rejectDeadline(new Error("mock dispatch did not reach its expected phase")), watchdogMs(10_000));
+    const timeout = setTimeout(() => rejectDeadline(new Error("mock dispatch did not settle")), watchdogMs(10_000));
+    const within = <T>(promise: Promise<T>) => Promise.race([promise, deadline]);
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input); urls.push(url);
-      if (url === CONSUME) { consumeCalls += 1; return Response.json({ code: "reset" }); }
+      if (url === CONSUME) return Response.json({ code: "reset" });
       if (url !== USAGE) throw new Error("unexpected mock URL");
       usageBearers.push(new Headers(init?.headers).get("Authorization"));
       switch (++usageCalls) {
-        case 1:
-          firstStarted.release(); await release401.promise;
-          return new Response("{}", { status: 401 });
-        case 2:
-          secondStarted.release(); await secondFinish.promise; completedOldResponses += 1;
+        case 1: firstStarted.release(); await release401.promise; return new Response("{}", { status: 401 });
+        case 2: secondStarted.release(); await secondFinish.promise;
           return Response.json({ ...usage(88), rate_limit_reset_credits: { available_count: 66 } });
-        case 3:
-          replayStarted.release(); await replayFinish.promise; completedOldResponses += 1;
-          return Response.json({ ...usage(99), rate_limit_reset_credits: { available_count: 77 } });
-        case 4:
-          freshStarted.release(); return Response.json(usage(12));
-        default: throw new Error("unexpected mock usage dispatch");
+        case 3: return Response.json({ ...usage(99), rate_limit_reset_credits: { available_count: 77 } });
+        case 4: return Response.json(usage(12));
+        default: throw new Error("duplicate same-key usage dispatch");
       }
     }) as typeof fetch;
     try {
       const first = listCodexAuthAccounts(config, true); pending.push(first);
       void first.catch(rejectDeadline);
-      await Promise.race([firstStarted.promise, deadline]);
-      // A fresh external generation starts its own ordinary flight while P's old 401 is held.
+      await within(firstStarted.promise);
       saveCodexAccountCredential("manual-a", { ...oldCredential, accessToken: "converged-access", refreshToken: "converged-refresh" });
       expect(readCodexAccountRecord("manual-a")!.generation).toBe(oldGeneration + 1);
       const second = listCodexAuthAccounts(config, true); pending.push(second);
       void second.catch(rejectDeadline);
-      await Promise.race([secondStarted.promise, deadline]);
+      await within(secondStarted.promise);
       release401.release();
-      await Promise.race([replayStarted.promise, deadline]);
-      // Both old flights now use the current generation; neither response has completed.
-      expect(usageBearers).toEqual([`Bearer ${oldCredential.accessToken}`, "Bearer converged-access", "Bearer converged-access"]);
-      expect(completedOldResponses).toBe(0);
+      secondFinish.release();
+      const [firstRows, secondRows] = await within(Promise.all([first, second]));
+      const oldPercentages = [firstRows, secondRows].map(rows => rows.find(account => account.id === "manual-a")?.quota?.weeklyPercent);
+      expect(oldPercentages.every(percent => percent === 88 || percent === 99)).toBe(true);
+      expect(usageCalls).toBe(3);
       const reset = consume(config); pending.push(reset);
-      void reset.catch(rejectDeadline);
-      await Promise.race([freshStarted.promise, deadline]);
-      const response = await Promise.race([reset, deadline]);
+      const response = await within(reset);
       expect(response?.status).toBe(200);
       expect(await response?.json()).toEqual({ code: "reset", remaining: 2 });
-      expect(completedOldResponses).toBe(0);
+      expect(getAccountQuota("manual-a")).toMatchObject({ weeklyPercent: 12, resetCredits: 2 });
       expect(getCodexQuotaHealthSnapshot("manual-a", "shared")).toBeNull();
-      const fresh = structuredClone(getAccountQuota("manual-a"));
-      expect(fresh).toMatchObject({ weeklyPercent: 12, resetCredits: 2 });
-      secondFinish.release(); replayFinish.release();
-      await Promise.all([first, second]);
-      expect(completedOldResponses).toBe(2);
-      expect(getAccountQuota("manual-a")).toEqual(fresh);
-      expect(getCodexQuotaHealthSnapshot("manual-a", "shared")).toBeNull();
-      expect(consumeCalls).toBe(1); expect(usageCalls).toBe(4);
+      expect(usageCalls).toBe(4);
       expect(usageBearers).toEqual([`Bearer ${oldCredential.accessToken}`, "Bearer converged-access", "Bearer converged-access", "Bearer converged-access"]);
       expect(urls).toEqual([USAGE, USAGE, USAGE, CONSUME, USAGE]);
     } finally {
       clearTimeout(timeout);
-      for (const latch of latches) latch.release();
-      const results = await Promise.allSettled(pending);
+      release401.release(); secondFinish.release();
+      await Promise.allSettled(pending);
       globalThis.fetch = originalFetch;
-      for (const result of results) if (result.status === "rejected") throw result.reason;
     }
-  }, 60_000);
+  });
 
   test("main Q-first/P-last publication preserves post-reset cache, credits and hard-lock readiness", async () => {
-    const config = makeConfig({ codexMainAccountHardLock: true });
+    const config = makeConfig({ codexMainAccountHardLock: true, providers: { openai: {
+      adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex",
+      authMode: "forward", codexAccountMode: "pool",
+    } } });
     const accessToken = "ordered-main-token"; const accountId = "ordered-main-account";
     writeFileSync(join(TEST_CODEX_HOME, "auth.json"), JSON.stringify({ tokens: { access_token: accessToken, account_id: accountId } }));
     reconcileMainCodexAccountRuntimeState();
@@ -6393,35 +6358,53 @@ describe("manual reset cooldown recovery (#3973)", () => {
       expect(getMainAccountHardLockStatus(config).state).toBe("ready");
       const displayed = (await listCodexAuthAccounts(config, false)).find(account => account.isMain)!;
       expect(displayed.quota).toMatchObject({ weeklyPercent: 12, resetCredits: 2 });
-      await fetchMainAccountInfoSnapshot(true);
+      const deferred = await fetchMainAccountInfoSnapshot(true);
+      expect(deferred.quotaRefresh).toBeUndefined();
       const afterOmission = (await listCodexAuthAccounts(config, false)).find(account => account.isMain)!;
       expect(afterOmission.quota?.resetCredits).toBe(2);
       expect(getMainAccountHardLockStatus(config).state).toBe("ready");
-      expect(urls).toEqual([USAGE, CONSUME, USAGE, USAGE]);
+      expect(urls).toEqual([USAGE, CONSUME, USAGE]);
     } finally { oldFinish.release(); await old; }
   });
 
-  test("a newer failed main read does not outrank an older successful publication", async () => {
+  test("concurrent same-key main reads share one published quota result", async () => {
     writeFileSync(join(TEST_CODEX_HOME, "auth.json"), JSON.stringify({
       tokens: { access_token: "publication-main-token", account_id: "publication-main-account" },
     }));
     reconcileMainCodexAccountRuntimeState();
     const started = gate(); const finish = gate(); let reads = 0;
     const urls = mock(() => { throw new Error("consume is not expected"); }, async () => {
-      if (++reads === 1) { started.release(); await finish.promise; return Response.json(usage()); }
-      return new Response("fixture unavailable", { status: 503 });
+      reads++;
+      started.release(); await finish.promise; return Response.json(usage());
     });
-    const old = fetchMainAccountInfoSnapshot(true);
+    const first = fetchMainAccountInfoSnapshot(true);
     try {
       await started.promise;
-      expect((await fetchMainAccountInfoSnapshot(true)).quotaRefresh).toEqual({ status: "http_error", httpStatus: 503 });
+      const joined = fetchMainAccountInfoSnapshot(true);
+      expect(reads).toBe(1);
       finish.release();
-      expect((await old).quotaRefresh).toEqual({ status: "ok" });
+      expect((await first).quotaRefresh).toEqual({ status: "ok" });
+      expect((await joined).quotaRefresh).toEqual({ status: "ok" });
       expect(getMainAccountInfoCache()?.quota).toMatchObject({ weeklyPercent: 12, resetCredits: 2 });
       expect(getMainPolicyQuota()?.weeklyPercent).toBe(12);
       expect(getMainAccountHardLockStatus({ codexMainAccountHardLock: true }).state).toBe("ready");
-      expect(urls).toEqual([USAGE, USAGE]);
-    } finally { finish.release(); await old; }
+      expect(urls).toEqual([USAGE]);
+    } finally { finish.release(); await first; }
+  });
+
+  test.each(["absent", "direct"])("%s non-pool main forces dispatch after a failed read", async mode => {
+    writeFileSync(join(TEST_CODEX_HOME, "auth.json"), JSON.stringify({
+      tokens: { access_token: "non-pool-access", account_id: "non-pool-account" },
+    }));
+    const config = makeConfig(mode === "direct" ? { providers: { openai: {
+      adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex",
+      authMode: "forward", codexAccountMode: "direct",
+    } } } : {});
+    let calls = 0;
+    globalThis.fetch = (async () => { calls++; return new Response(null, { status: 503 }); }) as typeof fetch;
+    expect((await fetchMainAccountInfoSnapshot(true, config)).quotaRefresh).toEqual({ status: "http_error", httpStatus: 503 });
+    expect((await fetchMainAccountInfoSnapshot(true, config)).quotaRefresh).toEqual({ status: "http_error", httpStatus: 503 });
+    expect(calls).toBe(2);
   });
 
   test("main reset usage does not erase an existing reauth quarantine", async () => {

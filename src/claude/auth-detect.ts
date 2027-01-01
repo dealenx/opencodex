@@ -12,8 +12,9 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { isAbsolute, join, resolve } from "node:path";
+import { claudeKeychainReader } from "../oauth/claude-keychain-read";
+import type { OcxConfig } from "../types";
 
 export type AuthPresence = "present" | "absent" | "unknown";
 
@@ -27,19 +28,28 @@ export type AuthSourceId =
 // PROVIDER credential in opencodex's own store which the Claude CLI never consumes,
 // so it is not evidence the client can authenticate natively (audit 002 §5).
 
-/**
- * The one opencodex-owned dummy token. Exported so the CLI, the system-env writer and
- * the tests all compare against the same literal — a second copy is how the marker
- * feedback loop (002 §1) sneaks back in.
- */
 export const PROXY_MARKER = "opencodex-proxy";
 
-const KEYCHAIN_SERVICE = "Claude Code-credentials";
-/** `security` exit code for "the item does not exist" — a real absent, not a failure. */
-const KEYCHAIN_ITEM_NOT_FOUND = 44;
-const KEYCHAIN_TIMEOUT_MS = 1_500;
+/**
+ * The macOS Keychain source, resolved once at an asynchronous boundary and handed to
+ * {@link defaultAuthDetectDeps}. Detection itself stays synchronous, but the lookup behind it must
+ * not: a synchronous `security` child can only be bounded by killing it, and killing one that is
+ * waiting on an unlock prompt crashes `securityd` and re-locks the keychain (#8161). The shared
+ * reader runs it without ever signalling the child, under the same single slot and backoff as the
+ * credential read, and answers `absent` on a non-darwin host.
+ *
+ * A manual `claudeCode.authMode` ("proxy" or "subscription") never consults detection, so the
+ * probe is skipped there: a pinned user pays no wait and sees no unlock prompt for a discarded
+ * answer. The keychain source then reads `unknown`, which is never `absent`.
+ */
+export function resolveClaudeKeychainPresence(authMode?: string): Promise<AuthPresence> {
+  if (authMode === "proxy" || authMode === "subscription") {
+    return Promise.resolve(process.platform === "darwin" ? "unknown" : "absent");
+  }
+  return claudeKeychainReader.probe();
+}
 
-export interface AuthSourceResult {
+interface AuthSourceResult {
   source: AuthSourceId;
   presence: AuthPresence;
   /** One short, credential-free line. Never contains token material. */
@@ -47,11 +57,9 @@ export interface AuthSourceResult {
 }
 
 export interface AuthDetectDeps {
-  /** Parsed ~/.claude.json; undefined when missing; throws on corrupt/unreadable. */
   readClaudeJson(): Record<string, unknown> | undefined;
-  /** Whether <config-dir>/.credentials.json exists; throws on read error. */
   credentialsFileExists(): boolean;
-  /** present/absent/unknown for the macOS keychain probe; absent on non-Darwin. */
+  /** present/absent/unknown for the macOS keychain, already resolved; absent on non-Darwin. */
   keychainProbe(): AuthPresence;
   /**
    * The environment to inspect for S5. Callers pass the SAME base env the launch will
@@ -60,12 +68,6 @@ export interface AuthDetectDeps {
    * silently replace the binding.
    */
   env(): NodeJS.ProcessEnv;
-  /**
-   * Token values opencodex itself put into the environment. `system-env.ts` exports the
-   * configured admission key as `ANTHROPIC_AUTH_TOKEN`, so without this the detector
-   * reads OUR OWN output back as proof the user can authenticate natively — the same
-   * feedback loop the `PROXY_MARKER` guard closes, one variable over.
-   */
   ownTokens?: readonly string[];
 }
 
@@ -86,6 +88,42 @@ export interface AuthDetectResult {
 export function claudeConfigDir(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = env.CLAUDE_CONFIG_DIR?.trim();
   return explicit ? explicit : join(homeDir(env), ".claude");
+}
+
+interface RegisteredClaudeConfigDir {
+  dir: string;
+  source: "default" | "extra";
+}
+
+const MAX_EXTRA_CLAUDE_CONFIG_DIRS = 16;
+
+/**
+ * The default Claude home followed by the extra homes the operator listed in
+ * `claudeCode.extraConfigDirs`. Nothing is discovered on disk: an unregistered home never
+ * appears. A leading `~` expands against the same home `claudeConfigDir` uses; entries that are
+ * still relative after that are skipped, and duplicates (including the default) collapse.
+ */
+export function registeredClaudeConfigDirs(
+  config: Pick<OcxConfig, "claudeCode">,
+  env: NodeJS.ProcessEnv = process.env,
+): RegisteredClaudeConfigDir[] {
+  const homes: RegisteredClaudeConfigDir[] = [{ dir: resolve(claudeConfigDir(env)), source: "default" }];
+  const seen = new Set(homes.map(home => home.dir));
+  const extras = config.claudeCode?.extraConfigDirs;
+  if (!Array.isArray(extras)) return homes;
+  for (const entry of extras) {
+    if (homes.length > MAX_EXTRA_CLAUDE_CONFIG_DIRS) break;
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    const expanded = trimmed === "~" ? homeDir(env)
+      : /^~[\\/]/.test(trimmed) ? join(homeDir(env), trimmed.slice(2)) : trimmed;
+    if (!expanded || !isAbsolute(expanded)) continue;
+    const dir = resolve(expanded);
+    if (seen.has(dir)) continue;
+    seen.add(dir);
+    homes.push({ dir, source: "extra" });
+  }
+  return homes;
 }
 
 /**
@@ -182,12 +220,14 @@ export function detectClaudeAuth(deps: AuthDetectDeps): AuthDetectResult {
 }
 
 /**
- * Real IO. The keychain probe is METADATA ONLY: no `-g` and no `-w`, because those
- * flags print the password itself. We only need the exit code.
+ * Real IO. The Keychain source is the caller's pre-resolved {@link resolveClaudeKeychainPresence}
+ * result. A caller that did not resolve one gets `unknown` on macOS, which the resolver maps to
+ * subscription; it is never read as `absent`.
  */
 export function defaultAuthDetectDeps(
   env: NodeJS.ProcessEnv = process.env,
   ownTokens: readonly string[] = [],
+  keychainPresence: AuthPresence = process.platform === "darwin" ? "unknown" : "absent",
 ): AuthDetectDeps {
   const configDir = claudeConfigDir(env);
   return {
@@ -203,17 +243,7 @@ export function defaultAuthDetectDeps(
     credentialsFileExists() {
       return existsSync(join(configDir, ".credentials.json"));
     },
-    keychainProbe() {
-      if (process.platform !== "darwin") return "absent";
-      const result = spawnSync("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE], {
-        timeout: KEYCHAIN_TIMEOUT_MS,
-        stdio: ["ignore", "ignore", "ignore"],
-      });
-      if (result.error || result.signal !== null) return "unknown";
-      if (result.status === 0) return "present";
-      if (result.status === KEYCHAIN_ITEM_NOT_FOUND) return "absent";
-      return "unknown";
-    },
+    keychainProbe: () => keychainPresence,
     env: () => env,
     ownTokens,
   };

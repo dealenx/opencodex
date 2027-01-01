@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { Database } from "bun:sqlite";
 
@@ -8,13 +8,15 @@ import {
   openStableLockFile,
   type StableLockFile,
 } from "./native-main-lock-file";
+import { openWithSecretRepair } from "../lib/windows-secret-repair";
 import type { NativeProfileContext } from "./native-profile-store";
 import { NativeProfileError } from "./native-profile-types";
+import { invalidateRetainedNativeMainLogin } from "./native-main-credentials";
 
-export const NATIVE_MAIN_OWNER_RETRY_MS = 250;
+const NATIVE_MAIN_OWNER_RETRY_MS = 250;
 export const NATIVE_MAIN_OWNER_DB = ".opencodex-native-main.owner.sqlite";
 
-export type NativeMainOwnerUnavailableReason = "lock-unavailable" | "unsupported-filesystem";
+type NativeMainOwnerUnavailableReason = "lock-unavailable" | "unsupported-filesystem";
 
 export type NativeMainOwnerSnapshot =
   | { status: "acquiring"; homeId: string }
@@ -92,6 +94,8 @@ export function nativeMainOwnerFilesystemSupported(
 }
 
 function publish(entry: OwnerEntry, snapshot: NativeMainOwnerSnapshot): void {
+  // Losing the cross-process owner lock ends a retained native-main login (#7345).
+  if (entry.snapshot.status === "held" && snapshot.status !== "held") invalidateRetainedNativeMainLogin("ownership-loss");
   entry.snapshot = snapshot;
   for (const listener of entry.listeners) {
     try { listener({ ...snapshot }); } catch { /* an observer cannot forfeit process ownership */ }
@@ -143,7 +147,7 @@ async function prepareOwnerDatabase(entry: OwnerEntry): Promise<void> {
   let file: StableLockFile | undefined;
   let database: Database | undefined;
   try {
-    file = openStableLockFile(entry.lockPath, entry.options.platform);
+    file = await openWithSecretRepair(entry.lockPath, () => openStableLockFile(entry.lockPath, entry.options.platform));
     database = new Database(entry.lockPath, { create: true });
     // The resolved platform is threaded into the DEFAULT hardener for the same
     // reason the claim path does it: otherwise a test that forces `platform`
@@ -299,7 +303,33 @@ export function nativeMainOwnerSnapshot(context: NativeProfileContext): NativeMa
   return entry ? { ...entry.snapshot } : null;
 }
 
-export function assertNativeMainOwner(context: NativeProfileContext): void {
+/**
+ * Homes at or below `root` whose owner entry may still hold or reopen handles there.
+ *
+ * Conservative on purpose: besides a published database or side descriptor, an
+ * acquisition in flight (`drive`) holds its descriptor and database in locals until
+ * hardening returns, a pending retry timer will reopen them, and a detached entry is
+ * still closing. Removal code asks this before deleting a home. Windows refuses to
+ * delete a file SQLite holds open, so a removal that starts early fails with EBUSY
+ * only after its whole retry budget, without naming the owner.
+ */
+export function nativeMainOwnerHomesOpenAtOrBelow(root: string): string[] {
+  const fold = (path: string) => (process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path));
+  const base = fold(root);
+  const open: string[] = [];
+  const candidates = [
+    ...[...entries.values()].filter(entry => entry.database || entry.file || entry.drive || entry.timer),
+    ...detachedEntries,
+  ];
+  for (const entry of candidates) {
+    const suffix = relative(base, fold(entry.context.codexHome));
+    if (suffix === ".." || suffix.startsWith(`..${sep}`) || isAbsolute(suffix)) continue;
+    open.push(entry.context.codexHome);
+  }
+  return open;
+}
+
+function assertNativeMainOwner(context: NativeProfileContext): void {
   const entry = entries.get(context.homeId);
   if (entry?.snapshot.status === "held" && entry.database && !entry.closing) return;
   const unavailable = entry?.snapshot.status === "unavailable";

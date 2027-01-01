@@ -1,16 +1,10 @@
-/**
- * Local token auto-detection — reads an existing Grok CLI credential (~/.grok/auth.json).
- * Read-only: never writes to external credential stores.
- * Ported from jawcode packages/ai/src/utils/oauth/local-token-detect.ts (xAI portion).
- */
-import { execSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { claudeKeychainReader } from "./claude-keychain-read";
 import type { OAuthCredentials } from "./types";
 
 const XAI_AUTH_KEY_PREFIX = "https://auth.x.ai::";
-const CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials";
 
 export function detectGrokCliToken(): OAuthCredentials | null {
   const authPath = join(process.env.HOME ?? homedir(), ".grok", "auth.json");
@@ -33,8 +27,8 @@ export function detectGrokCliToken(): OAuthCredentials | null {
       refresh: refreshToken,
       access: accessToken,
       expires: expiresAt,
-      accountId: entry.user_id as string | undefined,
-      email: entry.email as string | undefined,
+      accountId: normalizedGrokIdentityField(entry.user_id),
+      email: normalizedGrokIdentityField(entry.email),
       source: "local-cli",
     };
   } catch {
@@ -42,14 +36,41 @@ export function detectGrokCliToken(): OAuthCredentials | null {
   }
 }
 
-export function hasComparableGrokIdentity(stored: OAuthCredentials, disk: OAuthCredentials): boolean {
-  return Boolean((stored.accountId && disk.accountId) || (stored.email && disk.email));
+function normalizedGrokIdentityField(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
 }
 
 export function isSameGrokIdentity(stored: OAuthCredentials, disk: OAuthCredentials): boolean {
-  if (stored.accountId && disk.accountId) return stored.accountId === disk.accountId;
-  if (stored.email && disk.email) return stored.email.toLowerCase() === disk.email.toLowerCase();
+  const storedAccountId = normalizedGrokIdentityField(stored.accountId);
+  const diskAccountId = normalizedGrokIdentityField(disk.accountId);
+  if (storedAccountId && diskAccountId) return storedAccountId === diskAccountId;
+  const storedEmail = normalizedGrokIdentityField(stored.email);
+  const diskEmail = normalizedGrokIdentityField(disk.email);
+  if (storedEmail && diskEmail) return storedEmail.toLowerCase() === diskEmail.toLowerCase();
   return false;
+}
+
+function grokIdentityLabel(credential: OAuthCredentials): string | undefined {
+  const accountId = normalizedGrokIdentityField(credential.accountId);
+  if (accountId) return accountId;
+  const email = normalizedGrokIdentityField(credential.email);
+  return email ? email.toLowerCase() : undefined;
+}
+
+/**
+ * A newer CLI file may replace the stored grant only when it proves the same user, or when
+ * neither side names a user and this is the active row. A named account must not absorb a
+ * file that names someone else or names nobody.
+ */
+export function mayAdoptGrokDiskCredential(
+  stored: OAuthCredentials,
+  disk: OAuthCredentials,
+  active: boolean,
+): boolean {
+  if (isSameGrokIdentity(stored, disk)) return true;
+  return active && grokIdentityLabel(stored) === undefined && grokIdentityLabel(disk) === undefined;
 }
 
 export function shouldAdoptGrokGeneration(
@@ -73,18 +94,6 @@ function claudeConfigDir(): string {
   return explicit ? explicit : join(homedir(), ".claude");
 }
 
-/** Read the Claude Code OAuth credential from the macOS Keychain (darwin only). */
-function readClaudeKeychain(): string | null {
-  if (process.platform !== "darwin") return null;
-  try {
-    return execSync(`security find-generic-password -s "${CLAUDE_KEYCHAIN_SERVICE}" -w`, {
-      encoding: "utf8", timeout: 5000, stdio: ["pipe", "pipe", "pipe"],
-    }).trim();
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Read the Claude Code credential file (`<config-dir>/.credentials.json`).
  * Claude Code writes this on Linux/Windows (and on macOS when the Keychain is
@@ -101,12 +110,27 @@ export function readClaudeCredentialsFile(): string | null {
   }
 }
 
-/** Keychain first on macOS, then the cross-platform credentials file. */
-function readClaudeSecureStorage(): string | null {
-  // An explicit config-dir override identifies a separate Claude installation/profile.
-  // Do not let the default macOS Keychain entry shadow that requested credential file.
-  if (process.env.CLAUDE_CONFIG_DIR?.trim()) return readClaudeCredentialsFile() ?? readClaudeKeychain();
-  return readClaudeKeychain() ?? readClaudeCredentialsFile();
+/**
+ * The Claude Code OAuth credential from the macOS Keychain (darwin only). There is no synchronous
+ * variant: a synchronous read cannot time out without killing `security`, which can crash
+ * `securityd` while an unlock prompt is pending (#8161). A timed-out child is left to exit on its
+ * own, concurrent reads share one child, and a timeout backs off before the next spawn
+ * (`claude-keychain-read.ts`).
+ */
+function readClaudeKeychainAsync(): Promise<string | null> {
+  return claudeKeychainReader.readAsync();
+}
+
+/**
+ * The Claude Code sign-in: Keychain first on macOS, then the cross-platform credentials file. An
+ * explicit `CLAUDE_CONFIG_DIR` names a separate Claude profile, so its credentials file wins and
+ * the default Keychain entry cannot shadow it.
+ */
+export async function detectClaudeCodeTokenAsync(): Promise<OAuthCredentials | null> {
+  const raw = process.env.CLAUDE_CONFIG_DIR?.trim()
+    ? readClaudeCredentialsFile() ?? await readClaudeKeychainAsync()
+    : await readClaudeKeychainAsync() ?? readClaudeCredentialsFile();
+  return raw ? parseClaudeOauthPayload(raw) : null;
 }
 
 export function parseClaudeOauthPayload(raw: string): OAuthCredentials | null {
@@ -123,8 +147,9 @@ export function parseClaudeOauthPayload(raw: string): OAuthCredentials | null {
   }
 }
 
-export function detectClaudeCodeToken(): OAuthCredentials | null {
-  const raw = readClaudeSecureStorage();
-  if (!raw) return null;
-  return parseClaudeOauthPayload(raw);
+/** Shared-token continuity for opaque Claude tokens; fully rotated pairs need authenticated account proof. */
+export function hasClaudeCredentialContinuity(stored: OAuthCredentials, disk: OAuthCredentials): boolean {
+  const sameToken = (left: string, right: string): boolean =>
+    typeof left === "string" && left.trim().length > 0 && left === right;
+  return sameToken(stored.refresh, disk.refresh) || sameToken(stored.access, disk.access);
 }

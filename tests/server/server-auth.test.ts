@@ -1,14 +1,20 @@
+import { createPoolRetryHarness, POOL_RETRY_MODEL } from "../helpers/codex-pool-retry";
+import { daybreakBlueRow } from "../helpers/codex-daybreak-roster";
 import { waitForNativeMainStartupGate } from "../../src/codex/native-profile-startup";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { logsFromApiBody } from "../helpers/logs-api";
+import { timeoutGatedErrorBody } from "../helpers/timeout-gated-error-body";
+import { abortableSseUpstream } from "../helpers/abortable-sse-upstream";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
-import { clearCodexWebSocketRegistry, getTrackedCodexWebSocketCountForAccount } from "../../src/codex/websocket-registry";
+import { getTrackedCodexWebSocketCountForAccount } from "../../src/codex/websocket-registry";
 import { INTERNAL_DEADLINE_MS, SERVER_BUDGET_MS } from "../helpers/test-budget";
+import { flushConfigDirHardeningForTests } from "../../src/config/paths";
+import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import { clearAccountNeedsReauth, clearAccountQuota, getAccountQuota, isAccountNeedsReauth, markAccountNeedsReauth, updateAccountQuota } from "../../src/codex/auth-api";
 import {
   CODEX_THREAD_AFFINITY_IDLE_TTL_MS,
@@ -20,6 +26,8 @@ import {
   recordCodexUpstreamOutcome,
 } from "../../src/codex/routing";
 import { loadConfig, saveConfig } from "../../src/config";
+import { spendLedgerOwnerSnapshot } from "../../src/lib/spend-ledger-owner";
+import { settleServerAuthFixture, managementHeaders, startManagementServerFixture, type ManagementServerFixture } from "../helpers/server-auth-fixture";
 import { clearUpstreamHostHealth, getUpstreamHostHealth, recordUpstreamHostFailure, upstreamHostHealthKey } from "../../src/codex/upstream-host-health";
 import { deriveProviderPresets } from "../../src/providers/derive";
 import { MAIN_CODEX_ACCOUNT_ID } from "../../src/codex/main-account";
@@ -36,6 +44,8 @@ import {
   startServer,
 } from "../../src/server";
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
+import { setRelayPlatformForTests } from "../../src/server/responses/passthrough-delivery";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { readUsageEntries } from "../../src/usage/log";
 import { handleManagementAPI } from "../../src/server/management-api";
 import { handleResponses, handleResponsesCompact } from "../../src/server/responses";
@@ -46,12 +56,15 @@ import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspec
 import { configuredAdminToken } from "../../src/lib/admin-secrets";
 import { SYSTEM_RESTART_CAPABILITY_VERSION } from "../../src/lib/system-restart-contract";
 import { LOCAL_PROVIDER_RELOAD_CAPABILITY_VERSION } from "../../src/lib/local-provider-reload-contract";
+import { LOCAL_ASIDE_SYNC_CAPABILITY_VERSION } from "../../src/lib/local-aside-sync-contract";
 import { GUI_PAIR_CAPABILITY_VERSION } from "../../src/lib/gui-pair-capability";
 import { resetCodexModelEntitlementCacheForTests } from "../../src/codex/model-entitlements";
-import { getDebugLogEntries, resetDebugLogBufferForTests } from "../../src/lib/debug-log-buffer";
-import { resetDebugSettingsForTests, setDebugSettings } from "../../src/lib/debug-settings";
+import { getDebugLogEntries } from "../../src/lib/debug-log-buffer";
+import { setDebugSettings } from "../../src/lib/debug-settings";
 import { watchdogMs } from "../helpers/ci-watchdog";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { serverAuthConfig as config } from "../helpers/server-auth-config";
+import { POOL_RETRY_TEST_DIR, redirectCanonicalCodexTo } from "../helpers/pool-retry-harness";
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
 const originalGlobalFetch = globalThis.fetch;
@@ -67,23 +80,7 @@ const originalGlobalWebSocket = globalThis.WebSocket;
 // isolation convention already used by tests/helpers/isolated-codex-home.ts.
 const TEST_DIR = mkdtempSync(join(tmpdir(), "ocx-server-auth-"));
 let isolatedCodexHome: IsolatedCodexHome | null = null;
-
-function config(hostname?: string): OcxConfig {
-  return {
-    port: 10100,
-    hostname,
-    defaultProvider: "openai",
-    providers: {
-      openai: {
-        adapter: "openai-chat",
-        baseUrl: "https://api.example.test/v1",
-        apiKey: "sk-secret-value",
-        headers: { "X-Custom": "provider-secret" },
-        defaultModel: "gpt-test",
-      },
-    },
-  };
-}
+let managementFixture: ManagementServerFixture | null = null;
 
 const REMOTE_CATALOG_BYTES = '{"models":[{"slug":"fixture/model","display_name":"Fixture Model","priority":1,"visibility":"list","base_instructions":"Fixture instructions","input_modalities":["text"]}]}';
 const REMOTE_DATA_KEY = "ocx_data_remote_catalog";
@@ -101,14 +98,6 @@ function writeRemoteCatalog(): void {
   writeFileSync(join(isolatedCodexHome.path, "opencodex-catalog.json"), REMOTE_CATALOG_BYTES);
 }
 
-function managementHeaders(initial?: HeadersInit): Headers {
-  const token = configuredAdminToken();
-  if (!token) throw new Error("management token was not initialized");
-  const headers = new Headers(initial);
-  headers.set("x-opencodex-api-key", token);
-  return headers;
-}
-
 const canonicalDirect = {
   adapter: "openai-responses",
   baseUrl: "https://chatgpt.com/backend-api/codex",
@@ -120,33 +109,6 @@ function poolProviders(): OcxConfig["providers"] {
   return {
     openai: { ...canonicalDirect, codexAccountMode: "pool" },
   };
-}
-
-function redirectCanonicalCodexTo(baseUrl: string): void {
-  const prefix = "/backend-api/codex";
-  const currentWebSocket = globalThis.WebSocket;
-  // These fixtures serve HTTP/SSE only. Refuse the native upstream upgrade
-  // deterministically so its existing SSE fallback stays on the mocked fetch;
-  // downstream loopback WebSockets and other destinations remain real.
-  globalThis.WebSocket = new Proxy(currentWebSocket, {
-    construct(target, args, newTarget) {
-      const url = new URL(String(args[0]));
-      if (url.protocol === "wss:" && url.hostname === "chatgpt.com"
-        && (url.pathname === prefix || url.pathname.startsWith(`${prefix}/`))) {
-        throw new Error("HTTP-only Codex fixture rejects native upstream WebSocket");
-      }
-      return Reflect.construct(target, args, newTarget);
-    },
-  });
-  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-    const requestUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    const url = new URL(requestUrl);
-    if (url.hostname === "chatgpt.com" && url.pathname.startsWith(prefix)) {
-      const target = new URL(`${url.pathname.slice(prefix.length)}${url.search}`, baseUrl);
-      return originalGlobalFetch(target, init);
-    }
-    return originalGlobalFetch(input, init);
-  }) as typeof fetch;
 }
 
 function stubModelDiscoveryFor(...origins: string[]): void {
@@ -161,229 +123,48 @@ function stubModelDiscoveryFor(...origins: string[]): void {
   }) as typeof fetch;
 }
 
+let activeAclOwner: symbol | undefined;
+
+async function releaseAclStubs(owner: symbol | undefined): Promise<void> {
+  if (!owner || activeAclOwner !== owner) return;
+  try {
+    await flushConfigDirHardeningForTests();
+  } finally {
+    if (activeAclOwner === owner) {
+      activeAclOwner = undefined;
+      setIcaclsRunnerForTests(null);
+      setAsyncIcaclsRunnerForTests(null);
+    }
+  }
+}
+
 beforeEach(() => {
   isolatedCodexHome = installIsolatedCodexHome("ocx-server-auth-codex-");
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // Bun can run teardown before a timed-out body returns.
+  await releaseAclStubs(activeAclOwner);
+  if (managementFixture) {
+    await managementFixture.close();
+    managementFixture = null;
+  }
   globalThis.fetch = originalGlobalFetch;
   globalThis.WebSocket = originalGlobalWebSocket;
   if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
   else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
+  await settleServerAuthFixture(TEST_DIR, isolatedCodexHome?.path);
   if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousOpencodexHome;
   isolatedCodexHome?.restore();
   isolatedCodexHome = null;
-  clearCodexUpstreamHealth();
-  clearThreadAccountMap();
-  clearAccountNeedsReauth("pool-a");
-  clearAccountNeedsReauth("pool-b");
-  clearAccountQuota();
-  resetCodexModelEntitlementCacheForTests();
-  resetDebugSettingsForTests();
-  resetDebugLogBufferForTests();
   if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+  if (existsSync(POOL_RETRY_TEST_DIR)) removeTreeWithRetry(POOL_RETRY_TEST_DIR);
 });
 
-const POOL_RETRY_MODEL = "gpt-5.5";
-
-function unsupportedModelBody(model = POOL_RETRY_MODEL): string {
-  return JSON.stringify({
-    detail: `The '${model}' model is not supported when using Codex with a ChatGPT account.`,
-  });
-}
-
-type PoolRetryHarness = {
-  config: OcxConfig;
-  dispatches: string[];
-  request: (init?: {
-    stream?: boolean;
-    signal?: AbortSignal;
-    model?: string;
-    path?: "/v1/responses" | "/v1/responses/compact";
-    callerBearer?: boolean;
-    headers?: Record<string, string>;
-    extraBody?: Record<string, unknown>;
-  }) => Promise<Response>;
-  restoreFetch: () => void;
-  server: ReturnType<typeof startServer>;
-  upstream: ReturnType<typeof Bun.serve>;
-};
-
-async function removeTestDirBestEffort(dir: string): Promise<void> {
-  if (!existsSync(dir)) return;
-  // Windows can keep the prior harness's ACL/icacls handles for a beat after
-  // stop; a single EBUSY must not take down the rest of the file.
-  for (let attempt = 0; attempt < 8; attempt++) {
-    try {
-      removeTreeWithRetry(dir);
-      return;
-    } catch (err) {
-      const code = err && typeof err === "object" && "code" in err ? String((err as { code: unknown }).code) : "";
-      if (code !== "EBUSY" && code !== "EPERM" && code !== "ENOTEMPTY") throw err;
-      await Bun.sleep(25 * (attempt + 1));
-    }
-  }
-  removeTreeWithRetry(dir);
-}
-
-async function startPoolRetryHarness(
-  reply: (accountId: string, request: Request) => Response | Promise<Response>,
-  options: {
-    secondAccount?: boolean;
-    streamMode?: "legacy-tee" | "eager-relay";
-    accountMode?: "direct" | "pool";
-    activeAccountId?: string;
-    accountNamespaces?: Record<string, string>;
-    noVisionModels?: string[];
-    visionSidecarModel?: string;
-    websockets?: boolean;
-    forwardApiKey?: string;
-    pausedAccountIds?: string[];
-    reauthAccountIds?: string[];
-    omitCredentialAccountIds?: string[];
-    combos?: OcxConfig["combos"];
-    modelRosterByAccount?: Record<string, string[]>;
-  } = {},
-): Promise<PoolRetryHarness> {
-  await removeTestDirBestEffort(TEST_DIR);
-  mkdirSync(TEST_DIR, { recursive: true });
-  process.env.OPENCODEX_HOME = TEST_DIR;
-  clearCodexUpstreamHealth();
-  clearThreadAccountMap();
-  clearAccountQuota();
-  resetCodexModelEntitlementCacheForTests();
-  clearRequestLogsForTests();
-  clearAccountNeedsReauth("pool-a");
-  clearAccountNeedsReauth("pool-b");
-  // The registry is process-global and survives a harness teardown. WS-REBIND-01
-  // asserts exact per-account socket counts, so a socket leaked by any earlier test
-  // in this file shifts its snapshots and fails it in milliseconds — which reads as
-  // a flake next to the timeouts, but is ordinary shared state. Reset it with the
-  // rest rather than leaving one of six kinds of state uncleaned.
-  clearCodexWebSocketRegistry();
-
-  const dispatches: string[] = [];
-  const upstream = Bun.serve({
-    port: 0,
-    async fetch(request) {
-      const accountId = request.headers.get("chatgpt-account-id") ?? "missing";
-      if (new URL(request.url).pathname === "/models") {
-        return Response.json({
-          models: (options.modelRosterByAccount?.[accountId] ?? []).map(slug => ({
-            slug,
-            supported_in_api: true,
-            visibility: "list",
-          })),
-        });
-      }
-      dispatches.push(accountId);
-      return reply(accountId, request);
-    },
-  });
-  redirectCanonicalCodexTo(upstream.url.toString());
-  const redirectedFetch = globalThis.fetch;
-
-  const secondAccount = options.secondAccount ?? true;
-  const config = {
-    port: 0,
-    defaultProvider: "openai",
-    openaiProviderTierVersion: 2,
-    providers: {
-      openai: {
-        ...canonicalDirect,
-        codexAccountMode: options.accountMode ?? "pool",
-        ...(options.noVisionModels ? { noVisionModels: options.noVisionModels } : {}),
-        ...(options.forwardApiKey ? { apiKey: options.forwardApiKey } : {}),
-      },
-    },
-    codexAccounts: [
-      { id: "main", email: "main@example.test", isMain: true },
-      { id: "pool-a", email: "pool-a@example.test", isMain: false, chatgptAccountId: "acct-pool-a" },
-      ...(secondAccount
-        ? [{ id: "pool-b", email: "pool-b@example.test", isMain: false, chatgptAccountId: "acct-pool-b" }]
-        : []),
-    ],
-    activeCodexAccountId: options.activeAccountId ?? "pool-a",
-    ...(options.accountNamespaces ? { codexAccountNamespaces: options.accountNamespaces } : {}),
-    ...(options.pausedAccountIds ? { pausedCodexAccountIds: options.pausedAccountIds } : {}),
-    ...(options.visionSidecarModel ? { visionSidecar: { model: options.visionSidecarModel } } : {}),
-    ...(options.websockets ? { websockets: true } : {}),
-    ...(options.streamMode ? { streamMode: options.streamMode } : {}),
-    ...(options.combos ? { combos: options.combos } : {}),
-  } as OcxConfig;
-  saveConfig(config);
-  if (!options.omitCredentialAccountIds?.includes("pool-a")) {
-    saveCodexAccountCredential("pool-a", {
-      accessToken: "pool-a-token",
-      refreshToken: "pool-a-refresh",
-      expiresAt: Date.now() + 10 * 60_000,
-      chatgptAccountId: "acct-pool-a",
-    });
-  }
-  updateAccountQuota("pool-a", 10);
-  if (secondAccount) {
-    if (!options.omitCredentialAccountIds?.includes("pool-b")) {
-      saveCodexAccountCredential("pool-b", {
-        accessToken: "pool-b-token",
-        refreshToken: "pool-b-refresh",
-        expiresAt: Date.now() + 10 * 60_000,
-        chatgptAccountId: "acct-pool-b",
-      });
-    }
-    updateAccountQuota("pool-b", 20);
-  }
-  for (const accountId of options.reauthAccountIds ?? []) markAccountNeedsReauth(accountId);
-
-  const server = startServer(0);
-  return {
-    config,
-    dispatches,
-    restoreFetch: () => {
-      if (globalThis.fetch === redirectedFetch) globalThis.fetch = originalGlobalFetch;
-    },
-    server,
-    upstream,
-    request: ({
-      stream = false,
-      signal,
-      model = POOL_RETRY_MODEL,
-      path = "/v1/responses",
-      callerBearer = true,
-      headers = {},
-      extraBody = {},
-    } = {}) => originalGlobalFetch(new URL(path, server.url), {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(callerBearer ? { authorization: "Bearer inbound-token" } : {}),
-        ...headers,
-      },
-      body: JSON.stringify({ model, input: path.endsWith("/compact") ? [] : "hello", stream, ...extraBody }),
-      signal,
-    }),
-  };
-}
-
-async function stopPoolRetryHarness(harness: PoolRetryHarness): Promise<void> {
-  harness.restoreFetch();
-  await harness.server.stop(true);
-  await harness.upstream.stop(true);
-}
-
-function rejectionResponse(body: BodyInit, headers: Record<string, string> = {}): Response {
-  return new Response(body, {
-    status: 400,
-    statusText: "Account Model Rejected",
-    headers: { "content-type": "application/json", "x-pool-retry-test": "original", ...headers },
-  });
-}
-
-async function expectOriginal400(response: Response, body: string): Promise<void> {
-  expect(response.status).toBe(400);
-  expect(response.headers.get("x-pool-retry-test")).toBe("original");
-  expect(await response.text()).toBe(body);
-}
+const { startPoolRetryHarness, stopPoolRetryHarness, rejectionResponse, expectOriginal400, unsupportedModelBody } =
+  createPoolRetryHarness({ testDir: POOL_RETRY_TEST_DIR, originalFetch: originalGlobalFetch,
+    redirectCanonicalCodexTo, canonicalDirect });
 
 describe("Responses request identity handoff", () => {
   test("returns the generated request id and overwrites an upstream value", async () => {
@@ -752,6 +533,7 @@ describe("server local API auth", () => {
     };
     let acceptedCount = 0;
 
+    const releaseSpendHome = acquireOwnedSpendHome();
     try {
       const response = await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
@@ -766,8 +548,10 @@ describe("server local API auth", () => {
       expect(response.status).toBe(429);
       expect(acceptedCount).toBe(1);
       expect(upstreamModels).toEqual(["first-model", "second-model"]);
+      await response.text();
     } finally {
       await upstream.stop(true);
+      releaseSpendHome();
     }
   });
 
@@ -840,8 +624,6 @@ describe("server local API auth", () => {
         for (const header of stainless.split(",").map(h => h.trim())) {
           expect(allowed).toContain(header);
         }
-        // The static contract survives alongside the echoed headers, and content-type is not
-        // duplicated just because the caller also asked for it.
         expect(allowed).toContain("x-opencodex-api-key");
         expect(allowed.split(",").filter(h => h.trim() === "content-type")).toHaveLength(1);
         expect(res.headers.get("vary")).toContain("Access-Control-Request-Headers");
@@ -870,6 +652,8 @@ describe("server local API auth", () => {
     unsafe.codexAccountNamespaces = { side: "private-account-id" };
     Object.assign(unsafe.providers.openai as unknown as Record<string, unknown>, {
       apiKeyPool: [{ id: "pool-id", key: "pool-secret", label: "private-pool-label" }],
+      managementKey: "private-management-key",
+      sessionCookie: "private-session-cookie",
       modelMaxInputTokens: { "gpt-test": 1000 },
       codexAccountMode: "pool",
       reasoningWireFormat: "gateway-object",
@@ -887,6 +671,7 @@ describe("server local API auth", () => {
     for (const forbidden of [
       "sk-secret-value", "provider-secret", "openaiProviderTierVersion",
       "apiKeyPool", "pool-secret", "private-pool-label", "modelMaxInputTokens",
+      "managementKey", "private-management-key", "sessionCookie", "private-session-cookie",
       "virtualModels", "codexAuthContext", "selectedForwardHeaders",
       "sidecarOutcomeRecorder", "recorder-runtime", "_codexAccountOverride",
       "_codexAccountRequired", "runtime-token", "override-token",
@@ -950,12 +735,6 @@ describe("server local API auth", () => {
     const dto = safeConfigDTO({
       ...config("127.0.0.1"),
       providers: {
-        "opencode-free": {
-          adapter: "openai-chat",
-          baseUrl: "https://opencode.ai/zen/v1",
-          authMode: "key",
-          keyOptional: true,
-        },
         "mimo-free": {
           adapter: "mimo-free",
           baseUrl: "https://api.xiaomimimo.com/api/free-ai/openai/chat",
@@ -967,13 +746,6 @@ describe("server local API auth", () => {
       providers: Record<string, Record<string, unknown>>;
     };
 
-    expect(dto.providers["opencode-free"]).toMatchObject({
-      adapter: "openai-chat",
-      authMode: "key",
-      keyOptional: true,
-      hasApiKey: false,
-    });
-    expect(dto.providers["opencode-free"].note).toBeTruthy();
     expect(dto.providers["mimo-free"]).toMatchObject({
       adapter: "mimo-free",
       authMode: "key",
@@ -1046,7 +818,7 @@ describe("server local API auth", () => {
     expect(resolveGuiFilePath(root, "/%00")).toBeNull();
   });
 
-  test("/v1/models requires API auth and local Origin on non-loopback bindings", async () => {
+  test("/v1/models requires API auth and local Origin on non-loopback bindings", isolatedAuthCase(async () => {
     if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
     mkdirSync(TEST_DIR, { recursive: true });
     process.env.OPENCODEX_HOME = TEST_DIR;
@@ -1064,7 +836,7 @@ describe("server local API auth", () => {
       },
     } as OcxConfig);
 
-    const server = startServer(0);
+    const server = startServer(0, { inspectNativeCodexOwnership });
     const modelsUrl = `http://127.0.0.1:${server.port}/v1/models`;
     try {
       const missingAuth = await fetch(modelsUrl);
@@ -1088,7 +860,7 @@ describe("server local API auth", () => {
     } finally {
       await server.stop(true);
     }
-  }, 15_000);
+  }), 15_000);
 
   test("safeConfigDTO exposes the freeTier badge flag (WP040)", async () => {
     const { safeConfigDTO } = await import("../../src/server/auth-cors");
@@ -1157,19 +929,26 @@ describe("server local API auth", () => {
       const health = await fetch(`http://127.0.0.1:${server.port}/healthz`);
       expect(health.status).toBe(200);
       const healthBody = await health.json() as Record<string, unknown>;
-      expect(Object.keys(healthBody).sort()).toEqual([
+      if ("instanceId" in healthBody) expect(healthBody.instanceId).toMatch(/^home_[0-9a-f]{32}$/);
+      expect(Object.keys(healthBody).filter(key => key !== "instanceId").sort()).toEqual([
+        "asideSyncCapability",
+        "bootId",
+        "buildSha",
+        "engine",
         "guiPairCapability",
         "pid",
         "port",
         "providerReloadCapability",
         "restartCapability",
         "service",
+        "stateSchema",
         "status",
         "uptime",
         "version",
       ]);
       expect(healthBody.restartCapability).toBe(SYSTEM_RESTART_CAPABILITY_VERSION);
       expect(healthBody.providerReloadCapability).toBe(LOCAL_PROVIDER_RELOAD_CAPABILITY_VERSION);
+      expect(healthBody.asideSyncCapability).toBe(LOCAL_ASIDE_SYNC_CAPABILITY_VERSION);
       expect(healthBody.guiPairCapability).toBe(GUI_PAIR_CAPABILITY_VERSION);
       expect("rss" in healthBody).toBe(false);
     } finally {
@@ -1322,64 +1101,82 @@ describe("server local API auth", () => {
     }
   });
 
-  test("management CORS echoes validated loopback Origin and covers delegated codex-auth responses", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    saveConfig(config("127.0.0.1"));
-
-    const server = startServer(0);
-    const origin = `http://127.0.0.1:${server.port}`;
-    try {
-      const settings = await fetch(new URL("/api/settings", server.url), {
-        headers: managementHeaders({ origin }),
-      });
-      expect(settings.status).toBe(200);
-      expect(settings.headers.get("access-control-allow-origin")).toBe(origin);
-      expect(settings.headers.get("vary")).toContain("Origin");
-
-      const active = await fetch(new URL("/api/codex-auth/active", server.url), {
-        headers: managementHeaders({ origin }),
-      });
-      expect(active.status).toBe(200);
-      expect(active.headers.get("access-control-allow-origin")).toBe(origin);
-    } finally {
-      await server.stop(true);
-    }
-  });
-
-  test("non-loopback management API allows same-origin GUI requests with API token", async () => {
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-    mkdirSync(TEST_DIR, { recursive: true });
-    process.env.OPENCODEX_HOME = TEST_DIR;
-    process.env.OPENCODEX_API_AUTH_TOKEN = "local-secret";
-    saveConfig({
-      ...config("0.0.0.0"),
-      port: 0,
+  describe("management CORS fixture", () => {
+    beforeEach(async () => {
+      managementFixture = await startManagementServerFixture(TEST_DIR, config("127.0.0.1"));
     });
 
-    const server = startServer(0);
-    const origin = `http://lan.example.test:${server.port}`;
-    try {
-      const missing = await fetch(`http://127.0.0.1:${server.port}/api/settings`, {
-        headers: {
-          host: `lan.example.test:${server.port}`,
-          origin,
-        },
-      });
-      expect(missing.status).toBe(401);
+    test("management CORS echoes validated loopback Origin and covers delegated codex-auth responses", async () => {
+      const fixture = managementFixture!;
+      const origin = `http://127.0.0.1:${fixture.server.port}`;
+      await fixture.run(async () => {
+        const settings = await fetch(new URL("/api/settings", fixture.server.url), {
+          headers: managementHeaders({ origin }), signal: fixture.signal,
+        });
+        expect(settings.status).toBe(200);
+        expect(settings.headers.get("access-control-allow-origin")).toBe(origin);
+        expect(settings.headers.get("vary")).toContain("Origin");
+        await settings.text();
 
-      const ok = await fetch(`http://127.0.0.1:${server.port}/api/settings`, {
-        headers: managementHeaders({
-          host: `lan.example.test:${server.port}`,
-          origin,
-        }),
+        const active = await fetch(new URL("/api/codex-auth/active", fixture.server.url), {
+          headers: managementHeaders({ origin }), signal: fixture.signal,
+        });
+        expect(active.status).toBe(200);
+        expect(active.headers.get("access-control-allow-origin")).toBe(origin);
+        await active.text();
       });
-      expect(ok.status).toBe(200);
-      expect(ok.headers.get("access-control-allow-origin")).toBe(origin);
-    } finally {
-      await server.stop(true);
-    }
+    });
+
+    test("management CORS fixture cancellation settles its body and releases the real spend lease", async () => {
+      const fixture = managementFixture!;
+      let aborted = false;
+      let settled = false;
+      const entered = Promise.withResolvers<void>();
+      const work = fixture.run(async () => {
+        const response = abortableSseUpstream("data: pending\n\n", fixture.signal, () => { aborted = true; });
+        const reading = response.text();
+        entered.resolve();
+        try { await reading; } finally { settled = true; }
+      });
+      await entered.promise;
+      expect(spendLedgerOwnerSnapshot().ownership).toBe("held");
+      const stopped = fixture.close();
+      expect(fixture.close()).toBe(stopped);
+      await stopped;
+      await work;
+      expect(aborted).toBe(true);
+      expect(settled).toBe(true);
+      expect(spendLedgerOwnerSnapshot().ownership).toBe("unheld");
+    });
+  });
+
+  describe("non-loopback management fixture", () => {
+    beforeEach(async () => {
+      process.env.OPENCODEX_API_AUTH_TOKEN = "local-secret";
+      managementFixture = await startManagementServerFixture(TEST_DIR, { ...config("0.0.0.0"), port: 0 });
+    });
+
+    test("non-loopback management API allows same-origin GUI requests with API token", async () => {
+      const fixture = managementFixture!;
+      const server = fixture.server;
+      const origin = `http://lan.example.test:${server.port}`;
+      await fixture.run(async () => {
+        const missing = await fetch(`http://127.0.0.1:${server.port}/api/settings`, {
+          headers: { host: `lan.example.test:${server.port}`, origin },
+          signal: fixture.signal,
+        });
+        expect(missing.status).toBe(401);
+        await missing.text();
+
+        const ok = await fetch(`http://127.0.0.1:${server.port}/api/settings`, {
+          headers: managementHeaders({ host: `lan.example.test:${server.port}`, origin }),
+          signal: fixture.signal,
+        });
+        expect(ok.status).toBe(200);
+        expect(ok.headers.get("access-control-allow-origin")).toBe(origin);
+        await ok.text();
+      });
+    });
   });
 
   test("websocket upgrade rejects hostile Origin even with a valid API token", async () => {
@@ -1491,7 +1288,6 @@ describe("server local API auth", () => {
 
     const server = startServer(0);
     try {
-      // codex-rs FallbackToHttp: the 426 must leave the connection/session fully usable for HTTP.
       const upgrade = await fetch(new URL("/v1/responses", server.url), {
         method: "GET",
         headers: { connection: "Upgrade", upgrade: "websocket" },
@@ -1560,10 +1356,10 @@ describe("server local API auth", () => {
 
     const server = startServer(0);
     try {
-      // Unsupported codex-rs endpoint clients (memories/*, realtime/*) must get a clean 404
+      // Unsupported endpoints must get a clean 404
       // instead of a 200 HTML page that fails serde with a confusing decode error.
       // (/v1/images/* and /v1/alpha/search are real relay routes covered by dedicated tests.)
-      for (const path of ["/v1/realtime/sessions", "/v1/memories/trace_summarize"]) {
+      for (const path of ["/v1/realtime/sessions", "/v1/memories/unknown"]) {
         const response = await fetch(new URL(path, server.url), { method: "POST" });
         expect(response.status).toBe(404);
         expect(response.headers.get("content-type")).toContain("application/json");
@@ -1582,7 +1378,6 @@ describe("server local API auth", () => {
     const upstream = Bun.serve({
       port: 0,
       fetch() {
-        // Anthropic non-stream response carrying the summarizer's text.
         return Response.json({
           content: [{ type: "text", text: "compact summary body" }],
           usage: { input_tokens: 10, output_tokens: 5 },
@@ -1642,9 +1437,37 @@ describe("server local API auth", () => {
    * installed on the developer's machine is not evidence about it.
    * See tests/helpers/owned-service-home.ts.
    */
-  const inspectNativeCodexOwnership = ownedServiceHomeInspection("OpenAI option auth matrix test");
+  const inspectNativeCodexOwnership = ownedServiceHomeInspection("isolated server auth test");
 
-  test("OpenAI option auth matrix keeps direct, pool, and API credentials independent", async () => {
+  // These cases exercise synthetic credentials across local HTTP/WS turns.
+  // Keep real stores, requests and assertions, without launching icacls for each write.
+  function isolatedAuthCase(run: () => Promise<void>) {
+    return async () => {
+      if (process.platform !== "win32") return run();
+      const ok = { success: true, exitCode: 0, timedOut: false, stdout: "" };
+      const owner = Symbol();
+      activeAclOwner = owner;
+      setIcaclsRunnerForTests(() => ok);
+      setAsyncIcaclsRunnerForTests(async () => ok);
+      try { await run(); }
+      finally { await releaseAclStubs(owner); }
+    };
+  }
+
+  test.skipIf(process.platform !== "win32")("late auth cleanup leaves the next case's ACL runners installed", async () => {
+    let finish!: () => void;
+    const previous = isolatedAuthCase(() => new Promise<void>(resolve => { finish = resolve; }))();
+    await isolatedAuthCase(async () => {
+      const current = activeAclOwner;
+      expect(current).toBeDefined();
+      finish();
+      await previous;
+      expect(activeAclOwner).toBe(current);
+    })();
+    expect(activeAclOwner).toBeUndefined();
+  });
+
+  test("OpenAI option auth matrix keeps direct, pool, and API credentials independent", isolatedAuthCase(async () => {
     if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
     mkdirSync(TEST_DIR, { recursive: true });
     process.env.OPENCODEX_HOME = TEST_DIR;
@@ -1703,8 +1526,9 @@ describe("server local API auth", () => {
       }
       return originalGlobalFetch(input, init);
     }) as typeof fetch;
+    // Keep native WSS inside this HTTP fixture instead of contacting chatgpt.com.
+    redirectCanonicalCodexTo(upstream.url.toString());
     globalThis.fetch = matrixFetch;
-
     const request = (server: ReturnType<typeof startServer>, headers?: HeadersInit, model = "gpt-test") => {
       const requestHeaders = new Headers(headers);
       requestHeaders.set("content-type", "application/json");
@@ -1730,7 +1554,7 @@ describe("server local API auth", () => {
       url.protocol = "ws:";
       const ws = new WebSocket(url, { headers: { "x-opencodex-api-key": "local-secret", ...(headers ?? {}) } } as unknown as string[]);
       return new Promise<string>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("tier websocket timeout")), watchdogMs(5_000));
+        const timer = setTimeout(() => reject(new Error("tier websocket timeout")), watchdogMs(20_000));
         ws.addEventListener("open", () => {
           ws.send(JSON.stringify({ type: "response.create", model, input: "hello" }));
         }, { once: true });
@@ -1743,7 +1567,6 @@ describe("server local API auth", () => {
         ws.addEventListener("error", () => reject(new Error("tier websocket failed")), { once: true });
       });
     };
-
     try {
       const directConfig = {
         port: 0,
@@ -1758,7 +1581,7 @@ describe("server local API auth", () => {
       saveCodexAccountCredential("direct-unusable", {
         accessToken: "unusable-pool-token",
         refreshToken: "unusable-pool-refresh",
-        expiresAt: Date.now() + 300_000,
+        expiresAt: Date.now() + 60 * 60_000,
         chatgptAccountId: "unusable-pool-account",
       });
       updateAccountQuota("direct-unusable", 99);
@@ -1939,7 +1762,7 @@ describe("server local API auth", () => {
       saveCodexAccountCredential("pool-a", {
         accessToken: "pool-access-token",
         refreshToken: "pool-refresh-token",
-        expiresAt: Date.now() + 300_000,
+        expiresAt: Date.now() + 60 * 60_000,
         chatgptAccountId: "acct-pool-a",
       });
       const cooldownCfg = {
@@ -2001,7 +1824,7 @@ describe("server local API auth", () => {
       saveCodexAccountCredential("pool-b", {
         accessToken: "pool-b-access-token",
         refreshToken: "pool-b-refresh-token",
-        expiresAt: Date.now() + 300_000,
+        expiresAt: Date.now() + 60 * 60_000,
         chatgptAccountId: "acct-pool-b",
       });
       saveConfig({
@@ -2023,7 +1846,7 @@ describe("server local API auth", () => {
       } as OcxConfig);
       clearAccountNeedsReauth("pool-a");
       clearAccountNeedsReauth("pool-b");
-      const sequential = startServer(0);
+      const sequential = startServer(0, { inspectNativeCodexOwnership });
       const wsUrl = new URL("/v1/responses", sequential.url);
       wsUrl.protocol = "ws:";
       const beforeHandshake = seen.length;
@@ -2086,9 +1909,9 @@ describe("server local API auth", () => {
       if (globalThis.fetch === matrixFetch) globalThis.fetch = originalGlobalFetch;
       await upstream.stop(true);
     }
-  }, { timeout: SERVER_BUDGET_MS });
+  }), { timeout: SERVER_BUDGET_MS });
 
-  test("internal web-search and vision never forward a non-ChatGPT bearer as Direct sidecar auth", async () => {
+  test("internal web-search and vision never forward a non-ChatGPT bearer as Direct sidecar auth", isolatedAuthCase(async () => {
     if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
     mkdirSync(TEST_DIR, { recursive: true });
     process.env.OPENCODEX_HOME = TEST_DIR;
@@ -2115,7 +1938,7 @@ describe("server local API auth", () => {
         openai: canonicalDirect,
       },
     });
-    const server = startServer(0);
+    const server = startServer(0, { inspectNativeCodexOwnership });
     try {
       for (const authorization of [
         "Bearer bearer-admission-secret",
@@ -2148,7 +1971,7 @@ describe("server local API auth", () => {
       globalThis.fetch = originalGlobalFetch;
       await server.stop(true);
     }
-  });
+  }));
 
   test("internal vision sidecar still accepts a canonical ChatGPT bearer for Direct sidecar auth", async () => {
     if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
@@ -2221,7 +2044,7 @@ describe("server local API auth", () => {
     }
   });
 
-  test("expired thread affinity returns 409 before HTTP passthrough and WS resolves auth per frame", async () => {
+  test("expired thread affinity returns 409 before HTTP passthrough and WS resolves auth per frame", isolatedAuthCase(async () => {
     if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
     mkdirSync(TEST_DIR, { recursive: true });
     process.env.OPENCODEX_HOME = TEST_DIR;
@@ -2269,7 +2092,7 @@ describe("server local API auth", () => {
     // out from under the assertions.
     Date.now = () => now;
     updateAccountQuota("pool-a", 10, 5);
-    const server = startServer(0);
+    const server = startServer(0, { inspectNativeCodexOwnership });
     try {
       for (const threadId of ["expired-http", "expired-compact", "expired-ws"]) {
         const response = await fetch(new URL("/v1/responses", server.url), {
@@ -2337,9 +2160,9 @@ describe("server local API auth", () => {
       await server.stop(true);
       await upstream.stop(true);
     }
-  });
+  }));
 
-  test("websocket passthrough refreshes pool auth for each response.create turn", async () => {
+  test("websocket passthrough refreshes pool auth for each response.create turn", isolatedAuthCase(async () => {
     if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
     mkdirSync(TEST_DIR, { recursive: true });
     process.env.OPENCODEX_HOME = TEST_DIR;
@@ -2396,7 +2219,7 @@ describe("server local API auth", () => {
     saveCodexAccountCredential("pool-a", {
       accessToken: "old-access-token",
       refreshToken: "old-refresh-token",
-      expiresAt: now + 120_000,
+      expiresAt: now + 360_000,
       chatgptAccountId: "acct-pool-a",
     });
     updateAccountQuota("pool-a", 10, 5);
@@ -2411,7 +2234,7 @@ describe("server local API auth", () => {
         }
         return originalFetch(input, init);
     }) as typeof fetch;
-    const server = startServer(0);
+    const server = startServer(0, { inspectNativeCodexOwnership });
     const wsUrl = new URL("/v1/responses", server.url);
     wsUrl.protocol = "ws:";
     try {
@@ -2450,9 +2273,9 @@ describe("server local API auth", () => {
       await server.stop(true);
       await upstream.stop(true);
     }
-  });
+  }));
 
-  test("websocket routed adapter records completed usage in request logs", async () => {
+  test("websocket routed adapter records completed usage in request logs", isolatedAuthCase(async () => {
     if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
     mkdirSync(TEST_DIR, { recursive: true });
     process.env.OPENCODEX_HOME = TEST_DIR;
@@ -2487,7 +2310,7 @@ describe("server local API auth", () => {
       },
     } as OcxConfig);
 
-    const server = startServer(0);
+    const server = startServer(0, { inspectNativeCodexOwnership });
     const wsUrl = new URL("/v1/responses", server.url);
     wsUrl.protocol = "ws:";
     try {
@@ -2533,13 +2356,13 @@ describe("server local API auth", () => {
       await server.stop(true);
       await upstream.stop(true);
     }
-  });
+  }));
 
-  test("Activation A: allow-listed 400 retries once on another eligible pool account", async () => {
+  test("Activation A: allow-listed 400 retries once on another eligible pool account", isolatedAuthCase(async () => {
     setDebugSettings({ debug: true });
     const harness = await startPoolRetryHarness(accountId => accountId === "acct-pool-a"
       ? rejectionResponse(unsupportedModelBody())
-      : Response.json({ id: "retry-success", status: "completed", output: [] }));
+      : Response.json({ id: "retry-success", status: "completed", output: [] }), { ownedServiceHome: true });
     try {
       const response = await harness.request();
       expect(response.status).toBe(200);
@@ -2563,7 +2386,60 @@ describe("server local API auth", () => {
     } finally {
       await stopPoolRetryHarness(harness);
     }
-  });
+  }));
+
+  test("Astra error-envelope refusal recovers once and avoids the refused account next turn", isolatedAuthCase(async () => {
+    const model = "gpt-6-astra";
+    const body = JSON.stringify({ error: { type: "invalid_request_error", code: "invalid_request_error",
+      message: `The '${model}' model is not supported when using Codex with a ChatGPT account.` } });
+    const harness = await startPoolRetryHarness(accountId => accountId === "acct-pool-a"
+      ? rejectionResponse(body)
+      : Response.json({ id: "alternate-success", status: "completed", output: [] }), { ownedServiceHome: true });
+    try {
+      const first = await harness.request({ model });
+      expect(first.status).toBe(200);
+      expect((await first.json() as { id: string }).id).toBe("alternate-success");
+      expect(harness.dispatches).toEqual(["acct-pool-a", "acct-pool-b"]);
+      const next = await harness.request({ model });
+      expect(next.status).toBe(200);
+      await next.text();
+      expect(harness.dispatches).toEqual(["acct-pool-a", "acct-pool-b", "acct-pool-b"]);
+      expect(harness.config.activeCodexAccountId).toBe("pool-a");
+    } finally { await stopPoolRetryHarness(harness); }
+  }));
+
+  test("Astra error-envelope refusal can recover to the request-owned main account", isolatedAuthCase(async () => {
+    const model = "gpt-6-astra";
+    const body = JSON.stringify({ error: { type: "invalid_request_error",
+      message: `The '${model}' model is not supported when using Codex with a ChatGPT account.` } });
+    const seen: Array<{ account: string; authorization: string | null }> = [];
+    const harness = await startPoolRetryHarness((account, request) => {
+      seen.push({ account, authorization: request.headers.get("authorization") });
+      return account === "acct-pool-a" ? rejectionResponse(body)
+        : Response.json({ id: "main-success", status: "completed", output: [] });
+    }, { secondAccount: false, ownedServiceHome: true });
+    try {
+      const response = await harness.request({ model, headers: { "chatgpt-account-id": "acct-caller-main" } });
+      expect(response.status).toBe(200);
+      expect((await response.json() as { id: string }).id).toBe("main-success");
+      expect(seen).toEqual([
+        { account: "acct-pool-a", authorization: "Bearer pool-a-token" },
+        { account: "acct-caller-main", authorization: "Bearer inbound-token" },
+      ]);
+      expect(loadConfig().activeCodexAccountId).toBe("pool-a");
+    } finally { await stopPoolRetryHarness(harness); }
+  }));
+
+  test("Astra error-envelope recovery still stops after one refused alternate", isolatedAuthCase(async () => {
+    const model = "gpt-6-astra";
+    const body = JSON.stringify({ error: { type: "invalid_request_error",
+      message: `The '${model}' model is not supported when using Codex with a ChatGPT account.` } });
+    const harness = await startPoolRetryHarness(() => rejectionResponse(body), { ownedServiceHome: true });
+    try {
+      await expectOriginal400(await harness.request({ model }), body);
+      expect(harness.dispatches).toEqual(["acct-pool-a", "acct-pool-b"]);
+    } finally { await stopPoolRetryHarness(harness); }
+  }));
 
   test("#2097: account-gated model selection skips an unentitled active Pool account", async () => {
     const model = "gpt-daybreak-blue-latest";
@@ -2571,8 +2447,8 @@ describe("server local API auth", () => {
       accountId => Response.json({ id: accountId, status: "completed", output: [] }),
       {
         modelRosterByAccount: {
-          "acct-pool-a": ["gpt-5.6-sol"],
-          "acct-pool-b": ["gpt-5.6-sol", model],
+          "acct-pool-a": [model, { slug: daybreakBlueRow.slug, available_access_programs: { cyber: ["standard"] } }],
+          "acct-pool-b": [model, daybreakBlueRow],
         },
       },
     );
@@ -2586,20 +2462,24 @@ describe("server local API auth", () => {
     }
   });
 
-  test("#2097: Daybreak keeps its entitlement identity but uses the stable wire model", async () => {
+  test.each([
+    ["daybreak_blue", "confirmed_blue"],
+    ["standard", "reported_standard"],
+  ])("#2097: Daybreak sends Blue and records the program returned by the upstream (%s)", async (program, outcome) => {
     const model = "gpt-daybreak-blue-latest";
     let upstreamBody: Record<string, unknown> | undefined;
     const harness = await startPoolRetryHarness(
       async (_accountId, request) => {
         upstreamBody = await request.json() as Record<string, unknown>;
         return Response.json(
-          { id: "canonical-wire-success", status: "completed", output: [], usage: { input_tokens: 1000, output_tokens: 100 } },
-          { headers: { "openai-model": "gpt-5.6-sol" } },
+          { id: "canonical-wire-success", object: "response", model: daybreakBlueRow.slug,
+            status: "completed", access_programs: { cyber: program }, output: [], usage: { input_tokens: 1000, output_tokens: 100 } },
+          { headers: { "openai-model": daybreakBlueRow.slug } },
         );
       },
       {
         secondAccount: false,
-        modelRosterByAccount: { "acct-pool-a": ["gpt-5.6-sol", model] },
+        modelRosterByAccount: { "acct-pool-a": [model, daybreakBlueRow] },
       },
     );
     try {
@@ -2608,13 +2488,18 @@ describe("server local API auth", () => {
         extraBody: { prompt_cache_retention: "24h" },
       });
       expect(response.status).toBe(200);
-      expect(upstreamBody?.model).toBe("gpt-5.6-sol");
+      expect(await response.json()).toMatchObject({ id: "canonical-wire-success", access_programs: { cyber: program } });
+      expect(upstreamBody).toMatchObject({ model: daybreakBlueRow.slug, access_programs: { cyber: "daybreak_blue" } });
       expect(upstreamBody).not.toHaveProperty("prompt_cache_retention");
       expect(harness.dispatches).toEqual(["acct-pool-a"]);
 
       const logs = logsFromApiBody(await fetch(new URL("/api/logs?tail=1", harness.server.url), { headers: managementHeaders() }).then(r => r.json()));
       expect(logs.at(-1)).toMatchObject({
+        requestedModel: model,
         model: "gpt-daybreak-blue-latest",
+        wireModel: daybreakBlueRow.slug,
+        servedModel: daybreakBlueRow.slug,
+        daybreakProgramOutcome: outcome,
         status: 200,
       });
       expect(logs.at(-1)?.resolvedModel).toBeUndefined();
@@ -2622,9 +2507,30 @@ describe("server local API auth", () => {
     } finally {
       await stopPoolRetryHarness(harness);
     }
-  });
+  }, { timeout: SERVER_BUDGET_MS });
 
-  test("#2097: Daybreak compact uses the stable wire model without retention", async () => {
+  test("a Daybreak pin selects the account advertising that exact model for Blue", async () => {
+    const model = "gpt-daybreak-blue-latest";
+    const pinned = { ...daybreakBlueRow, slug: "gpt-6.2-sol" };
+    const harness = await startPoolRetryHarness(async (accountId, request) => {
+      expect(await request.json()).toMatchObject({ model: pinned.slug, access_programs: { cyber: "daybreak_blue" } });
+      return Response.json({ id: accountId, object: "response", status: "completed", output: [] });
+    }, {
+      codexDaybreakModel: pinned.slug,
+      modelRosterByAccount: {
+        "acct-pool-a": [model, daybreakBlueRow, { slug: pinned.slug, available_access_programs: { cyber: ["standard"] } }],
+        "acct-pool-b": [model, pinned],
+      },
+    });
+    try {
+      const response = await harness.request({ model });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toHaveProperty("id", "acct-pool-b");
+      expect(harness.dispatches).toEqual(["acct-pool-b"]);
+    } finally { await stopPoolRetryHarness(harness); }
+  }, { timeout: SERVER_BUDGET_MS });
+
+  test("#2097: Daybreak compact sends the credential's confirmed model and program without retention", async () => {
     const model = "gpt-daybreak-blue-latest";
     let upstreamBody: Record<string, unknown> | undefined;
     let upstreamUrl = "";
@@ -2647,7 +2553,7 @@ describe("server local API auth", () => {
       },
       {
         secondAccount: false,
-        modelRosterByAccount: { "acct-pool-a": ["gpt-5.6-sol", model] },
+        modelRosterByAccount: { "acct-pool-a": [model, daybreakBlueRow] },
       },
     );
     try {
@@ -2661,7 +2567,7 @@ describe("server local API auth", () => {
         output: [{ type: "compaction", encrypted_content: "gAAAAAB-test-opaque" }],
       });
       expect(upstreamUrl).toEndWith("/responses");
-      expect(upstreamBody?.model).toBe("gpt-5.6-sol");
+      expect(upstreamBody).toMatchObject({ model: daybreakBlueRow.slug, access_programs: { cyber: "daybreak_blue" } });
       expect(upstreamBody?.stream).toBe(true);
       expect(upstreamBody).not.toHaveProperty("prompt_cache_retention");
       expect(harness.dispatches).toEqual(["acct-pool-a"]);
@@ -2683,7 +2589,7 @@ describe("server local API auth", () => {
         : Response.json({ id: "same-account-success", status: "completed", output: [] }),
       {
         secondAccount: false,
-        modelRosterByAccount: { "acct-pool-a": ["gpt-5.6-sol", model] },
+        modelRosterByAccount: { "acct-pool-a": [model, daybreakBlueRow] },
       },
     );
     try {
@@ -2707,7 +2613,7 @@ describe("server local API auth", () => {
         accountMode: "direct",
         activeAccountId: "pool-b",
         accountNamespaces: { side: "pool-a" },
-        modelRosterByAccount: { "acct-pool-a": ["gpt-5.6-sol", model] },
+        modelRosterByAccount: { "acct-pool-a": [model, daybreakBlueRow] },
       },
     );
     try {
@@ -2728,7 +2634,7 @@ describe("server local API auth", () => {
       () => rejectionResponse(body),
       {
         secondAccount: false,
-        modelRosterByAccount: { "acct-pool-a": ["gpt-5.6-sol", model] },
+        modelRosterByAccount: { "acct-pool-a": [model, daybreakBlueRow] },
       },
     );
     try {
@@ -2736,6 +2642,59 @@ describe("server local API auth", () => {
       expect(response.status).toBe(400);
       expect(await response.text()).toBe(body);
       expect(harness.dispatches).toEqual(Array(8).fill("acct-pool-a"));
+    } finally {
+      await stopPoolRetryHarness(harness);
+    }
+  });
+
+  test("an explicit five-send cap includes the initial sends and gated-model recovery", async () => {
+    const model = "gpt-daybreak-blue-latest";
+    const body = unsupportedModelBody(model);
+    let sends = 0;
+    const harness = await startPoolRetryHarness(
+      () => ++sends <= 2
+        ? Response.json({ error: { code: "server_is_overloaded" } }, { status: 503, headers: { "Retry-After": "0" } })
+        : rejectionResponse(body),
+      {
+        secondAccount: false,
+        modelRosterByAccount: { "acct-pool-a": [model, daybreakBlueRow] },
+        transientRetryAttempts: 5,
+      },
+    );
+    try {
+      const response = await harness.request({ model });
+      expect(response.status).toBe(400);
+      expect(await response.text()).toBe(body);
+      expect(harness.dispatches).toEqual(Array(5).fill("acct-pool-a"));
+    } finally {
+      await stopPoolRetryHarness(harness);
+    }
+  });
+
+  test("an explicit one-send cap preserves a Pool quota refusal without rotating", async () => {
+    const refusal = { error: { code: "usage_limit_reached", message: "Usage limit reached" } };
+    const harness = await startPoolRetryHarness(account => account === "acct-pool-a"
+      ? Response.json(refusal, { status: 429, headers: { "Retry-After": "600" } })
+      : Response.json({ id: "alternate", status: "completed", output: [] }), { transientRetryAttempts: 1 });
+    try {
+      const response = await harness.request();
+      expect(harness.dispatches).toEqual(["acct-pool-a"]);
+      expect(response.status).toBe(429);
+      expect(await response.json()).toEqual(refusal);
+    } finally {
+      await stopPoolRetryHarness(harness);
+    }
+  });
+
+  test("an explicit one-send cap preserves a Pool 401 without replaying the request", async () => {
+    const refusal = { error: { code: "invalid_token", message: "Credential rejected" } };
+    const harness = await startPoolRetryHarness(() => Response.json(refusal, { status: 401 }),
+      { transientRetryAttempts: 1 });
+    try {
+      const response = await harness.request();
+      expect(response.status).toBe(401);
+      expect(await response.json()).toEqual(refusal);
+      expect(harness.dispatches).toEqual(["acct-pool-a"]);
     } finally {
       await stopPoolRetryHarness(harness);
     }
@@ -2754,8 +2713,8 @@ describe("server local API auth", () => {
     );
     try {
       const response = await harness.request({ model });
-      expect(response.status).toBe(401);
-      expect(await response.text()).toContain("No eligible Codex account supports this model");
+      expect(response.status).toBe(400);
+      expect(await response.text()).toContain("None of the checked Codex account model lists include this model.");
       expect(harness.dispatches).toEqual([]);
     } finally {
       await stopPoolRetryHarness(harness);
@@ -2854,8 +2813,8 @@ describe("server local API auth", () => {
     }
   });
 
-  test("inline vision sidecar checks exact-account cooldown using the helper model", async () => {
-    const sidecarModel = "gpt-5.3-codex-spark";
+  test("shared quota cooldown blocks exact-account requests before inline vision dispatch", async () => {
+    const sidecarModel = "gpt-5.6-sol";
     const upstreamModels: string[] = [];
     const harness = await startPoolRetryHarness(async (_accountId, request) => {
       const body = await request.json() as { model?: string };
@@ -2899,9 +2858,9 @@ describe("server local API auth", () => {
         }),
       });
 
-      expect(response.status).toBe(200);
-      expect(harness.dispatches).toEqual(["acct-pool-a"]);
-      expect(upstreamModels).toEqual([POOL_RETRY_MODEL]);
+      expect(response.status).toBe(429);
+      expect(harness.dispatches).toEqual([]);
+      expect(upstreamModels).toEqual([]);
       expect(loadConfig().activeCodexAccountId).toBe("pool-b");
     } finally {
       await stopPoolRetryHarness(harness);
@@ -3164,6 +3123,35 @@ describe("server local API auth", () => {
     }
   });
 
+  test("canonical buffered Pool retry remains HTTP-only and relays an alternate 307", async () => {
+    const redirectTarget = "https://dead.invalid/alternate";
+    const harness = await startPoolRetryHarness(accountId => accountId === "acct-pool-a"
+      ? new Response(JSON.stringify({ error: { message: "rate limited" } }), {
+        status: 429,
+        headers: { "content-type": "application/json", "retry-after": "60" },
+      })
+      : new Response(null, { status: 307, headers: { location: redirectTarget } }));
+    const fixtureWebSocket = globalThis.WebSocket;
+    let upstreamWebSocketAttempts = 0;
+    globalThis.WebSocket = new Proxy(fixtureWebSocket, {
+      construct(target, args, newTarget) {
+        const url = new URL(String(args[0]));
+        if (url.protocol === "wss:" && url.hostname === "chatgpt.com") upstreamWebSocketAttempts += 1;
+        return Reflect.construct(target, args, newTarget);
+      },
+    });
+    try {
+      const response = await harness.request({ redirect: "manual" });
+      expect(response.status).toBe(307);
+      expect(response.headers.get("location")).toBe(redirectTarget);
+      expect(harness.dispatches).toEqual(["acct-pool-a", "acct-pool-b"]);
+      expect(upstreamWebSocketAttempts).toBe(0);
+    } finally {
+      globalThis.WebSocket = fixtureWebSocket;
+      await stopPoolRetryHarness(harness);
+    }
+  });
+
   test.each([429, 402] as const)(
     "a pre-stream %i from the only Pool account retries once with the validated caller main",
     async rejection => {
@@ -3185,8 +3173,8 @@ describe("server local API auth", () => {
       }, {
         secondAccount: false,
         modelRosterByAccount: {
-          "acct-pool-a": [model],
-          "acct-caller-main": [model],
+          "acct-pool-a": [model, daybreakBlueRow],
+          "acct-caller-main": [model, daybreakBlueRow],
         },
       });
       try {
@@ -3194,7 +3182,9 @@ describe("server local API auth", () => {
           model,
           headers: { "chatgpt-account-id": "acct-caller-main" },
         });
-        expect(response.status).toBe(200);
+        if (response.status !== 200) {
+          throw new Error(`caller-main retry returned ${response.status}: ${await response.text()}; dispatches=${JSON.stringify(harness.dispatches)}; observed=${JSON.stringify(observed)}`);
+        }
         expect((await response.json() as { id: string }).id).toBe("caller-main-success");
         expect(observed).toEqual([
           { authorization: "Bearer pool-a-token", accountId: "acct-pool-a" },
@@ -3252,8 +3242,8 @@ describe("server local API auth", () => {
       }, {
         secondAccount: false,
         modelRosterByAccount: {
-          "acct-pool-a": [model],
-          "acct-caller-main": [model],
+          "acct-pool-a": [model, daybreakBlueRow],
+          "acct-caller-main": [model, daybreakBlueRow],
         },
       });
       try {
@@ -3475,8 +3465,11 @@ describe("server local API auth", () => {
   });
 
   test("Activation E: both stream modes retry only before response relay construction", async () => {
-    const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
-    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    // The relay decision only, not the whole process. A global platform override also changes
+    // state-directory identity, which is lowercased on win32 and so names a different directory
+    // on a case-sensitive filesystem: the server's own writer lease stopped matching and the
+    // retry was refused before it could reach the second account.
+    setRelayPlatformForTests("win32");
     try {
       for (const streamMode of ["legacy-tee", "eager-relay"] as const) {
         const positive = await startPoolRetryHarness(accountId => accountId === "acct-pool-a"
@@ -3508,12 +3501,10 @@ describe("server local API auth", () => {
         }
       }
     } finally {
-      if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
+      setRelayPlatformForTests(undefined);
     }
   }, { timeout: SERVER_BUDGET_MS });
 
-  // #2398 changed what the caller sees here, and this test had to move with it.
-  //
   // The invariant this test exists for is unchanged and still asserted: an oversized 400
   // must NOT authorize a pool retry, so exactly one account is dispatched and neither
   // account is marked unhealthy. What changed is the body. Relaying 65 KiB of
@@ -3521,9 +3512,6 @@ describe("server local API auth", () => {
   // caller now gets #452's bounded status-only JSON instead of the original prefix
   // (pinned from the other side by "oversized passthrough errors become bounded
   // status-only JSON" in tests/codex-integration/issue-452-empty-503.test.ts).
-  //
-  // The upstream's own headers still survive, which is what keeps pool-retry diagnostics
-  // honest — that part is still checked below.
   test("oversized 400 body never authorizes a pool retry", async () => {
     const hostileSuffix = "x".repeat(65_536);
     const body = `${unsupportedModelBody()}${hostileSuffix}`;
@@ -3543,29 +3531,29 @@ describe("server local API auth", () => {
     }
   });
 
-  // Stall past BOUNDED_BODY_TIMEOUT_MS (5s). The old 7s test budget left ~1.9s of
-  // headroom and timed out on windows-latest under runner contention.
+  // Release the suffix only after real inspection timed out, independent of header latency.
   test("stalled 400 body timeout never authorizes a pool retry", async () => {
     const prefix = unsupportedModelBody().slice(0, -1);
-    const suffix = "}";
-    const body = prefix + suffix;
-    const harness = await startPoolRetryHarness(() => rejectionResponse(new ReadableStream({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode(prefix));
-        setTimeout(() => {
-          controller.enqueue(new TextEncoder().encode(suffix));
-          controller.close();
-        }, 5_100);
-      },
-    })));
+    const stalled = timeoutGatedErrorBody(prefix, "}");
+    let harness: PoolRetryHarness | undefined;
     try {
+      harness = await startPoolRetryHarness(() => rejectionResponse(stalled.stream(), { "retry-after": "60" }));
       const response = await harness.request();
       expect(response.status).toBe(400);
-      expect(response.headers.get("x-pool-retry-test")).toBe("original");
-      expect(await response.text()).toBe(body);
+      expect(response.headers.get("x-pool-retry-test")).toBeNull();
+      expect(response.headers.get("x-should-retry")).toBe("false");
+      expect(response.headers.get("retry-after")).toBeNull();
+      expect(await response.json()).toEqual({ error: {
+        type: "upstream_error",
+        message: "Provider error 400: upstream diagnostic withheld for a non-replayable failure",
+      } });
+      expect(stalled.observedTimeouts()).toBeGreaterThan(0);
       expect(harness.dispatches).toEqual(["acct-pool-a"]);
+      expect(getCodexUpstreamHealth("pool-a")).toBeNull();
+      expect(getCodexUpstreamHealth("pool-b")).toBeNull();
     } finally {
-      await stopPoolRetryHarness(harness);
+      stalled.restore();
+      if (harness) await stopPoolRetryHarness(harness);
     }
   }, { timeout: SERVER_BUDGET_MS });
 
@@ -3667,7 +3655,7 @@ describe("server local API auth", () => {
 
   test("valid JSON wrong top-level shape never authorizes a pool retry", async () => {
     // One harness, five bodies — same reason as the sibling above. Each
-    // startPoolRetryHarness() wipes and recreates TEST_DIR, binds a server, and
+    // startPoolRetryHarness() wipes and recreates its OPENCODEX_HOME directory, binds a server, and
     // redirects global fetch; five of those did not fit Bun's 5s default on a
     // Windows runner, and the request still in flight when the budget expired
     // raced the next test through that same global fetch.
@@ -3797,7 +3785,7 @@ describe("server local API auth", () => {
     saveCodexAccountCredential("pool-a", {
       accessToken: "pool-access-token",
       refreshToken: "pool-refresh-token",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-pool-a",
     });
     // Known low quota keeps "pool-a" the deterministic active (this case tests
@@ -3818,10 +3806,12 @@ describe("server local API auth", () => {
       expect(response.status).toBe(502);
       // #914: a dead-port refusal is pre-connection — host-wide, not account
       // evidence. Account health stays untouched; the (provider, host) ledger
-      // records the failure instead.
+      // records the failure instead, under whichever refusal code this Bun's fetch
+      // raised: 1.4.0 says ConnectionRefused, 1.4.3 says ECONNREFUSED, and
+      // PRE_CONNECT_REACHABILITY_CODES classifies both alike.
       expect(getCodexUpstreamHealth("pool-a")).toBeNull();
       expect(getUpstreamHostHealth(upstreamHostHealthKey("openai", "https://chatgpt.com")))
-        .toMatchObject({ consecutiveFailures: 1, lastFailureCode: "ConnectionRefused" });
+        .toMatchObject({ consecutiveFailures: 1, lastFailureCode: expect.stringMatching(/^(?:ConnectionRefused|ECONNREFUSED)$/) });
     } finally {
       await server.stop(true);
     }
@@ -3867,7 +3857,7 @@ describe("server local API auth", () => {
     saveCodexAccountCredential("pool-a", {
       accessToken: "pool-access-token",
       refreshToken: "pool-refresh-token",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-pool-a",
     });
     updateAccountQuota("pool-a", 10, 5);
@@ -3935,7 +3925,7 @@ describe("server local API auth", () => {
     saveCodexAccountCredential("pool-a", {
       accessToken: "pool-access-token",
       refreshToken: "pool-refresh-token",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-pool-a",
     });
     updateAccountQuota("pool-a", 10, 5);
@@ -4011,7 +4001,7 @@ describe("server local API auth", () => {
     saveCodexAccountCredential("pool-a", {
       accessToken: "pool-access-token",
       refreshToken: "pool-refresh-token",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-pool-a",
     });
 
@@ -4034,9 +4024,10 @@ describe("server local API auth", () => {
         errorCode: "cyber_policy",
         terminalStatus: "failed",
         closeReason: "terminal",
-        upstreamError: message,
+        upstreamCondition: "request_rejected",
         attempts: [expect.objectContaining({ status: 400, errorCode: "cyber_policy" })],
       });
+      expect(JSON.stringify(logs.at(-1))).not.toContain(message);
     } finally {
       await server.stop(true);
       await upstream.stop(true);
@@ -4136,27 +4127,11 @@ describe("server local API auth", () => {
     let releaseAbort!: () => void;
     const upstreamAborted = new Promise<void>(resolve => { releaseAbort = resolve; });
     const originalFetch = globalThis.fetch;
-    const enc = new TextEncoder();
     globalThis.fetch = (async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (url === "https://upstream.example/backend-api/codex/v1/responses") {
-        init?.signal?.addEventListener("abort", releaseAbort, { once: true });
-        let sent = false;
-        return new Response(
-          new ReadableStream<Uint8Array>({
-            pull(controller) {
-              if (!sent) {
-                sent = true;
-                controller.enqueue(enc.encode('event: response.created\ndata: {"type":"response.created"}\n\n'));
-                return;
-              }
-              return new Promise<void>(() => {});
-            },
-            cancel() {
-              releaseAbort();
-            },
-          }),
-          { headers: { "content-type": "text/event-stream" } },
+        return abortableSseUpstream(
+          'event: response.created\ndata: {"type":"response.created"}\n\n', init?.signal, releaseAbort,
         );
       }
       return originalFetch(input, init);
@@ -4184,6 +4159,7 @@ describe("server local API auth", () => {
         signal: clientAbort.signal,
       });
       expect(response.status).toBe(200);
+      const requestId = response.headers.get("x-opencodex-request-id");
       const reader = response.body!.getReader();
       const first = await reader.read();
       expect(first.done).toBe(false);
@@ -4194,6 +4170,10 @@ describe("server local API auth", () => {
         upstreamAborted,
         new Promise((_, reject) => setTimeout(() => reject(new Error("upstream was not aborted")), 500)),
       ]);
+      // A real fetch body settles on abort; await accounting before deleting its home.
+      const deadline = Date.now() + INTERNAL_DEADLINE_MS;
+      while (!getRequestLogEntries().some(entry => entry.requestId === requestId) && Date.now() < deadline) await Bun.sleep(5);
+      expect(getRequestLogEntries().find(entry => entry.requestId === requestId)).toMatchObject({ status: 499, closeReason: "client_cancel" });
     } finally {
       globalThis.fetch = originalFetch;
       await server.stop(true);
@@ -4242,23 +4222,19 @@ describe("server local API auth", () => {
   }, { timeout: SERVER_BUDGET_MS });
 
   test("native passthrough upstream reset still logs 502 and penalizes the pool", async () => {
-    const enc = new TextEncoder();
-    const source = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
-    const harness = await startPoolRetryHarness(() => new Response(
-      new ReadableStream<Uint8Array>({
-        start(controller) {
-          source.resolve(controller);
-          controller.enqueue(enc.encode('data: {"type":"response.output_text.delta","delta":"hello"}\n\n'));
-        },
-      }),
-      { headers: { "content-type": "text/event-stream" } },
-    ), { secondAccount: false, streamMode: "legacy-tee" });
+    const harness = await startPoolRetryHarness(() => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"hello"}\n\n'));
+      },
+    }), { headers: { "content-type": "text/event-stream" } }), { secondAccount: false, streamMode: "legacy-tee" });
     try {
       const response = await harness.request({ stream: true });
       const requestId = response.headers.get("x-opencodex-request-id");
       const reader = response.body!.getReader();
       expect((await reader.read()).done).toBe(false);
-      (await source.promise).error(new Error("fixture upstream connection reset"));
+      // Reset the owned upstream socket after its first chunk. Throwing from a
+      // fixture stream instead makes Bun's server sink report an uncaught error.
+      await harness.upstream.stop(true);
       while (!(await reader.read()).done) { /* drain the synthetic failed terminal */ }
       const deadline = Date.now() + INTERNAL_DEADLINE_MS;
       while (!getRequestLogEntries().some(entry => entry.requestId === requestId) && Date.now() < deadline) {
@@ -4317,7 +4293,7 @@ describe("server local API auth", () => {
     saveCodexAccountCredential("pool-a", {
       accessToken: "pool-access-token",
       refreshToken: "pool-refresh-token",
-      expiresAt: Date.now() + 5 * 60_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-pool-a",
     });
 

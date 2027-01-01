@@ -18,6 +18,11 @@ export const ROUTING_COMPATIBILITY_FIELD_LABELS: Record<Locale, CompatibilityFie
     unknownEvidence: "Unknown evidence",
     degradedEvidence: "Degraded evidence",
   },
+  es: {
+    maxEvidenceAgeMs: "Antigüedad máxima de la evidencia (ms)",
+    unknownEvidence: "Evidencia desconocida",
+    degradedEvidence: "Evidencia degradada",
+  },
   de: {
     maxEvidenceAgeMs: "Maximales Evidenzalter (ms)",
     unknownEvidence: "Unbekannte Evidenz",
@@ -57,5 +62,15 @@ export const ROUTING_COMPATIBILITY_FIELD_LABELS: Record<Locale, CompatibilityFie
     maxEvidenceAgeMs: "Maksimum kanıt yaşı (ms)",
     unknownEvidence: "Bilinmeyen kanıt",
     degradedEvidence: "Bozulmuş kanıt",
+  },
+  vi: {
+    maxEvidenceAgeMs: "Tuổi bằng chứng tối đa (ms)",
+    unknownEvidence: "Bằng chứng không xác định",
+    degradedEvidence: "Bằng chứng bị suy giảm",
+  },
+  pt: {
+    maxEvidenceAgeMs: "Idade máxima da evidência (ms)",
+    unknownEvidence: "Evidência desconhecida",
+    degradedEvidence: "Evidência degradada",
   },
 };

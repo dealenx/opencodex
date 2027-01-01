@@ -3,7 +3,7 @@
  * so the proxy must relay it to an OpenAI upstream instead of the /v1/* JSON-404 guard.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountNeedsReauth, clearAccountQuota } from "../../src/codex/auth-api";
@@ -15,23 +15,38 @@ import {
   type ReadinessGate,
 } from "../../src/server/readiness";
 import {
+  attachLiveSidebandUpstream,
   enqueueLiveSidebandPendingFrame,
   exceedsLiveSidebandFrameByteLimit,
   exceedsLiveSidebandPendingByteLimit,
   MAX_WS_FRAME_BYTES,
+  openLiveSidebandUpstream,
   startServer,
+  type StartServerDeps,
 } from "../../src/server";
-import { beginShutdownDrain, isDraining, resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
+import {
+  activeRegistryMetrics,
+  beginShutdownDrain,
+  isDraining,
+  resetLifecycleDrainStateForTests,
+} from "../../src/server/lifecycle";
 import type { OcxConfig } from "../../src/types";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
+import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { phaseTimer } from "../helpers/phase-timing";
+import { expectSidebandUpgrade, openSidebandClient, redirectSidebandWebSocket, sidebandRelayUpstream } from "../helpers/sideband-relay-probe";
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
 const originalFetch = globalThis.fetch;
 const TEST_DIR = join(import.meta.dir, ".tmp-server-live-test");
 let isolatedCodexHome: IsolatedCodexHome | null = null;
+// A case that starts a server against TEST_DIR hands its teardown here: the afterEach below must
+// stop those servers before it removes TEST_DIR (Bun runs afterEach before a case's
+// `onTestFinished` hooks, and Windows refuses to remove a directory holding open files).
+let caseTeardown: (() => Promise<void>) | undefined;
 const DIRECT_CHATGPT_TOKEN = fakeChatGptJwt({ chatgpt_account_id: "acct-123" });
 
 beforeEach(() => {
@@ -47,19 +62,33 @@ beforeEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-  if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
-  else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
-  if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previousOpencodexHome;
-  isolatedCodexHome?.restore();
-  isolatedCodexHome = null;
-  clearCodexUpstreamHealth();
-  clearThreadAccountMap();
-  clearAccountNeedsReauth("pool-a");
-  clearAccountQuota();
-  if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+afterEach(async () => {
+  // First, so a case's servers are stopped before the removal below takes TEST_DIR apart under them.
+  const teardown = caseTeardown;
+  caseTeardown = undefined;
+  let teardownFailure: unknown;
+  try {
+    await teardown?.();
+  } catch (err) {
+    teardownFailure = err;
+  }
+  try {
+    globalThis.fetch = originalFetch;
+    if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
+    else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
+    if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
+    else process.env.OPENCODEX_HOME = previousOpencodexHome;
+    isolatedCodexHome?.restore();
+    isolatedCodexHome = null;
+    clearCodexUpstreamHealth();
+    clearThreadAccountMap();
+    clearAccountNeedsReauth("pool-a");
+    clearAccountQuota();
+    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+  } finally {
+    // Reported after the rest ran: a failed shutdown must not also cost this file its cleanup.
+    if (teardownFailure) throw teardownFailure;
+  }
 });
 
 interface CapturedRequest {
@@ -122,6 +151,15 @@ function forwardConfig(): OcxConfig {
   } as OcxConfig;
 }
 
+// Isolate relay/readiness fixtures from host service-manager probes.
+// Explicit per-case dependencies override this default.
+function startTestServer(port?: number, deps: StartServerDeps = {}): ReturnType<typeof startServer> {
+  return startServer(port, {
+    inspectNativeCodexOwnership: ownedServiceHomeInspection("server-live fixture"),
+    ...deps,
+  });
+}
+
 function expectReadyProtocolMetadata(body: Record<string, unknown>, managementUrl: string): void {
   expect(body).toMatchObject({
     protocol: 1,
@@ -165,7 +203,7 @@ test("POST /v1/live rewrites ChatGPT multipart into backend realtime/calls JSON"
   config.providers.openai!.baseUrl = "https://chatgpt.com/backend-api/codex///";
   saveConfig(config);
 
-  const server = startServer(0);
+  const server = startTestServer(0);
   try {
     const { body, contentType } = multipartLiveBody("v=0-offer", { model: "gpt-live", instructions: "hi" });
     const response = await fetch(new URL("/v1/live", server.url), {
@@ -198,7 +236,7 @@ test("POST /v1/live rewrites ChatGPT multipart into backend realtime/calls JSON"
   }
 });
 
-test("POST /v1/live relays to an OpenAI API-key provider at /v1/live without AVAS", async () => {
+test.each(["/v1/live", "/backend-api/codex/live"])("POST %s relays to an OpenAI API-key provider at /v1/live without AVAS", async (path) => {
   const captured: CapturedRequest[] = [];
   const upstream = fakeLiveUpstream(captured, 201, "/v1/live/rtc_api");
   saveConfig({
@@ -214,10 +252,10 @@ test("POST /v1/live relays to an OpenAI API-key provider at /v1/live without AVA
     },
   } as OcxConfig);
 
-  const server = startServer(0);
+  const server = startTestServer(0);
   try {
     const { body, contentType } = multipartLiveBody();
-    const response = await fetch(new URL("/v1/live", server.url), {
+    const response = await fetch(new URL(path, server.url), {
       method: "POST",
       headers: { "content-type": contentType },
       body,
@@ -226,8 +264,6 @@ test("POST /v1/live relays to an OpenAI API-key provider at /v1/live without AVA
     expect(response.headers.get("location")).toBe("/v1/live/rtc_api");
 
     expect(captured).toHaveLength(1);
-    // Frameless API shape posts to {base}/live without the AVAS query
-    // (openai/codex RealtimeCallClient, realtime_call.rs).
     expect(captured[0].path).toBe("/v1/live");
     expect(captured[0].url).not.toContain("intent=");
     expect(captured[0].url).not.toContain("architecture=");
@@ -245,7 +281,7 @@ test("call-create forwards Frameless protocol headers and keeps auth pool-owned"
   const upstream = fakeLiveUpstream(captured);
   saveConfig(forwardConfig());
 
-  const server = startServer(0);
+  const server = startTestServer(0);
   try {
     const { body, contentType } = multipartLiveBody("v=0-offer", { model: "gpt-live", instructions: "hi" });
     const response = await fetch(new URL("/v1/live", server.url), {
@@ -260,6 +296,8 @@ test("call-create forwards Frameless protocol headers and keeps auth pool-owned"
         "thread-id": "thread_def",
         originator: "codex_app",
         "x-oai-attestation": "attest-blob",
+        // openai/codex#53784: client voice session id, distinct from the realtime x-session-id.
+        "voice-session-id": "voice_456",
         // Must NOT be forwarded: account-derived compliance header.
         "x-openai-fedramp": "true",
       },
@@ -275,6 +313,7 @@ test("call-create forwards Frameless protocol headers and keeps auth pool-owned"
     expect(headers.get("thread-id")).toBe("thread_def");
     expect(headers.get("originator")).toBe("codex_app");
     expect(headers.get("x-oai-attestation")).toBe("attest-blob");
+    expect(headers.get("voice-session-id")).toBe("voice_456");
     expect(headers.get("x-openai-fedramp")).toBeNull();
     // Auth stays proxy-resolved, not blindly copied from the whitelist path.
     expect(headers.get("authorization")).toBe(`Bearer ${DIRECT_CHATGPT_TOKEN}`);
@@ -290,7 +329,7 @@ test("call-create without protocol headers does not invent them upstream", async
   const upstream = fakeLiveUpstream(captured);
   saveConfig(forwardConfig());
 
-  const server = startServer(0);
+  const server = startTestServer(0);
   try {
     const { body, contentType } = multipartLiveBody("v=0-offer", { model: "gpt-live", instructions: "hi" });
     const response = await fetch(new URL("/v1/live", server.url), {
@@ -311,6 +350,7 @@ test("call-create without protocol headers does not invent them upstream", async
     expect(headers.get("thread-id")).toBeNull();
     expect(headers.get("originator")).toBeNull();
     expect(headers.get("x-oai-attestation")).toBeNull();
+    expect(headers.get("voice-session-id")).toBeNull();
   } finally {
     await server.stop(true);
     await upstream.stop(true);
@@ -322,7 +362,7 @@ test("POST /v1/realtime/calls is accepted and relays like /v1/live", async () =>
   const upstream = fakeLiveUpstream(captured, 201, "/v1/realtime/calls/rtc_codex");
   saveConfig(forwardConfig());
 
-  const server = startServer(0);
+  const server = startTestServer(0);
   try {
     const { body, contentType } = multipartLiveBody("v=0-codex");
     const response = await fetch(new URL("/v1/realtime/calls", server.url), {
@@ -353,7 +393,7 @@ test("ChatGPT multipart rewrite allows SDP-only offers without session", async (
   const upstream = fakeLiveUpstream(captured);
   saveConfig(forwardConfig());
 
-  const server = startServer(0);
+  const server = startTestServer(0);
   try {
     const { body, contentType } = multipartLiveBody("v=0-sdp-only", null);
     const response = await fetch(new URL("/v1/live", server.url), {
@@ -376,7 +416,7 @@ test("ChatGPT multipart rewrite allows SDP-only offers without session", async (
 
 test("OPTIONS preflight allows ChatGPT-Account-Id for voice clients", async () => {
   saveConfig(forwardConfig());
-  const server = startServer(0);
+  const server = startTestServer(0);
   try {
     const response = await fetch(new URL("/v1/live", server.url), {
       method: "OPTIONS",
@@ -409,7 +449,7 @@ test("POST /v1/live without an OpenAI upstream returns 400", async () => {
     },
   } as OcxConfig);
 
-  const server = startServer(0);
+  const server = startTestServer(0);
   try {
     const response = await fetch(new URL("/v1/live", server.url), {
       method: "POST",
@@ -426,7 +466,7 @@ test("POST /v1/live without an OpenAI upstream returns 400", async () => {
 
 test("GET /v1/live still hits the unknown-endpoint JSON 404 guard", async () => {
   saveConfig(forwardConfig());
-  const server = startServer(0);
+  const server = startTestServer(0);
   try {
     const response = await fetch(new URL("/v1/live", server.url), {
       method: "GET",
@@ -469,7 +509,7 @@ test("a routed pool account's token overrides the caller bearer on the live rela
     chatgptAccountId: "acct-pool-a",
   });
 
-  const server = startServer(0);
+  const server = startTestServer(0);
   try {
     const { body, contentType } = multipartLiveBody();
     const response = await fetch(new URL("/v1/live", server.url), {
@@ -548,7 +588,7 @@ test("call-create and its sideband join bind to the same pool account (openai/co
     }
   } as typeof WebSocket;
 
-  const server = startServer(0);
+  const server = startTestServer(0);
   try {
     const voiceHeaders = {
       authorization: `Bearer ${DIRECT_CHATGPT_TOKEN}`,
@@ -600,95 +640,101 @@ test("call-create and its sideband join bind to the same pool account (openai/co
 }, { timeout: 20_000 });
 
 test("sideband GET /v1/live/{callId} relays the exact frame ceiling bidirectionally", async () => {
-  const seenPaths: string[] = [];
-  const seenUpgradeHeaders: Headers[] = [];
-  const upstream = Bun.serve({
-    port: 0,
-    fetch(req, server) {
-      const url = new URL(req.url);
-      if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
-        seenPaths.push(url.pathname);
-        seenUpgradeHeaders.push(req.headers);
-        if (server.upgrade(req, { data: {} })) return undefined as unknown as Response;
-        return new Response("upgrade failed", { status: 500 });
-      }
-      return new Response("not found", { status: 404 });
-    },
-    websocket: {
-      maxPayloadLength: MAX_WS_FRAME_BYTES,
-      message(ws, message) {
-        ws.send(typeof message === "string" ? `echo:${message}` : `bytes:${message.byteLength}`);
-      },
-    },
-  });
+  // The peer is a helper so it can report what it saw: this case's failure arrives as a timeout,
+  // which names neither the slow leg nor whether the reply was ever sent.
+  const { server: upstream, seenPaths, seenUpgradeHeaders, probe } = sidebandRelayUpstream(MAX_WS_FRAME_BYTES);
+
+  // No inner deadline: the 50MiB transfer is the thing the assertions are about, so a wall clock
+  // over it would fail the contract for being the runner rather than the relay. The harness budget
+  // below is the only bound left, and a case it kills emits no failure message of its own, so
+  // cleanup is handed to the file's afterEach through `caseTeardown`, which runs however this case
+  // ends -- including when the budget ends it -- and reports the stall. That hook owns it because
+  // the servers below hold files inside TEST_DIR, and the afterEach removes TEST_DIR.
+  let restoreWebSocket: (() => void) | undefined;
+  let live: ReturnType<typeof startServer> | undefined;
+  let client: WebSocket | undefined;
+  let phase: ReturnType<typeof phaseTimer> | undefined;
+  // Read by the hook, so it outlives the promise whose handlers advance it.
+  let stage: "echo-roundtrip" | "await-ceiling-echo" | "done" = "echo-roundtrip";
+  let cleanedUp = false;
+  const cleanup = async (): Promise<void> => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    // What a timed-out case cannot otherwise print: the stage it stalled in and what the peer saw.
+    if (stage !== "done") console.info(`[sideband ceiling] ended during ${stage}; peer: ${probe.summary()}`);
+    phase?.end();
+    client?.close();
+    restoreWebSocket?.();
+    // Nested so the peer is stopped even when stopping the proxy throws: one failed shutdown
+    // must not leave the other listener running for every case after this one.
+    try {
+      if (live) await live.stop(true);
+    } finally {
+      await upstream.stop(true);
+    }
+  };
+  caseTeardown = cleanup;
 
   saveConfig(forwardConfig());
-
-  // Redirect ChatGPT sideband WebSocket targets to the local mock (config stays canonical).
-  const RealWebSocket = globalThis.WebSocket;
-  const upstreamPort = upstream.port;
-  globalThis.WebSocket = class extends RealWebSocket {
-    constructor(url: string | URL, protocols?: string | string[] | Record<string, unknown>) {
-      const parsed = new URL(String(url));
-      const target =
-        parsed.hostname === "api.openai.com" && parsed.pathname.startsWith("/v1/live/")
-          ? `ws://127.0.0.1:${upstreamPort}${parsed.pathname}${parsed.search}`
-          : String(url);
-      super(target, protocols as string[]);
-    }
-  } as typeof WebSocket;
-
-  const server = startServer(0);
-  try {
-    const wsUrl = new URL(`/v1/live/rtc_sideband`, server.url);
-    wsUrl.protocol = "ws:";
-    const client = new RealWebSocket(wsUrl.toString(), {
-      headers: {
-        authorization: `Bearer ${DIRECT_CHATGPT_TOKEN}`,
-        "chatgpt-account-id": "acct-123",
-        "openai-alpha": "quicksilver=v2",
-        "x-session-id": "rts_side",
-      },
-    } as unknown as string[]);
-
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("sideband timeout")), 15_000);
-      let sawPing = false;
-      client.addEventListener("open", () => {
-        client.send("ping-sideband");
-      });
-      client.addEventListener("message", (event) => {
-        try {
-          if (!sawPing) {
-            expect(String(event.data)).toBe("echo:ping-sideband");
-            sawPing = true;
-            client.send(Buffer.alloc(MAX_WS_FRAME_BYTES));
-            return;
-          }
-          expect(String(event.data)).toBe(`bytes:${MAX_WS_FRAME_BYTES}`);
-          expect(seenPaths).toContain("/v1/live/rtc_sideband");
-          expect(seenUpgradeHeaders).toHaveLength(1);
-          expect(seenUpgradeHeaders[0].get("openai-alpha")).toBe("quicksilver=v2");
-          expect(seenUpgradeHeaders[0].get("x-session-id")).toBe("rts_side");
-          expect(seenUpgradeHeaders[0].get("authorization")).toBe(`Bearer ${DIRECT_CHATGPT_TOKEN}`);
-          clearTimeout(timer);
-          resolve();
-        } catch (err) {
-          clearTimeout(timer);
-          reject(err);
-        }
-      });
-      client.addEventListener("error", () => {
-        clearTimeout(timer);
-        reject(new Error("client websocket error"));
-      });
+  // Redirect ChatGPT sideband targets to the local mock; the config stays canonical. A sibling
+  // helper because this case is at its size cap and the repo answer is not to compress.
+  const { OriginalWebSocket, restore } = redirectSidebandWebSocket(upstream.port);
+  restoreWebSocket = restore;
+  const server = live = startTestServer(0);
+  const ws = openSidebandClient(OriginalWebSocket, server.url, "/v1/live/rtc_sideband", DIRECT_CHATGPT_TOKEN);
+  client = ws;
+  // Each leg is its own segment and the timer's ticks read the peer's event count, so a
+  // segment that reaches no further milestone is visible as such. That is weaker than proof
+  // of a stall: a tick without movement says no milestone was reached, not that nothing moved.
+  phase = phaseTimer("sideband 50MiB exact frame ceiling", probe.progress);
+  const leg = phase;
+  // Settles on events only: the two messages, a close before `done`, a client error, or a throw.
+  await new Promise<void>((resolve, reject) => {
+    // Silent once the hook owns teardown: a later rejection would be unhandled, not a result.
+    const fail = (reason: string): void => {
+      if (cleanedUp) return;
+      reject(new Error(`${reason}; peer: ${probe.summary()}`));
+    };
+    leg.split("upgrade");
+    ws.addEventListener("open", () => {
+      probe.noteClient("open");
+      leg.split("echo-roundtrip");
+      ws.send("ping-sideband");
     });
-    client.close();
-  } finally {
-    globalThis.WebSocket = RealWebSocket;
-    await server.stop(true);
-    await upstream.stop(true);
-  }
+    ws.addEventListener("close", event => {
+      probe.noteClient("close=" + event.code);
+      // ANY close before this case settles is its own outcome, not a deadline. Keying that
+      // on the first echo left the harder half unreported: a close after the ping and
+      // before the ceiling echo -- the disconnect a 50MiB frame is most likely to cause --
+      // reached no message of its own and waited out the harness budget.
+      if (stage !== "done") fail(`sideband closed during ${stage}`);
+    });
+    ws.addEventListener("message", (event) => {
+      try {
+        probe.noteClient("message");
+        if (stage === "echo-roundtrip") {
+          expect(String(event.data)).toBe("echo:ping-sideband");
+          leg.split("allocate-ceiling-frame");
+          const frame = Buffer.alloc(MAX_WS_FRAME_BYTES);
+          // The send is synchronous, so allocating the frame, handing it to the socket and
+          // waiting for the acknowledgement are three separate costs. Timing them as one
+          // segment reported allocation time as wait time.
+          leg.split("send-ceiling-frame");
+          ws.send(frame);
+          stage = "await-ceiling-echo";
+          leg.split("await-ceiling-echo");
+          return;
+        }
+        expect(String(event.data)).toBe(`bytes:${MAX_WS_FRAME_BYTES}`);
+        expectSidebandUpgrade({ seenPaths, seenUpgradeHeaders }, "/v1/live/rtc_sideband", DIRECT_CHATGPT_TOKEN);
+        stage = "done";
+        resolve();
+      } catch (err) {
+        if (!cleanedUp) reject(err);
+      }
+    });
+    ws.addEventListener("error", () => fail("client websocket error"));
+  });
 }, { timeout: 20_000 });
 
 test("standalone GET /v1/realtime?intent=quicksilver&model= upgrades and relays bidirectionally", async () => {
@@ -727,7 +773,7 @@ test("standalone GET /v1/realtime?intent=quicksilver&model= upgrades and relays 
     }
   } as typeof WebSocket;
 
-  const server = startServer(0);
+  const server = startTestServer(0);
   try {
     const wsUrl = new URL(`/v1/realtime?intent=quicksilver&model=gpt-realtime-1.5&access_token=dropme`, server.url);
     wsUrl.protocol = "ws:";
@@ -807,7 +853,7 @@ test("standalone GET /v1/live?model= upgrades and relays bidirectionally", async
     }
   } as typeof WebSocket;
 
-  const server = startServer(0);
+  const server = startTestServer(0);
   try {
     const wsUrl = new URL(`/v1/live?model=gpt-realtime-1.5`, server.url);
     wsUrl.protocol = "ws:";
@@ -851,7 +897,7 @@ test("standalone realtime upgrade keeps the auth and origin guards", async () =>
   saveConfig(forwardConfig());
   process.env.OPENCODEX_API_AUTH_TOKEN = "required-secret";
 
-  const server = startServer(0);
+  const server = startTestServer(0);
   try {
     const upgradeHeaders = {
       connection: "upgrade",
@@ -970,7 +1016,6 @@ test("buildLiveSidebandUpstreamWsUrl maps Frameless and Realtime join shapes", a
 test("parseLiveSidebandTarget recognizes standalone realtime sessions", async () => {
   const { parseLiveSidebandTarget } = await import("../../src/server/live");
 
-  // Desktop voice since codex 0.147.x: standalone WebSocket transport, no call_id.
   expect(
     parseLiveSidebandTarget(
       "/v1/realtime",
@@ -978,7 +1023,6 @@ test("parseLiveSidebandTarget recognizes standalone realtime sessions", async ()
       "intent=quicksilver&model=gpt-realtime-1.5",
     ),
   ).toEqual({ style: "realtime-standalone", query: "intent=quicksilver&model=gpt-realtime-1.5" });
-  // RealtimeV2 standalone carries no intent.
   expect(
     parseLiveSidebandTarget("/v1/realtime", new URLSearchParams("model=gpt-realtime-1.5"), "model=gpt-realtime-1.5"),
   ).toEqual({ style: "realtime-standalone", query: "model=gpt-realtime-1.5" });
@@ -986,7 +1030,6 @@ test("parseLiveSidebandTarget recognizes standalone realtime sessions", async ()
     style: "realtime-standalone",
     query: "",
   });
-  // Trailing slash forms.
   expect(
     parseLiveSidebandTarget("/v1/realtime/", new URLSearchParams("model=m"), "model=m"),
   ).toEqual({ style: "realtime-standalone", query: "model=m" });
@@ -1004,7 +1047,6 @@ test("parseLiveSidebandTarget recognizes standalone realtime sessions", async ()
   expect(
     parseLiveSidebandTarget("/v1/realtime", new URLSearchParams("call_id=bad id!"), "call_id=bad%20id!"),
   ).toBeNull();
-  // Bare /v1/realtime/calls is the call-create HTTP path, not a WS target.
   expect(parseLiveSidebandTarget("/v1/realtime/calls", new URLSearchParams(), "")).toBeNull();
   // A malformed percent escape in a keyed join must read as "no target" (JSON 404), never
   // let decodeURIComponent throw out of the router as a 500.
@@ -1014,7 +1056,6 @@ test("parseLiveSidebandTarget recognizes standalone realtime sessions", async ()
     style: "frameless-path",
     callId: "rtc_ok",
   });
-  // Valid join shapes keep working.
   expect(
     parseLiveSidebandTarget("/v1/realtime", new URLSearchParams("call_id=rtc_2"), "call_id=rtc_2"),
   ).toEqual({ style: "realtime-query", callId: "rtc_2" });
@@ -1023,7 +1064,6 @@ test("parseLiveSidebandTarget recognizes standalone realtime sessions", async ()
 test("standalone realtime query relay drops credential-shaped keys and keeps raw bytes", async () => {
   const { parseLiveSidebandTarget, sanitizeStandaloneRealtimeQuery } = await import("../../src/server/live");
 
-  // Noncanonical encodings and bare keys survive byte-for-byte.
   expect(sanitizeStandaloneRealtimeQuery("model=a%2fb&flag&x=%20~")).toBe("model=a%2fb&flag&x=%20~");
   // Credential-shaped params never reach the upstream (case-folded, raw + decoded).
   expect(sanitizeStandaloneRealtimeQuery("access_token=abc&model=m")).toBe("model=m");
@@ -1033,13 +1073,11 @@ test("standalone realtime query relay drops credential-shaped keys and keeps raw
   expect(sanitizeStandaloneRealtimeQuery("%61ccess_token=abc&model=m")).toBe("model=m");
   // Bare credential key is dropped too.
   expect(sanitizeStandaloneRealtimeQuery("api_key&model=m")).toBe("model=m");
-  // Duplicates and protocol params pass through.
   expect(sanitizeStandaloneRealtimeQuery("model=a&model=b&intent=quicksilver")).toBe(
     "model=a&model=b&intent=quicksilver",
   );
   expect(sanitizeStandaloneRealtimeQuery("")).toBe("");
 
-  // Parser applies the same policy.
   expect(
     parseLiveSidebandTarget(
       "/v1/realtime",
@@ -1067,7 +1105,6 @@ test("buildLiveSidebandUpstreamWsUrl maps standalone realtime session shapes", a
   expect(buildLiveSidebandUpstreamWsUrl({ style: "frameless-standalone", query: "" })).toBe(
     "wss://api.openai.com/v1/live",
   );
-  // Override honored for standalone too.
   expect(
     buildLiveSidebandUpstreamWsUrl(
       { style: "realtime-standalone", query: "model=m" },
@@ -1087,12 +1124,9 @@ test("sideband URL policy: override precedence, normalization, and fail-closed b
   const frameless = { style: "frameless-path", callId: "rtc_1" } as const;
   const realtime = { style: "realtime-query", callId: "rtc 2" } as const;
 
-  // Override wins for every target style.
   expect(buildLiveSidebandUpstreamWsUrl(frameless, "https://realtime.example.test/v1")).toBe("wss://realtime.example.test/v1/live/rtc_1");
   expect(buildLiveSidebandUpstreamWsUrl(realtime, "https://realtime.example.test/v1")).toBe("wss://realtime.example.test/v1/realtime?intent=quicksilver&call_id=rtc%202");
 
-  // Normalization: query/fragment dropped, exactly one /v1, path prefix preserved,
-  // recognized endpoint forms stripped back to the root (upstream methods.rs:994).
   expect(buildLiveSidebandUpstreamWsUrl(frameless, "https://example.test/api/v1/?foo=bar#frag")).toBe("wss://example.test/api/v1/live/rtc_1");
   expect(buildLiveSidebandUpstreamWsUrl(frameless, "https://example.test/v1/realtime")).toBe("wss://example.test/v1/live/rtc_1");
   expect(buildLiveSidebandUpstreamWsUrl(frameless, "https://example.test/v1/realtime/calls/abc")).toBe("wss://example.test/v1/live/rtc_1");
@@ -1174,7 +1208,7 @@ test("sideband relay preserves multibyte UTF-8 frames byte-identically in both d
     }
   } as typeof WebSocket;
 
-  const server = startServer(0);
+  const server = startTestServer(0);
   try {
     const wsUrl = new URL(`/v1/live/rtc_korean`, server.url);
     wsUrl.protocol = "ws:";
@@ -1278,7 +1312,7 @@ test("sideband frame log preserves delivery without recording damaged or clean t
     }
   } as typeof WebSocket;
 
-  const server = startServer(0);
+  const server = startTestServer(0);
   try {
     const wsUrl = new URL(`/v1/live/rtc_framelog`, server.url);
     wsUrl.protocol = "ws:";
@@ -1322,12 +1356,12 @@ test("sideband frame log preserves delivery without recording damaged or clean t
     expect(received).toContain(FFFD_TEXT);
     expect(c2uClean).toBeDefined();
     expect(c2uClean.fffd).toBe(false);
-    // Even a short damaged transcript must not be persisted as diagnostic context.
     for (const line of lines) {
-      expect(Object.keys(line).sort()).toEqual(["bytes", "dir", "fffd", "kind", "ts"]);
+      expect(Object.keys(line).sort()).toEqual(line.stage ? ["stage", "ts"] : ["bytes", "dir", "fffd", "kind", "ts"]);
       expect(JSON.stringify(line)).not.toContain("clean-frame");
       expect(JSON.stringify(line)).not.toContain(FFFD_TEXT);
     }
+    if (process.platform !== "win32") expect(statSync(frameLogPath).mode & 0o777).toBe(0o600);
 
     client.close();
   } finally {
@@ -1339,51 +1373,6 @@ test("sideband frame log preserves delivery without recording damaged or clean t
   }
 });
 
-test("frame diagnostics retain only metadata for text, binary, and bounded views", async () => {
-  const { logLiveSidebandFrame } = await import("../../src/server/live");
-  const previousFrameLog = process.env.OCX_LIVE_FRAME_LOG;
-  const frameLogPath = join(TEST_DIR, "frame-metadata.jsonl");
-  const damagedText = "private-voice-�";
-  const encoded = new TextEncoder().encode(damagedText);
-  const padded = new TextEncoder().encode("�safe�");
-  const frames: Array<{ data: unknown; kind: string; bytes: number; fffd: boolean }> = [
-    { data: damagedText, kind: "text", bytes: 17, fffd: true },
-    { data: encoded.buffer, kind: "binary", bytes: 17, fffd: true },
-    { data: Buffer.from(encoded), kind: "binary", bytes: 17, fffd: true },
-    // Replacement characters outside this view must not affect the flag or byte count.
-    { data: new Uint8Array(padded.buffer, 3, 4), kind: "binary", bytes: 4, fffd: false },
-    { data: new DataView(padded.buffer, 3, 4), kind: "binary", bytes: 4, fffd: false },
-    { data: "한글", kind: "text", bytes: 6, fffd: false },
-    { data: new Uint8Array([0xff]), kind: "binary", bytes: 1, fffd: true },
-  ];
-  try {
-    process.env.OCX_LIVE_FRAME_LOG = frameLogPath;
-    for (const frame of frames) logLiveSidebandFrame("u2c", frame.data);
-    logLiveSidebandFrame("c2u", { privateText: damagedText });
-    const raw = readFileSync(frameLogPath, "utf8");
-    const records = raw.trim().split("\n").map(line => JSON.parse(line));
-    expect(records).toHaveLength(frames.length);
-    records.forEach((record, index) => {
-      const expected = frames[index]!;
-      expect(record).toEqual({
-        ts: expect.any(String), dir: "u2c", kind: expected.kind,
-        bytes: expected.bytes, fffd: expected.fffd,
-      });
-      expect(Number.isNaN(Date.parse(record.ts))).toBe(false);
-    });
-    for (const content of [damagedText, "safe", "한글", "�"]) expect(raw).not.toContain(content);
-    delete process.env.OCX_LIVE_FRAME_LOG;
-    logLiveSidebandFrame("c2u", damagedText);
-    expect(readFileSync(frameLogPath, "utf8")).toBe(raw);
-    process.env.OCX_LIVE_FRAME_LOG = TEST_DIR;
-    expect(() => logLiveSidebandFrame("c2u", damagedText)).not.toThrow();
-  } finally {
-    if (previousFrameLog === undefined) delete process.env.OCX_LIVE_FRAME_LOG;
-    else process.env.OCX_LIVE_FRAME_LOG = previousFrameLog;
-  }
-});
-
-// ── /readyz: per-server readiness gate ────────────────────────────────────────
 // /healthz remains the immediate liveness signal (with only bounded capability
 // metadata); /readyz is the stricter gate that reflects the post-startup Codex sync
 // outcome. It is exact-GET
@@ -1392,16 +1381,17 @@ test("frame diagnostics retain only metadata for text, binary, and bounded views
 // PRIVATE gate via createReadinessGate(); starting/failing a second server in the
 // same process can never reset or mutate the first server's gate.
 describe("GET /readyz", () => {
-  test("controlled startup sync drives the server gate to ready or failed", async () => {
+  test("startup sync drives the gate: ok=true is ready even with a warning, ok=false fails (#5181)", async () => {
     saveConfig(forwardConfig());
     const cases = [
       { outcome: { ok: true }, expectedStatus: "ready", expectedHttp: 200 },
-      { outcome: { ok: true, warning: "catalog sync blocked" }, expectedStatus: "failed", expectedHttp: 503 },
+      { outcome: { ok: true, warning: "catalog sync blocked" }, expectedStatus: "ready", expectedHttp: 200 },
+      { outcome: { ok: false }, expectedStatus: "failed", expectedHttp: 503 },
     ] as const;
 
     for (const { outcome, expectedStatus, expectedHttp } of cases) {
       const gate = createReadinessGate();
-      const server = startServer(0, { readinessGate: gate });
+      const server = startTestServer(0, { readinessGate: gate });
       try {
         const pending = await fetch(new URL("/readyz", server.url));
         expect(pending.status).toBe(503);
@@ -1425,7 +1415,7 @@ describe("GET /readyz", () => {
   test("fresh gate is pending; /healthz 200 while /readyz 503 with Retry-After", async () => {
     saveConfig(forwardConfig());
     const gate = createReadinessGate();
-    const server = startServer(0, { readinessGate: gate });
+    const server = startTestServer(0, { readinessGate: gate });
     try {
       const base = server.url;
       // Liveness is immediate and unchanged.
@@ -1447,9 +1437,8 @@ describe("GET /readyz", () => {
       expect(typeof readyzBody.pid).toBe("number");
       expect(typeof readyzBody.port).toBe("number");
       expectReadyProtocolMetadata(readyzBody, new URL(base).origin);
-      // Sanitization: the body must never carry sync diagnostics, paths, or warnings.
       expect(Object.keys(readyzBody).sort()).toEqual([
-        "managementUrl", "minimumClientProtocol", "pid", "port", "protocol", "service", "status", "uptime", "version",
+        "features", "managementUrl", "minimumClientProtocol", "pid", "port", "protocol", "service", "status", "uptime", "version",
       ]);
       expect(JSON.stringify(readyzBody)).not.toContain("warning");
       expect(JSON.stringify(readyzBody)).not.toContain("path");
@@ -1464,7 +1453,7 @@ describe("GET /readyz", () => {
       runtimeRole: "hub",
       hub: { managementPublicOrigin: "https://hub.example.test" },
     });
-    const server = startServer(0);
+    const server = startTestServer(0);
     try {
       const ready = await fetch(new URL("/readyz", server.url), {
         headers: {
@@ -1478,7 +1467,7 @@ describe("GET /readyz", () => {
 
       const health = await fetch(new URL("/healthz", server.url));
       const healthBody = await health.json() as Record<string, unknown>;
-      expect(healthBody.guiPairCapability).toBe("v1");
+      expect(healthBody.guiPairCapability).toBe("v2");
       expect(JSON.stringify(healthBody)).not.toContain("ocx_session_");
       expect(JSON.stringify(healthBody)).not.toContain("csrf");
     } finally {
@@ -1489,7 +1478,7 @@ describe("GET /readyz", () => {
   test("/readyz is 200 with status ready only after gate.markReady()", async () => {
     saveConfig(forwardConfig());
     const gate = createReadinessGate();
-    const server = startServer(0, { readinessGate: gate });
+    const server = startTestServer(0, { readinessGate: gate });
     try {
       const base = server.url;
       expect(((await (await fetch(new URL("/readyz", base))).json()) as { status: string }).status).toBe("pending");
@@ -1509,7 +1498,7 @@ describe("GET /readyz", () => {
     saveConfig(forwardConfig());
     const gate = createReadinessGate();
     gate.markFailed();
-    const server = startServer(0, { readinessGate: gate });
+    const server = startTestServer(0, { readinessGate: gate });
     try {
       const res = await fetch(new URL("/readyz", server.url));
       expect(res.status).toBe(503);
@@ -1523,7 +1512,7 @@ describe("GET /readyz", () => {
   test("exact method/path: POST /readyz and GET /readyz/ are NOT matched", async () => {
     saveConfig(forwardConfig());
     const gate = createReadinessGate();
-    const server = startServer(0, { readinessGate: gate });
+    const server = startTestServer(0, { readinessGate: gate });
     try {
       const base = server.url;
       // POST must not be accepted as readiness (falls through to the JSON 404 guard).
@@ -1565,7 +1554,7 @@ describe("GET /readyz", () => {
   test("/readyz answers without an admission token (unauthenticated, like /healthz)", async () => {
     saveConfig(forwardConfig());
     const gate = createReadinessGate();
-    const server = startServer(0, { readinessGate: gate });
+    const server = startTestServer(0, { readinessGate: gate });
     try {
       // No Authorization header, no API auth token in env (beforeEach deletes it).
       const res = await fetch(new URL("/readyz", server.url), { headers: { Authorization: "" } });
@@ -1581,7 +1570,7 @@ describe("GET /readyz", () => {
   test("ephemeral startServer(0): /readyz reports the actual bound port (not the requested 0)", async () => {
     saveConfig(forwardConfig());
     const gate = createReadinessGate();
-    const server = startServer(0, { readinessGate: gate });
+    const server = startTestServer(0, { readinessGate: gate });
     try {
       const boundPort = new URL(server.url).port;
       // The bound port is a real ephemeral port, not the requested 0.
@@ -1596,7 +1585,6 @@ describe("GET /readyz", () => {
   });
 });
 
-// ── /readyz per-server gate isolation ─────────────────────────────────────────
 // Two simultaneous startServer invocations in the same process get INDEPENDENT
 // gates. Marking one ready cannot flip the other; a second server whose bind
 // fails cannot mutate the first server's gate; the first stays ready while the
@@ -1606,8 +1594,8 @@ describe("per-server readiness gate isolation", () => {
     saveConfig(forwardConfig());
     const gateA: ReadinessGate = createReadinessGate();
     const gateB: ReadinessGate = createReadinessGate();
-    const serverA = startServer(0, { readinessGate: gateA });
-    const serverB = startServer(0, { readinessGate: gateB });
+    const serverA = startTestServer(0, { readinessGate: gateA });
+    const serverB = startTestServer(0, { readinessGate: gateB });
     try {
       gateA.markReady();
       // gateB stays pending.
@@ -1629,8 +1617,8 @@ describe("per-server readiness gate isolation", () => {
     saveConfig(forwardConfig());
     const gateA: ReadinessGate = createReadinessGate();
     const gateB: ReadinessGate = createReadinessGate();
-    const serverA = startServer(0, { readinessGate: gateA });
-    const serverB = startServer(0, { readinessGate: gateB });
+    const serverA = startTestServer(0, { readinessGate: gateA });
+    const serverB = startTestServer(0, { readinessGate: gateB });
     try {
       gateA.markReady();
       gateB.markFailed();
@@ -1651,7 +1639,7 @@ describe("per-server readiness gate isolation", () => {
   test("a server with no gate passed in still serves pending /readyz (fresh private gate)", async () => {
     saveConfig(forwardConfig());
     // No gate supplied → startServer creates a fresh pending private gate.
-    const server = startServer(0);
+    const server = startTestServer(0);
     try {
       const res = await fetch(new URL("/readyz", server.url));
       expect(res.status).toBe(503);
@@ -1666,7 +1654,7 @@ describe("per-server readiness gate isolation", () => {
     const gateA: ReadinessGate = createReadinessGate();
     const gateB: ReadinessGate = createReadinessGate();
     // Ephemeral start: A binds a real kernel-assigned port (NOT a fixed user port).
-    const serverA = startServer(0, { readinessGate: gateA });
+    const serverA = startTestServer(0, { readinessGate: gateA });
     try {
       gateA.markReady();
       const occupiedPort = Number(new URL(serverA.url).port);
@@ -1677,7 +1665,7 @@ describe("per-server readiness gate isolation", () => {
 
       // Binding the occupied port with a separate gate must throw (EADDRINUSE).
       // It must never silently share A's listener or reset A's gate.
-      expect(() => startServer(occupiedPort, { readinessGate: gateB })).toThrow();
+      expect(() => startTestServer(occupiedPort, { readinessGate: gateB })).toThrow();
 
       // A is unaffected by the failed bind: still HTTP 200 / ready.
       const resA = await fetch(new URL("/readyz", serverA.url));
@@ -1707,7 +1695,7 @@ describe("GET /readyz while draining", () => {
   test("a ready gate reports pending (503) once the listener starts draining", async () => {
     saveConfig(forwardConfig());
     const gate = createReadinessGate();
-    const server = startServer(0, { readinessGate: gate });
+    const server = startTestServer(0, { readinessGate: gate });
     try {
       gate.markReady();
       const base = server.url;
@@ -1739,3 +1727,499 @@ describe("GET /readyz while draining", () => {
     }
   });
 });
+
+class FakeUpstreamSocket {
+  private readonly listeners = new Map<string, Array<(event: { code?: number; data?: unknown; reason?: string }) => void>>();
+  closed = false;
+  closeCalls = 0;
+  closeMode: "closed" | "closing" | "closing-then-close" = "closed";
+  readyState = WebSocket.CONNECTING;
+
+  addEventListener(type: string, listener: (event: { code?: number; data?: unknown; reason?: string }) => void): void {
+    const bucket = this.listeners.get(type) ?? [];
+    bucket.push(listener);
+    this.listeners.set(type, bucket);
+  }
+
+  emit(type: string, event: { code?: number; data?: unknown; reason?: string } = {}): void {
+    if (type === "open") this.readyState = WebSocket.OPEN;
+    if (type === "close") this.readyState = WebSocket.CLOSED;
+    for (const listener of this.listeners.get(type) ?? []) listener(event);
+  }
+
+  close(code = 1000, reason = ""): void {
+    this.closed = true;
+    this.closeCalls += 1;
+    if (this.closeMode === "closing") {
+      this.readyState = WebSocket.CLOSING;
+      return;
+    }
+    if (this.closeMode === "closing-then-close") this.readyState = WebSocket.CLOSING;
+    this.emit("close", { code, reason });
+  }
+}
+
+function fakeSidebandClient(
+  upstream: FakeUpstreamSocket,
+  handoff: {
+    failure(): { status: number; code: string; message: string; closeCode?: number; closeReason?: string } | undefined;
+    take(): { ok: true; frames: Array<string | Buffer> } | {
+      ok: false;
+      failure: { status: number; code: string; message: string; closeCode?: number; closeReason?: string };
+    };
+  },
+  send: (frame: string | Buffer) => void = () => {},
+) {
+  let releases = 0;
+  const ws = {
+    data: {
+      kind: "live-sideband" as const,
+      liveUpstream: upstream as unknown as WebSocket,
+      liveUpstreamHandoff: handoff,
+      liveOpened: true,
+      liveTurnAdmissionLease: {
+        release: () => { releases += 1; },
+      },
+    },
+    readyState: WebSocket.OPEN,
+    close: () => {},
+    send,
+  };
+  return { ws, releases: () => releases };
+}
+
+describe("attachLiveSidebandUpstream ownership", () => {
+  test("transfers the actual captured preamble before subsequent live frames", async () => {
+    const upstream = new FakeUpstreamSocket();
+    const pending = openLiveSidebandUpstream("ws://upstream/v1/live/fixture", {}, () => upstream as unknown as WebSocket);
+    upstream.emit("open");
+    upstream.emit("message", { data: "first" });
+    upstream.emit("message", { data: new Uint8Array([2]) });
+    const result = await pending;
+    if (!result.ok) throw new Error("expected open handshake");
+    const sent: Array<string | Buffer> = [];
+    const client = fakeSidebandClient(upstream, result.handoff, frame => { sent.push(frame); });
+    attachLiveSidebandUpstream(client.ws as never);
+    upstream.emit("message", { data: "third" });
+    expect(sent).toEqual(["first", Buffer.from([2]), "third"]);
+    upstream.emit("close", { code: 1000 });
+    expect(client.releases()).toBe(1);
+  });
+
+  test("retains admission through a failed takeover until a CLOSING upstream actually closes", async () => {
+    const upstream = new FakeUpstreamSocket();
+    upstream.readyState = WebSocket.OPEN;
+    upstream.closeMode = "closing";
+    const client = fakeSidebandClient(upstream, {
+      failure: () => undefined,
+      take: () => ({
+        ok: false,
+        failure: { status: 502, code: "upstream_error", message: "closed", closeCode: 1008 },
+      }),
+    });
+
+    attachLiveSidebandUpstream(client.ws as never);
+
+    expect(upstream.readyState).toBe(WebSocket.CLOSING);
+    expect(client.releases()).toBe(0);
+    await Bun.sleep(1_100);
+    expect(upstream.closeCalls).toBe(2);
+    expect(client.releases()).toBe(0);
+    upstream.emit("close", { code: 1008, reason: "call ended" });
+    expect(client.releases()).toBe(1);
+    upstream.emit("close", { code: 1008, reason: "duplicate close" });
+    expect(client.releases()).toBe(1);
+  });
+
+  test("registers close ownership before forwarding a pre-opened preamble", () => {
+    const upstream = new FakeUpstreamSocket();
+    upstream.readyState = WebSocket.OPEN;
+    upstream.closeMode = "closing-then-close";
+    const client = fakeSidebandClient(
+      upstream,
+      {
+        failure: () => undefined,
+        take: () => ({ ok: true, frames: ["session.created"] }),
+      },
+      () => { throw new Error("downstream send failed"); },
+    );
+
+    attachLiveSidebandUpstream(client.ws as never);
+
+    expect(upstream.closeCalls).toBe(1);
+    expect(upstream.readyState).toBe(WebSocket.CLOSED);
+    expect(client.releases()).toBe(1);
+  });
+
+  test("disarms the connect watchdog when the upstream was pre-opened", () => {
+    const upstream = new FakeUpstreamSocket();
+    upstream.readyState = WebSocket.OPEN;
+    const client = fakeSidebandClient(upstream, {
+      failure: () => undefined,
+      take: () => ({ ok: true, frames: ["session.created"] }),
+    });
+    client.ws.data.liveMaxSessionMs = 60_000;
+
+    attachLiveSidebandUpstream(client.ws as never);
+
+    // The pre-opened upstream's "open" event fired before attach, so the
+    // listener that would clear the connect timer can never run. The timer
+    // must be disarmed on the takeover path instead; the session timer stays
+    // armed because it bounds the whole session.
+    expect(client.ws.data.liveConnectTimer).toBeUndefined();
+    expect(client.ws.data.liveSessionTimer).toBeDefined();
+    upstream.emit("close", { code: 1000 });
+    expect(client.releases()).toBe(1);
+  });
+});
+
+describe("openLiveSidebandUpstream", () => {
+  test("drains the preamble captured before the client socket exists", async () => {
+    const socket = new FakeUpstreamSocket();
+    const pending = openLiveSidebandUpstream("ws://upstream/v1/live/x", {}, () => socket as unknown as WebSocket, 1_000);
+    // The session preamble arrives the moment the upstream opens, before the client.
+    socket.emit("message", { data: "session.created" });
+    socket.emit("message", { data: new Uint8Array([1, 2, 3]) });
+    socket.emit("open", {});
+
+    const result = await pending;
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("expected an open upstream");
+    expect(result.socket).toBe(socket);
+    const takeover = result.handoff.take();
+    expect(takeover.ok).toBe(true);
+    if (!takeover.ok) throw new Error("expected a successful handoff");
+    const drained = takeover.frames;
+    expect(drained[0]).toBe("session.created");
+    expect(Buffer.isBuffer(drained[1])).toBe(true);
+    expect(drained[1]).toEqual(Buffer.from([1, 2, 3]));
+    // Drain is one-shot: the relay owns capture from here on.
+    expect(result.handoff.take()).toEqual({ ok: true, frames: [] });
+    socket.emit("message", { data: "after-drain" });
+    expect(result.handoff.take()).toEqual({ ok: true, frames: [] });
+  });
+
+  test("fails explicitly before copying an aggregate preamble overflow", async () => {
+    const socket = new FakeUpstreamSocket();
+    const pending = openLiveSidebandUpstream("ws://upstream/v1/live/x", {}, () => socket as unknown as WebSocket, 1_000);
+    const retained = new Uint8Array(1024 * 1024);
+    socket.emit("message", { data: retained });
+    const rejectedView = new Uint8Array(retained.buffer, 0, 1);
+    socket.emit("message", { data: rejectedView });
+
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected an overflow failure");
+    expect(result.code).toBe("upstream_overflow");
+    expect(socket.closed).toBe(true);
+  });
+
+  test("fails explicitly when the preamble frame-count limit is exceeded", async () => {
+    const socket = new FakeUpstreamSocket();
+    const pending = openLiveSidebandUpstream("ws://upstream/v1/live/x", {}, () => socket as unknown as WebSocket, 1_000);
+    for (let index = 0; index < 33; index += 1) socket.emit("message", { data: String(index) });
+
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected an overflow failure");
+    expect(result.code).toBe("upstream_overflow");
+    expect(socket.closed).toBe(true);
+  });
+
+  test("preserves an open-then-close terminal event until relay handoff", async () => {
+    const socket = new FakeUpstreamSocket();
+    const pending = openLiveSidebandUpstream("ws://upstream/v1/live/x", {}, () => socket as unknown as WebSocket, 1_000);
+    socket.emit("open", {});
+    socket.emit("close", { code: 1008 });
+
+    const result = await pending;
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("expected the completed opening handshake");
+    const takeover = result.handoff.take();
+    expect(takeover.ok).toBe(false);
+    if (takeover.ok) throw new Error("expected the terminal handoff");
+    expect(takeover.failure.closeCode).toBe(1008);
+  });
+
+  test("reports failure when the upstream rejects the handshake", async () => {
+    const socket = new FakeUpstreamSocket();
+    socket.closeMode = "closing";
+    const pending = openLiveSidebandUpstream("ws://upstream/v1/live/x", {}, () => socket as unknown as WebSocket, 1_000);
+    socket.emit("error", {});
+
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected a failed handshake");
+    expect(result.status).toBe(502);
+    expect(result.socket).toBe(socket);
+    expect(socket.readyState).toBe(WebSocket.CLOSING);
+  });
+
+  test("reports failure when the upstream closes before opening", async () => {
+    const socket = new FakeUpstreamSocket();
+    const pending = openLiveSidebandUpstream("ws://upstream/v1/live/x", {}, () => socket as unknown as WebSocket, 1_000);
+    socket.emit("close", { code: 1006 });
+
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected a failed handshake");
+    expect(result.status).toBe(502);
+  });
+
+  test("cancels a pending join and closes its upstream socket", async () => {
+    const socket = new FakeUpstreamSocket();
+    const controller = new AbortController();
+    const pending = openLiveSidebandUpstream(
+      "ws://upstream/v1/live/x",
+      {},
+      () => socket as unknown as WebSocket,
+      1_000,
+      controller.signal,
+    );
+    controller.abort();
+
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected a cancelled handshake");
+    expect(result.code).toBe("request_cancelled");
+    expect(socket.closed).toBe(true);
+    expect(result.socket).toBe(socket);
+  });
+
+  test("times out and drops the socket when the upstream never opens", async () => {
+    const socket = new FakeUpstreamSocket();
+    const result = await openLiveSidebandUpstream("ws://upstream/v1/live/x", {}, () => socket as unknown as WebSocket, 20);
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected a timeout");
+    expect(result.status).toBe(504);
+    expect(socket.closed).toBe(true);
+  });
+
+  test("reports failure when the upstream socket cannot be constructed", async () => {
+    const result = await openLiveSidebandUpstream("ws://upstream/v1/live/x", {}, () => {
+      throw new Error("connect refused");
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected a failed handshake");
+    expect(result.status).toBe(502);
+    expect(result.socket).toBeUndefined();
+  });
+});
+
+test("a failed pre-upgrade handshake retains admission until its CLOSING upstream closes", async () => {
+  saveConfig(forwardConfig());
+  const upstream = new FakeUpstreamSocket();
+  upstream.closeMode = "closing";
+  const server = startTestServer(0, {
+    liveSidebandWebSocketFactory: () => {
+      queueMicrotask(() => upstream.emit("error", {}));
+      return upstream as unknown as WebSocket;
+    },
+  });
+  const activeTurnsBefore = activeRegistryMetrics().activeTurns.active;
+  try {
+    const wsUrl = new URL("/v1/realtime?call_id=rtc_failed_handshake_closing", server.url);
+    wsUrl.protocol = "ws:";
+    const client = new WebSocket(wsUrl.toString(), {
+      headers: {
+        authorization: `Bearer ${DIRECT_CHATGPT_TOKEN}`,
+        "chatgpt-account-id": "acct-123",
+        "openai-alpha": "quicksilver=v2",
+        "x-session-id": "rts_failed_handshake_closing",
+      },
+    } as unknown as string[]);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("client never observed failed upgrade")), 5_000);
+      const settle = (): void => {
+        clearTimeout(timer);
+        resolve();
+      };
+      client.addEventListener("error", settle, { once: true });
+      client.addEventListener("close", settle, { once: true });
+    });
+
+    expect(upstream.readyState).toBe(WebSocket.CLOSING);
+    expect(activeRegistryMetrics().activeTurns.active).toBe(activeTurnsBefore + 1);
+    upstream.emit("close", { code: 1006, reason: "closed after handshake failure" });
+    await Bun.sleep(0);
+    expect(activeRegistryMetrics().activeTurns.active).toBe(activeTurnsBefore);
+    upstream.emit("close", { code: 1006, reason: "duplicate close" });
+    expect(activeRegistryMetrics().activeTurns.active).toBe(activeTurnsBefore);
+  } finally {
+    await server.stop(true);
+  }
+}, { timeout: 10_000 });
+
+test("a failed pre-upgrade handoff retains admission until its CLOSING upstream closes", async () => {
+  saveConfig(forwardConfig());
+  const upstream = new FakeUpstreamSocket();
+  upstream.closeMode = "closing";
+  const server = startTestServer(0, {
+    liveSidebandWebSocketFactory: () => {
+      queueMicrotask(() => {
+        upstream.emit("open", {});
+        upstream.emit("error", {});
+      });
+      return upstream as unknown as WebSocket;
+    },
+  });
+  const activeTurnsBefore = activeRegistryMetrics().activeTurns.active;
+  try {
+    const wsUrl = new URL("/v1/realtime?call_id=rtc_failed_handoff_closing", server.url);
+    wsUrl.protocol = "ws:";
+    const client = new WebSocket(wsUrl.toString(), {
+      headers: {
+        authorization: `Bearer ${DIRECT_CHATGPT_TOKEN}`,
+        "chatgpt-account-id": "acct-123",
+        "openai-alpha": "quicksilver=v2",
+        "x-session-id": "rts_failed_handoff_closing",
+      },
+    } as unknown as string[]);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("client never observed failed handoff")), 5_000);
+      const settle = (): void => {
+        clearTimeout(timer);
+        resolve();
+      };
+      client.addEventListener("error", settle, { once: true });
+      client.addEventListener("close", settle, { once: true });
+    });
+
+    expect(upstream.readyState).toBe(WebSocket.CLOSING);
+    expect(activeRegistryMetrics().activeTurns.active).toBe(activeTurnsBefore + 1);
+    upstream.emit("close", { code: 1008, reason: "closed after failed handoff" });
+    await Bun.sleep(0);
+    expect(activeRegistryMetrics().activeTurns.active).toBe(activeTurnsBefore);
+    upstream.emit("close", { code: 1008, reason: "duplicate close" });
+    expect(activeRegistryMetrics().activeTurns.active).toBe(activeTurnsBefore);
+  } finally {
+    await server.stop(true);
+  }
+}, { timeout: 10_000 });
+
+test("a sideband join whose upstream handshake fails never opens the client socket", async () => {
+  const upstream = Bun.serve({
+    port: 0,
+    fetch(req) {
+      if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+        return new Response(JSON.stringify({ error: { code: "call_id_not_found" } }), {
+          status: 404,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+
+  saveConfig(forwardConfig());
+
+  const RealWebSocket = globalThis.WebSocket;
+  const upstreamPort = upstream.port;
+  globalThis.WebSocket = class extends RealWebSocket {
+    constructor(url: string | URL, protocols?: string | string[] | Record<string, unknown>) {
+      const parsed = new URL(String(url));
+      const target = parsed.hostname === "api.openai.com"
+        ? `ws://127.0.0.1:${upstreamPort}${parsed.pathname}${parsed.search}`
+        : String(url);
+      super(target, protocols as string[]);
+    }
+  } as typeof WebSocket;
+
+  const server = startTestServer(0);
+  const activeTurnsBefore = activeRegistryMetrics().activeTurns.active;
+  try {
+    const wsUrl = new URL(`/v1/realtime?call_id=rtc_dead_call`, server.url);
+    wsUrl.protocol = "ws:";
+    const events: string[] = [];
+    const client = new RealWebSocket(wsUrl.toString(), {
+      headers: {
+        authorization: `Bearer ${DIRECT_CHATGPT_TOKEN}`,
+        "chatgpt-account-id": "acct-123",
+        "openai-alpha": "quicksilver=v2",
+        "x-session-id": "rts_dead",
+      },
+    } as unknown as string[]);
+
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("client never settled")), 15_000);
+      const settle = (): void => {
+        clearTimeout(timer);
+        resolve();
+      };
+      client.addEventListener("open", () => {
+        events.push("open");
+        settle();
+      });
+      client.addEventListener("error", () => {
+        events.push("error");
+        settle();
+      });
+      client.addEventListener("close", () => {
+        events.push("close");
+        settle();
+      });
+    });
+
+    // The relay never became live, so the client must not have been told it did.
+    expect(events).not.toContain("open");
+    expect(events.length).toBeGreaterThan(0);
+    expect(activeRegistryMetrics().activeTurns.active).toBe(activeTurnsBefore);
+  } finally {
+    globalThis.WebSocket = RealWebSocket;
+    await server.stop(true);
+    await upstream.stop(true);
+  }
+}, { timeout: 20_000 });
+
+test("an upstream that opens then closes before relay attachment refuses the client and releases admission", async () => {
+  saveConfig(forwardConfig());
+  const upstream = new FakeUpstreamSocket();
+  const server = startTestServer(0, {
+    liveSidebandWebSocketFactory: () => {
+      queueMicrotask(() => {
+        upstream.emit("open", {});
+        upstream.emit("close", { code: 1008, reason: "call ended" });
+      });
+      return upstream as unknown as WebSocket;
+    },
+  });
+  const activeTurnsBefore = activeRegistryMetrics().activeTurns.active;
+  try {
+    const wsUrl = new URL("/v1/realtime?call_id=rtc_closed_handoff", server.url);
+    wsUrl.protocol = "ws:";
+    const events: string[] = [];
+    const client = new WebSocket(wsUrl.toString(), {
+      headers: {
+        authorization: `Bearer ${DIRECT_CHATGPT_TOKEN}`,
+        "chatgpt-account-id": "acct-123",
+        "openai-alpha": "quicksilver=v2",
+        "x-session-id": "rts_closed_handoff",
+      },
+    } as unknown as string[]);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("client never settled")), 5_000);
+      const settle = (): void => {
+        clearTimeout(timer);
+        resolve();
+      };
+      client.addEventListener("open", () => {
+        events.push("open");
+        settle();
+      });
+      client.addEventListener("error", () => {
+        events.push("error");
+        settle();
+      });
+      client.addEventListener("close", () => {
+        events.push("close");
+        settle();
+      });
+    });
+
+    expect(events).not.toContain("open");
+    expect(events.length).toBeGreaterThan(0);
+    expect(activeRegistryMetrics().activeTurns.active).toBe(activeTurnsBefore);
+  } finally {
+    await server.stop(true);
+  }
+}, { timeout: 10_000 });

@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, posix, win32 } from "node:path";
@@ -7,17 +7,22 @@ import { pathToFileURL } from "node:url";
 import * as serviceModule from "../../src/service";
 import { saveConfig } from "../../src/config";
 import { windowsEnvIndirectBatchValue } from "../../src/lib/win-paths";
+import { writeWindowsSchedulerAssets } from "../../src/service/windows-ops";
+import { windowsLauncherPaths, windowsServiceScriptPath, windowsTaskXmlPath } from "../../src/service/state";
+import { buildWindowsLauncherJscript } from "../../src/service/windows-scheduler-launcher";
 import { assertServiceAuthEnvironment, assertServiceEnvironmentMatchesInstall, bakedServicePathsDiagnostic, confirmServiceServing, launchdListenPort, systemdListenPort, buildPlist, buildUnit, buildWindowsLauncherVbs, buildWindowsSchtasksCreateArgs, buildWindowsSchtasksCreateArgsForXml, buildWindowsServiceScript, buildWindowsTaskXml as buildWindowsTaskXmlProduction, buildWindowsTaskXmlDocument, deriveWindowsServiceDiagnostic, deriveWindowsServiceDiagnosticForCurrentUser, expectedLaunchdCommand, installFreshWindowsSchedulerSafely, installServiceSafely, launchctlLoadFailed, launchdJobMatchesPlist, normalizeServiceSubcommand, parseServiceArgs, parseServiceInstallState, planServiceCommand, prepareServiceInstall, probeServiceInstallation, readWindowsSchedulerXmlState, registerFreshWindowsSchedulerTask, removeNativeWindowsServiceForScheduler, repairService, reportServiceServing, resolveServiceListenPort, runLaunchctl, selectServiceSubcommand, SERVICE_INSTALL_HEALTH_MS, SERVICE_INSTALL_HEALTH_WINDOWS_MS, serviceInstallHealthMs, serviceLogPath, serviceStartableFromTray, serviceStatusReport, serviceRetryCommand, serviceStatusSummary, stableLauncherEntry, systemdNeedsDaemonReload, systemdServiceInstallCleanupOps, uninstallSystemd, windowsListenPort, winswListenPort, startLaunchd, windowsTaskRegistrationHealthy as windowsTaskRegistrationHealthyProduction } from "../../src/service";
 import type { ServiceDiagnostic } from "../../src/service";
-import { definitionCarriesCredential, installLaunchd, resolvedProxyEnv, writeServiceDefinitionFile } from "../../src/service";
+import { definitionCarriesCredential, resolvedProxyEnv, writeServiceApiTokenFile, writeServiceDefinitionFile } from "../../src/service";
 import { buildWinswXml } from "../../src/lib/winsw";
 import { CONFIG_OWNER_FILE, CONFIG_UNINSTALL_MANIFEST, recordOwnedConfigPath, removeOwnedConfigState } from "../../src/lib/config-ownership";
 import { serviceApiTokenFilePath } from "../../src/lib/service-secrets";
-import { WindowsSchtasksError } from "../../src/lib/windows-elevation";
+import { isWindowsSchtasksCreateAccessDenied, WindowsSchtasksError } from "../../src/lib/windows-elevation";
+import { schtasks } from "../../src/service/windows-scheduler";
 import { resolveCurrentWindowsPrincipal, setWindowsPrincipalRunnerForTests } from "../../src/lib/windows-user-principal";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { ALL_PART_A_FAILURES, partAResult, partBResult } from "../helpers/windows-stop-caller-fixtures";
 import { repoRoot } from "../helpers/repo-root";
 
 const TEST_WINDOWS_TASK_SID = "S-1-5-21-111-222-333-1001";
@@ -45,6 +50,9 @@ const buildWindowsTaskXml = (...args: Parameters<typeof buildWindowsTaskXmlProdu
 const windowsTaskRegistrationHealthy = (...args: Parameters<typeof windowsTaskRegistrationHealthyProduction>) =>
   windowsTaskRegistrationHealthyProduction(args[0], args[1], args[2], args[3] === undefined ? TEST_WINDOWS_TASK_SID : args[3]);
 
+const LOGON_TRIGGER_BLOCK =
+  `<LogonTrigger>\n      <Enabled>true</Enabled>\n      <UserId>${TEST_WINDOWS_TASK_SID}</UserId>\n    </LogonTrigger>`;
+
 const TEST_DIR = join(import.meta.dir, ".tmp-service-test");
 const previousOpenCodexHome = process.env.OPENCODEX_HOME;
 const previousCodexHome = process.env.CODEX_HOME;
@@ -69,7 +77,6 @@ async function readText(path: string): Promise<string> {
 function windowsBatchValue(value: string): string {
   return value
     .replace(/%/g, "%%")
-    .replace(/\^/g, "^^")
     .replace(/"/g, "")
     .replace(/[\r\n]/g, "");
 }
@@ -137,6 +144,11 @@ describe("systemd service unit", () => {
     const second = join(TEST_DIR, "second");
     const probes: string[] = [];
     const result = stableLauncherEntry({
+      // `state: null` is what keeps this a PATH-discovery test. The recorded install
+      // launcher now wins over discovery (#4236 defect 1g), and the default reads the real
+      // `~/.opencodex/service-state.json` through the legacy fallback path, so leaving it
+      // out would make this assert the developer's own install instead.
+      state: null,
       env: { PATH: [first, second].join(delimiter) },
       isExecutableFile: candidate => {
         probes.push(candidate);
@@ -160,6 +172,7 @@ describe("systemd service unit", () => {
     writeFileSync(join(executableEntry, "ocx"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     try {
       expect(stableLauncherEntry({
+        state: null,
         env: { PATH: [directoryEntry, nonExecutableEntry, executableEntry].join(delimiter) },
       })).toBe(join(executableEntry, "ocx"));
     } finally {
@@ -167,9 +180,61 @@ describe("systemd service unit", () => {
     }
   });
 
+  test("a recorded launcher that still exists wins over an empty PATH", () => {
+    const recorded = join(TEST_DIR, "recorded", "ocx");
+    const state = { version: 2, backend: "scheduler", launcherPath: recorded } as never;
+
+    expect(stableLauncherEntry({
+      state,
+      env: { PATH: "" },
+      isExecutableFile: candidate => candidate === recorded,
+    })).toBe(recorded);
+
+    // A recorded launcher that has disappeared falls through to discovery rather than
+    // baking a path launchd cannot resolve.
+    const discovered = join(TEST_DIR, "discovered", "ocx");
+    expect(stableLauncherEntry({
+      state,
+      env: { PATH: join(TEST_DIR, "discovered") },
+      isExecutableFile: candidate => candidate === discovered,
+    })).toBe(discovered);
+
+    // A relative recorded value is refused for the same reason a bare `ocx` is: launchd
+    // would re-resolve it through PATH on every restart.
+    expect(stableLauncherEntry({
+      state: { version: 2, backend: "scheduler", launcherPath: "ocx" } as never,
+      env: { PATH: "" },
+      isExecutableFile: () => true,
+    })).toBe(null);
+  });
+
+  test("a repair without ocx on PATH keeps the recorded launcher in the systemd unit too", async () => {
+    const recorded = join(TEST_DIR, "recorded-systemd", "ocx");
+    const launcher = stableLauncherEntry({
+      state: { version: 2, backend: "scheduler", launcherPath: recorded } as never,
+      env: { PATH: "" },
+      isExecutableFile: candidate => candidate === recorded,
+    });
+    expect(launcher).toBe(recorded);
+
+    const unit = buildUnit(resolvedProxyEnv(), { launcher });
+    expectTextToContainPath(unit, recorded);
+    expect(unit).not.toContain("OCX_BUN_RUNTIME_PATH");
+
+    // And the installer feeds exactly this resolver into exactly that builder, so the
+    // preference above is the one Linux gets.
+    const service = await readText("src/service/systemd.ts");
+    const installSystemd = service.slice(
+      service.indexOf("function installSystemd()"),
+      service.indexOf("function startSystemd()"),
+    );
+    expect(installSystemd).toContain("const launcher = stableLauncherEntry();");
+    expect(installSystemd).toContain("buildUnit(resolvedProxyEnv(), { launcher })");
+  });
+
   test("bare service installs only when absent and otherwise selects no-admin repair", async () => {
     expect(normalizeServiceSubcommand()).toBe("install");
-    expect(normalizeServiceSubcommand("restart")).toBe("repair");
+    expect(normalizeServiceSubcommand("restart")).toBe("restart");
     expect(normalizeServiceSubcommand("start")).toBe("start");
     expect(normalizeServiceSubcommand("nope")).toBe("nope");
 
@@ -216,11 +281,28 @@ describe("systemd service unit", () => {
     expect(explicitInstall).toMatchObject({ ok: true, command: "install" });
     expect(probes).toBe(0);
 
-    const service = await readText("src/service.ts");
+    probes = 0;
+    const explicitRestart = planServiceCommand(["restart"], {
+      probeInstallation: () => { probes += 1; return { state: "installed" }; },
+    });
+    expect(explicitRestart).toMatchObject({ ok: true, command: "restart" });
+    expect(probes).toBe(0);
+    expect(selectServiceSubcommand(parseServiceArgs(["restart"]), {
+      hasExplicitSubcommand: true,
+      installed: true,
+    })).toBe("restart");
+
+    const service = await readText("src/service/cli.ts");
     const serviceCommand = service.slice(service.indexOf("export async function serviceCommand"));
     expect(serviceCommand).toContain("const plan = planServiceCommand(filteredArgs);");
     expect(serviceCommand).toContain("const { parsed, command } = plan;");
     expect(serviceCommand).toContain("switch (command)");
+    // Both verbs enter the shared repair branch, which hands the distinction to
+    // `repairService` rather than dispatching twice. Without the second half of the
+    // condition, `restart` would fall through to the usage error.
+    expect(serviceCommand).toContain('if (command === "repair" || command === "restart") {');
+    expect(serviceCommand).toContain('const verb: ServiceRepairVerb = command === "restart" ? "restart" : "repair";');
+    expect(serviceCommand).toContain("await repairService({ verb, supervisionLatch });");
   });
 
   test("Windows install presence distinguishes unknown queries from proven absence", () => {
@@ -285,7 +367,6 @@ describe("systemd service unit", () => {
     expect(unit).toContain('Environment="HTTP_PROXY=http://127.0.0.1:7890"');
     expect(unit).toContain('Environment="HTTPS_PROXY=http://127.0.0.1:7890"');
     expect(unit).toContain("NO_PROXY=");
-    // An unset key must not produce an empty assignment.
     expect(unit).not.toContain('Environment="ALL_PROXY="');
 
     const plist = buildPlist(proxyEnv);
@@ -309,6 +390,18 @@ describe("systemd service unit", () => {
     expect(unit).not.toContain("http_proxy=");
   });
 
+  test("Claude first-party's own intercept URL is never baked; a plain loopback proxy is", () => {
+    // A shell started by Claude Code inherits HTTPS_PROXY from ~/.claude/settings.json.
+    const own = "http://opencodex:tok@127.0.0.1:10200";
+    expect(resolvedProxyEnv({ HTTPS_PROXY: own }, own)).toEqual([]);
+    expect(resolvedProxyEnv({ HTTPS_PROXY: own, https_proxy: "http://127.0.0.1:7897" }, own))
+      .toEqual([{ name: "HTTPS_PROXY", value: "http://127.0.0.1:7897" }]);
+    expect(resolvedProxyEnv({ HTTPS_PROXY: "http://127.0.0.1:7897", HTTP_PROXY: "http://user:pw@127.0.0.1:7897" }))
+      .toEqual([{ name: "HTTP_PROXY", value: "http://user:pw@127.0.0.1:7897" }, { name: "HTTPS_PROXY", value: "http://127.0.0.1:7897" }]);
+    expect(resolvedProxyEnv({ HTTPS_PROXY: "http://opencodex:corporate-password@127.0.0.1:8080" }, own))
+      .toEqual([{ name: "HTTPS_PROXY", value: "http://opencodex:corporate-password@127.0.0.1:8080" }]);
+  });
+
   test("the Windows wrapper bakes proxy env the same way the unit and plist do (#2107)", () => {
     // This builder was the only one of the three with no proxy assertion, because the only way
     // to reach it was to assign process.env — the pattern that leaked HTTP_PROXY across files.
@@ -319,44 +412,14 @@ describe("systemd service unit", () => {
     );
 
     expect(script).toContain("HTTP_PROXY=http://127.0.0.1:7890");
-    // Lower-case spellings are baked under the canonical name, never both.
     expect(script).toContain("NO_PROXY=localhost");
     expect(script).not.toContain("no_proxy=");
     expect(script).not.toContain("HTTPS_PROXY=");
   });
 
 
-  test("preserves custom Codex and OpenCodex homes", () => {
-    const oldCodexHome = process.env.CODEX_HOME;
-    const oldCodexSqliteHome = process.env.CODEX_SQLITE_HOME;
-    const oldOpenCodexHome = process.env.OPENCODEX_HOME;
-    const oldApiAuthToken = process.env.OPENCODEX_API_AUTH_TOKEN;
-    try {
-      process.env.CODEX_HOME = "/tmp/codex-home";
-      process.env.CODEX_SQLITE_HOME = "/tmp/codex-sqlite-home";
-      process.env.OPENCODEX_HOME = "/tmp/opencodex-home";
-      process.env.OPENCODEX_API_AUTH_TOKEN = "local-secret";
-      const unit = buildUnit();
-      expect(unit).toContain('Environment="CODEX_HOME=/tmp/codex-home"');
-      expect(unit).toContain('Environment="CODEX_SQLITE_HOME=/tmp/codex-sqlite-home"');
-      expect(unit).toContain('Environment="OPENCODEX_HOME=/tmp/opencodex-home"');
-      expectTextToContainPath(unit, serviceApiTokenFilePath());
-      expect(unit).not.toContain("local-secret");
-      expect(unit).not.toContain("Environment=\"OPENCODEX_API_AUTH_TOKEN=");
-    } finally {
-      if (oldCodexHome === undefined) delete process.env.CODEX_HOME;
-      else process.env.CODEX_HOME = oldCodexHome;
-      if (oldCodexSqliteHome === undefined) delete process.env.CODEX_SQLITE_HOME;
-      else process.env.CODEX_SQLITE_HOME = oldCodexSqliteHome;
-      if (oldOpenCodexHome === undefined) delete process.env.OPENCODEX_HOME;
-      else process.env.OPENCODEX_HOME = oldOpenCodexHome;
-      if (oldApiAuthToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
-      else process.env.OPENCODEX_API_AUTH_TOKEN = oldApiAuthToken;
-    }
-  });
-
   test("service start checks for the systemd user unit before shelling out", async () => {
-    const service = await readText("src/service.ts");
+    const service = await readText("src/service/systemd.ts");
     const installSystemd = service.slice(service.indexOf("function installSystemd()"), service.indexOf("function startSystemd()"));
     const startSystemd = service.slice(service.indexOf("function startSystemd()"), service.indexOf("function stopSystemd()"));
 
@@ -381,9 +444,6 @@ describe("systemd service unit", () => {
     expect(installSystemd).not.toContain("ocx service install");
     expect(installSystemd).not.toContain("process.exit(1)");
 
-    // #2898: the unit and the recorded install state must agree about WHAT is launched, so
-    // the launcher is resolved once and handed to both. Resolving twice would let the
-    // staleness check validate a path the unit does not run.
     const resolveAt = installSystemd.indexOf("stableLauncherEntry()");
     expect(resolveAt).toBeGreaterThan(-1);
     expect(resolveAt).toBeLessThan(writeAt);
@@ -393,7 +453,7 @@ describe("systemd service unit", () => {
 });
 
 describe("service install auth preflight", () => {
-  test("rejects non-loopback service install without a persisted API token", () => {
+  test("a non-loopback install no longer demands the env token", () => {
     if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
     mkdirSync(TEST_DIR, { recursive: true });
     process.env.OPENCODEX_HOME = TEST_DIR;
@@ -405,7 +465,153 @@ describe("service install auth preflight", () => {
       defaultProvider: "openai",
     } as OcxConfig);
 
-    expect(() => assertServiceAuthEnvironment()).toThrow("OPENCODEX_API_AUTH_TOKEN");
+    expect(() => assertServiceAuthEnvironment()).not.toThrow();
+  });
+
+  test("provisioning generates an owner-only token, then reuses it on repair and reinstall", () => {
+    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+    mkdirSync(TEST_DIR, { recursive: true });
+    process.env.OPENCODEX_HOME = TEST_DIR;
+    delete process.env.OPENCODEX_API_AUTH_TOKEN;
+    saveConfig({
+      port: 10100,
+      hostname: "0.0.0.0",
+      providers: { openai: { adapter: "openai-chat", baseUrl: "https://api.example.test/v1" } },
+      defaultProvider: "openai",
+    } as OcxConfig);
+
+    const first = writeServiceApiTokenFile();
+    expect(first).toEqual({ path: serviceApiTokenFilePath(), origin: "generated" });
+    const token = readFileSync(serviceApiTokenFilePath(), "utf8").trim();
+    expect(token).toMatch(/^[0-9a-f]{64}$/);
+    if (process.platform !== "win32") {
+      expect(statSync(serviceApiTokenFilePath()).mode & 0o777).toBe(0o600);
+    }
+
+    expect(writeServiceApiTokenFile()).toEqual({ path: serviceApiTokenFilePath(), origin: "file" });
+    expect(readFileSync(serviceApiTokenFilePath(), "utf8").trim()).toBe(token);
+    expect(() => assertServiceAuthEnvironment()).not.toThrow();
+  });
+
+  test("an env token still wins, and a loopback install generates nothing", () => {
+    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+    mkdirSync(TEST_DIR, { recursive: true });
+    process.env.OPENCODEX_HOME = TEST_DIR;
+    process.env.OPENCODEX_API_AUTH_TOKEN = "operator-chosen-data-key";
+    saveConfig({
+      port: 10100,
+      hostname: "0.0.0.0",
+      providers: { openai: { adapter: "openai-chat", baseUrl: "https://api.example.test/v1" } },
+      defaultProvider: "openai",
+    } as OcxConfig);
+    expect(writeServiceApiTokenFile()).toEqual({ path: serviceApiTokenFilePath(), origin: "env" });
+    expect(readFileSync(serviceApiTokenFilePath(), "utf8").trim()).toBe("operator-chosen-data-key");
+
+    // Loopback needs no data-plane credential, and on a machine connected to a hub the same
+    // file holds that hub's issued client key: a local install must not invent or clobber one.
+    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+    mkdirSync(TEST_DIR, { recursive: true });
+    delete process.env.OPENCODEX_API_AUTH_TOKEN;
+    saveConfig({
+      port: 10100,
+      hostname: "127.0.0.1",
+      providers: { openai: { adapter: "openai-chat", baseUrl: "https://api.example.test/v1" } },
+      defaultProvider: "openai",
+    } as OcxConfig);
+    expect(writeServiceApiTokenFile()).toBeNull();
+    expect(existsSync(serviceApiTokenFilePath())).toBe(false);
+  });
+
+  test("an unusable token file is reported by the preflight instead of failing mid-install", () => {
+    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+    mkdirSync(TEST_DIR, { recursive: true });
+    process.env.OPENCODEX_HOME = TEST_DIR;
+    delete process.env.OPENCODEX_API_AUTH_TOKEN;
+    saveConfig({
+      port: 10100,
+      hostname: "0.0.0.0",
+      providers: { openai: { adapter: "openai-chat", baseUrl: "https://api.example.test/v1" } },
+      defaultProvider: "openai",
+    } as OcxConfig);
+    writeFileSync(serviceApiTokenFilePath(), "\n", "utf8");
+
+    expect(() => assertServiceAuthEnvironment()).toThrow(/cannot be used/);
+    expect(() => assertServiceAuthEnvironment()).toThrow(/ocx service/);
+    expect(() => writeServiceApiTokenFile()).toThrow(/empty/);
+  });
+
+  test("the admin-token refusal tells the operator to unset, not to invent a key", () => {
+    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+    mkdirSync(TEST_DIR, { recursive: true });
+    process.env.OPENCODEX_HOME = TEST_DIR;
+    process.env.OPENCODEX_API_AUTH_TOKEN = `ocx_admin_${"f".repeat(40)}`;
+    saveConfig({
+      port: 10100,
+      hostname: "0.0.0.0",
+      providers: { openai: { adapter: "openai-chat", baseUrl: "https://api.example.test/v1" } },
+      defaultProvider: "openai",
+    } as OcxConfig);
+
+    expect(() => assertServiceAuthEnvironment()).toThrow(/unset OPENCODEX_API_AUTH_TOKEN/);
+    expect(() => assertServiceAuthEnvironment()).toThrow(/provisions/);
+    expect(() => writeServiceApiTokenFile()).toThrow(/management \(admin\) token/);
+    expect(existsSync(serviceApiTokenFilePath())).toBe(false);
+  });
+
+  test("a reused token file that holds the ADMIN token is refused, not silently accepted", () => {
+    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+    mkdirSync(TEST_DIR, { recursive: true });
+    process.env.OPENCODEX_HOME = TEST_DIR;
+    delete process.env.OPENCODEX_API_AUTH_TOKEN;
+    saveConfig({
+      port: 10100,
+      hostname: "0.0.0.0",
+      providers: { openai: { adapter: "openai-chat", baseUrl: "https://api.example.test/v1" } },
+      defaultProvider: "openai",
+    } as OcxConfig);
+    const admin = `ocx_admin_${"f".repeat(43)}`;
+    writeFileSync(serviceApiTokenFilePath(), `${admin}\n`, "utf8");
+
+    expect(() => assertServiceAuthEnvironment()).toThrow(/management \(admin\) token/);
+    expect(() => assertServiceAuthEnvironment()).toThrow(/ocx service repair/);
+    expect(() => assertServiceAuthEnvironment()).not.toThrow(/unset OPENCODEX_API_AUTH_TOKEN/);
+    expect(() => writeServiceApiTokenFile()).toThrow(/not a data-plane token/);
+    // Refusing must not mutate the file; the operator deletes it deliberately.
+    expect(readFileSync(serviceApiTokenFilePath(), "utf8").trim()).toBe(admin);
+
+    // And a LOOPBACK install is refused too: `buildServiceShellCommand` cats the file into
+    // OPENCODEX_API_AUTH_TOKEN whenever it exists, whatever the hostname, so the management
+    // plane is fenced closed at boot there as well.
+    saveConfig({
+      port: 10100,
+      hostname: "127.0.0.1",
+      providers: { openai: { adapter: "openai-chat", baseUrl: "https://api.example.test/v1" } },
+      defaultProvider: "openai",
+    } as OcxConfig);
+    expect(() => assertServiceAuthEnvironment()).toThrow(/management \(admin\) token/);
+  });
+
+  test("reusing an existing token file makes 'owner-only' true rather than assumed", () => {
+    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+    mkdirSync(TEST_DIR, { recursive: true });
+    process.env.OPENCODEX_HOME = TEST_DIR;
+    delete process.env.OPENCODEX_API_AUTH_TOKEN;
+    saveConfig({
+      port: 10100,
+      hostname: "0.0.0.0",
+      providers: { openai: { adapter: "openai-chat", baseUrl: "https://api.example.test/v1" } },
+      defaultProvider: "openai",
+    } as OcxConfig);
+    // `readServiceApiTokenState` accepts any bounded regular file, so a reused token can be
+    // world-readable -- and `ocx status` calls that path "owner-only".
+    writeFileSync(serviceApiTokenFilePath(), `${"c".repeat(64)}\n`, { encoding: "utf8", mode: 0o644 });
+    if (process.platform !== "win32") chmodSync(serviceApiTokenFilePath(), 0o644);
+
+    expect(writeServiceApiTokenFile()).toEqual({ path: serviceApiTokenFilePath(), origin: "file" });
+    expect(readFileSync(serviceApiTokenFilePath(), "utf8").trim()).toBe("c".repeat(64));
+    if (process.platform !== "win32") {
+      expect(statSync(serviceApiTokenFilePath()).mode & 0o777).toBe(0o600);
+    }
   });
 
   test("allows non-loopback service install when the API token is in the service environment", () => {
@@ -495,23 +701,14 @@ describe("Windows service task", () => {
     expect(xml).toContain("<RestartOnFailure>");
     expect(xml).toContain("<Interval>PT1M</Interval>");
     expect(xml).toContain("<Count>3</Count>");
-    // The action is wscript running the hidden VBS launcher, never the console batch directly.
     expect(xml).toMatch(/<Command>.*wscript\.exe<\/Command>/);
     expect(xml).toContain('<Arguments>/b /nologo &quot;C:\\Users\\a&amp;b\\.opencodex\\opencodex-service-launcher.vbs&quot;</Arguments>');
     expect(xml).not.toContain("<Command>C:\\Users\\a&amp;b\\.opencodex\\opencodex-service.cmd</Command>");
   });
 
-  /**
-   * The task runs under InteractiveToken, so Windows kills the proxy with the interactive
-   * session and the wrapper records exit code 1073807364 (STATUS_CONTROL_C_EXIT). With a lone
-   * LogonTrigger there was no way back before the next interactive logon, so signing out of a
-   * Remote Desktop session left the proxy down — observed gaps of up to ~60 hours in the
-   * wrapper log. These triggers do not prevent the kill; they make it recoverable on connect.
-   */
   test("registers session-reconnect triggers so a disconnected session can restart the proxy", () => {
     const xml = buildWindowsTaskXml("s.cmd", "l.vbs");
     const triggers = /<Triggers>([\s\S]*?)<\/Triggers>/i.exec(xml)?.[1] ?? "";
-    // Logon recovery is kept; the session triggers are additive.
     expect(triggers).toContain("<LogonTrigger>");
     for (const stateChange of ["RemoteConnect", "SessionUnlock", "ConsoleConnect"]) {
       expect(triggers).toContain(`<StateChange>${stateChange}</StateChange>`);
@@ -588,13 +785,6 @@ describe("Windows service task", () => {
     });
   });
 
-  /**
-   * `UserId` is optional in the schema, and omitting it makes a SessionStateChangeTrigger fire
-   * for any account's session change. Scope it to the installing account when that account is
-   * known. The builder is synchronous and cannot force an account lookup, so an unknown
-   * account degrades to the unscoped trigger — the same position the pre-existing
-   * `LogonTrigger` is already in, and still better than having no recovery trigger at all.
-   */
   test("scopes session-recovery triggers to the installing account when it is known", () => {
     const scoped = buildWindowsTaskXml("s.cmd", "l.vbs", undefined, "MACHINE\\installer");
     const elements = scoped.match(/<SessionStateChangeTrigger>[\s\S]*?<\/SessionStateChangeTrigger>/gi) ?? [];
@@ -625,6 +815,19 @@ describe("Windows service task", () => {
       expect(stateChangeAt).toBeGreaterThan(-1);
       expect(userIdAt).toBeLessThan(stateChangeAt);
     }
+  });
+
+  test("scopes the logon trigger to the installing account so a non-elevated create succeeds", () => {
+    const scoped = buildWindowsTaskXml("s.cmd", "l.vbs", undefined, "MACHINE\\installer");
+    const logon = /<LogonTrigger>[\s\S]*?<\/LogonTrigger>/i.exec(scoped)?.[0] ?? "";
+    expect(logon).toContain("<Enabled>true</Enabled>");
+    expect(logon).toContain("<UserId>MACHINE\\installer</UserId>");
+    expect(logon.indexOf("<Enabled>")).toBeLessThan(logon.indexOf("<UserId>"));
+
+    const unscoped = buildWindowsTaskXml("s.cmd", "l.vbs", undefined, "");
+    const unscopedLogon = /<LogonTrigger>[\s\S]*?<\/LogonTrigger>/i.exec(unscoped)?.[0] ?? "";
+    expect(unscopedLogon).toContain("<Enabled>true</Enabled>");
+    expect(unscopedLogon).not.toContain("<UserId>");
   });
 
   test("accepts an explicit session scope only for the known matching identity", () => {
@@ -673,10 +876,13 @@ describe("Windows service task", () => {
     const scoped = buildWindowsTaskXml("ignored.cmd", guardLauncher, undefined, "MACHINE\\installer")
       .replace(/<Command>.*?<\/Command>/, `<Command>${guardWscript}</Command>`);
     const duplicateScope = scoped.replace(
-      "<UserId>MACHINE\\installer</UserId>",
-      "<UserId>MACHINE\\installer</UserId><UserId>MACHINE\\installer</UserId>",
+      "<UserId>MACHINE\\installer</UserId>\n      <StateChange>",
+      "<UserId>MACHINE\\installer</UserId><UserId>MACHINE\\installer</UserId>\n      <StateChange>",
     );
-    const emptyScope = scoped.replace("MACHINE\\installer", "");
+    const emptyScope = scoped.replace(
+      "<UserId>MACHINE\\installer</UserId>\n      <StateChange>",
+      "<UserId></UserId>\n      <StateChange>",
+    );
     expect(windowsTaskRegistrationHealthy(duplicateScope, guardWscript, guardLauncher, "MACHINE\\installer")).toBe(false);
     expect(windowsTaskRegistrationHealthy(emptyScope, guardWscript, guardLauncher, "MACHINE\\installer")).toBe(false);
 
@@ -694,7 +900,6 @@ describe("Windows service task", () => {
     ]) expect(windowsTaskRegistrationHealthy(mutated, wscript, launcher)).toBe(false);
   });
 
-  // --- #432: Task Scheduler omits schema defaults when exporting ---------------
 
   test("accepts canonicalized scheduler XML with omitted defaults", () => {
     const wscript = "C:\\Windows\\System32\\wscript.exe";
@@ -704,10 +909,10 @@ describe("Windows service task", () => {
     // Windows drops elements equal to their schema default when it exports a task:
     // Trigger/Settings Enabled default to true and RunLevel defaults to LeastPrivilege.
     const canonical = xml
-      .replace("<LogonTrigger>\n      <Enabled>true</Enabled>\n    </LogonTrigger>", "<LogonTrigger />")
+      .replace(LOGON_TRIGGER_BLOCK, `<LogonTrigger><UserId>${TEST_WINDOWS_TASK_SID}</UserId></LogonTrigger>`)
       .replace("    <RunLevel>LeastPrivilege</RunLevel>\n", "")
       .replace("    <Enabled>true</Enabled>\n    <Hidden>", "    <Hidden>");
-    expect(canonical).toContain("<LogonTrigger />");
+    expect(canonical).toContain(`<LogonTrigger><UserId>${TEST_WINDOWS_TASK_SID}</UserId></LogonTrigger>`);
     expect(canonical).not.toContain("RunLevel");
 
     expect(windowsTaskRegistrationHealthy(canonical, wscript, launcher)).toBe(true);
@@ -718,7 +923,6 @@ describe("Windows service task", () => {
     });
   });
 
-  // --- #608: Task Scheduler canonicalizes escaped text when exporting ---------
 
   test("accepts an export whose Arguments quotes were canonicalized", () => {
     const wscript = "C:\\Windows\\System32\\wscript.exe";
@@ -733,7 +937,6 @@ describe("Windows service task", () => {
     );
     expect(canonical).toContain(`<Arguments>/b /nologo "${launcher}"</Arguments>`);
     expect(windowsTaskRegistrationHealthy(canonical, wscript, launcher)).toBe(true);
-    // The escaped form we emit must keep working too.
     expect(windowsTaskRegistrationHealthy(xml, wscript, launcher)).toBe(true);
   });
 
@@ -801,7 +1004,6 @@ describe("Windows service task", () => {
     const xml = buildWindowsTaskXml("ignored.cmd", launcher)
       .replace(/<Command>.*?<\/Command>/, `<Command>${wscript}</Command>`);
 
-    // Trigger disabled explicitly.
     expect(windowsTaskRegistrationHealthy(
       xml.replace("<LogonTrigger>\n      <Enabled>true</Enabled>", "<LogonTrigger>\n      <Enabled>false</Enabled>"),
       wscript,
@@ -818,7 +1020,7 @@ describe("Windows service task", () => {
     const launcher = "C:\\Users\\Test\\.opencodex\\service-launcher.vbs";
     const xml = buildWindowsTaskXml("ignored.cmd", launcher)
       .replace(/<Command>.*?<\/Command>/, `<Command>${wscript}</Command>`);
-    const bootOnly = xml.replace("<LogonTrigger>\n      <Enabled>true</Enabled>\n    </LogonTrigger>", "<BootTrigger />");
+    const bootOnly = xml.replace(LOGON_TRIGGER_BLOCK, "<BootTrigger />");
 
     // The schema allows arbitrary XML under Task/Data, and comments could smuggle a
     // decoy too — neither may stand in for a real logon trigger.
@@ -880,7 +1082,6 @@ describe("Windows service task", () => {
   test("hidden launcher VBS stays resident and escapes quotes in the wrapper path", () => {
     const vbs = buildWindowsLauncherVbs('C:\\Users\\quo"te\\.opencodex\\opencodex-service.cmd');
 
-    // windowStyle 0 (hidden) + bWaitOnReturn True (resident, so IgnoreNew and /end keep working).
     expect(vbs).toContain(", 0, True");
     expect(vbs).toContain('shell.Run """C:\\Users\\quo""te\\.opencodex\\opencodex-service.cmd""", 0, True');
     expect(vbs).toContain('CreateObject("WScript.Shell")');
@@ -892,12 +1093,24 @@ describe("Windows service task", () => {
     expect(vbs).toContain("C:\\Users\\한글사용자\\.opencodex\\opencodex-service.cmd");
   });
 
-  test("writes the launcher VBS with a UTF-16 BOM so non-ASCII paths survive WSH decoding", async () => {
-    const service = await Bun.file(new URL("../../src/service.ts", import.meta.url)).text();
+  test.each(["vbs", "js"] as const)("writes the %s launcher and its matching registration with UTF-16 BOMs", extension => {
+    process.env.OPENCODEX_HOME = join(TEST_DIR, "한글 사용자");
+    process.env.CODEX_HOME = join(TEST_DIR, "codex");
+    delete process.env.OPENCODEX_API_AUTH_TOKEN;
+    writeWindowsSchedulerAssets({ path: process.execPath, source: "process", overrideEnv: "OPENCODEX_BUN_PATH" }, extension);
+    const [vbs, js] = windowsLauncherPaths();
+    const path = extension === "js" ? js : vbs;
+    const contents = (extension === "js" ? buildWindowsLauncherJscript : buildWindowsLauncherVbs)(windowsServiceScriptPath());
+    expect(readFileSync(path, "utf16le")).toBe("\uFEFF" + contents);
+    expect(existsSync(extension === "js" ? vbs : js)).toBe(false);
+    const xml = readFileSync(windowsTaskXmlPath(), "utf16le");
+    expect(xml.charCodeAt(0)).toBe(0xFEFF);
+    expect(windowsTaskRegistrationHealthy(xml, undefined, path)).toBe(true);
+  });
 
-    expect(service).toContain('writeServiceAssetWithRetry(windowsLauncherVbsPath(), `\\uFEFF${buildWindowsLauncherVbs(script)}`, "utf16le")');
-    // Uninstall must clean the launcher asset alongside the script and task XML.
-    expect(service).toContain("if (existsSync(windowsLauncherVbsPath())) unlinkSync(windowsLauncherVbsPath());");
+  test("uninstall removes both scheduler launcher formats", async () => {
+    const service = await readText("src/service/windows-ops.ts");
+    expect(service).toContain("for (const path of windowsLauncherPaths()) if (existsSync(path)) unlinkSync(path);");
   });
 
   test("writes Task Scheduler XML with an exact SID and UTF-16 BOM", () => {
@@ -908,23 +1121,29 @@ describe("Windows service task", () => {
 
   test("escapes environment values that would break out of set quotes", () => {
     const oldPath = process.env.PATH;
+    const oldCodexHome = process.env.CODEX_HOME;
     const oldOpenCodexHome = process.env.OPENCODEX_HOME;
     const oldApiAuthToken = process.env.OPENCODEX_API_AUTH_TOKEN;
     try {
       process.env.PATH = 'C:\\safe" & echo PWNED & rem "';
+      process.env.CODEX_HOME = 'C:\\codex" & del C:\\important & rem "';
       process.env.OPENCODEX_HOME = 'C:\\ocx" & del C:\\important & rem "';
       process.env.OPENCODEX_API_AUTH_TOKEN = 'token" & echo LEAK & rem "';
       const script = buildWindowsServiceScript();
       expect(script).toContain('set "PATH=C:\\safe & echo PWNED & rem "');
-      expect(script).toContain('set "OPENCODEX_HOME=C:\\ocx & del C:\\important & rem "');
+      expect(script).toContain('set "CODEX_HOME=C:\\codex & del C:\\important & rem "');
+      expect(script).toContain('C:\\ocx & del C:\\important & rem ');
       expect(script).toContain('set "OCX_API_TOKEN_FILE=');
       expect(script).toContain('set /p OPENCODEX_API_AUTH_TOKEN=<"%OCX_API_TOKEN_FILE%"');
       expect(script).not.toContain('set "PATH=C:\\safe" & echo PWNED');
-      expect(script).not.toContain('set "OPENCODEX_HOME=C:\\ocx" & del');
+      expect(script).not.toContain('set "CODEX_HOME=C:\\codex" & del');
+      expect(script).not.toContain('C:\\ocx" & del');
       expect(script).not.toContain("token & echo LEAK");
     } finally {
       if (oldPath === undefined) delete process.env.PATH;
       else process.env.PATH = oldPath;
+      if (oldCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = oldCodexHome;
       if (oldOpenCodexHome === undefined) delete process.env.OPENCODEX_HOME;
       else process.env.OPENCODEX_HOME = oldOpenCodexHome;
       if (oldApiAuthToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
@@ -939,7 +1158,7 @@ describe("Windows service task", () => {
       cli: "C:\\OpenCodex&Dir\\cli.ts",
     });
 
-    expect(script).toContain('set "OCX_BUN=C:\\Bun&Dir\\100%%bun^^\\bun.exe"');
+    expect(script).toContain('set "OCX_BUN=C:\\Bun&Dir\\100%%bun^\\bun.exe"');
     expect(script).toContain('set "OCX_CLI=C:\\OpenCodex&Dir\\cli.ts"');
     expect(script).toContain('"%OCX_BUN%" "%OCX_CLI%" start --port');
     expect(script).not.toContain('"C:\\Bun&Dir\\100%bun^\\bun.exe"');
@@ -974,11 +1193,18 @@ describe("Windows service task", () => {
     expect(script).toContain("installation is incomplete: bundled Bun is missing");
     expect(script).toContain("installation is incomplete: CLI entry is missing");
     expect(script.match(/exit \/b 3/g)).toHaveLength(2);
-    // #1942: each missing-artifact branch first attempts a transactional-update backup
-    // restore, then re-checks before the hard stop — 2 artifacts x (probe + recheck).
     expect(script.slice(loopAt, launchAt).match(/if not exist/g)).toHaveLength(4);
     expect(script).toContain(":restore_backup");
     expect(script).toContain(".ocx-backup-*");
+    // The mark of an interrupted swap comes first. Without it a journal rules one out, and only then older backups count.
+    const order = ['if exist "%OCX_PKG_DIR%" goto no_backup', '.ocx-restore" goto restore_kept', 'journal.json" goto no_backup', ".ocx-backup-*"].map(text => script.indexOf(text));
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(order[0]).toBeGreaterThan(0);
+    const kept = script.slice(script.indexOf("\r\n:restore_kept\r\n"), script.indexOf("\r\n:no_backup\r\n"));
+    expect(script.slice(script.indexOf("\r\n:kept_restored\r\n"))).toStartWith('\r\n:kept_restored\r\ndel /f /q "%OCX_PKG_DIR%\\..\\.ocx-restore"');
+    expect(kept).toContain('findstr /l /x /c:"%%B" "%OCX_PKG_DIR%\\..\\.ocx-restore" >nul 2>&1 && ren "%OCX_PKG_DIR%\\..\\%%B" "opencodex" >nul 2>&1 && goto kept_restored');
+    expect(kept).not.toMatch(/bun\.exe|\.mjs|move /);
+    expect(script).not.toContain("rmdir");
   });
 
   test("rewrites profile-relative paths to env indirection so non-ASCII usernames survive OEM-codepage batch parsing", () => {
@@ -1048,6 +1274,10 @@ describe("Windows service task", () => {
 });
 
 describe("launchd service plist", () => {
+  test("restarts after unsuccessful exits and stays down after a deliberate stand-down", () => {
+    expect(buildPlist()).toContain("<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>");
+  });
+
   test("every durable launcher stamps the Bun provenance paired with the binary it baked (#848)", () => {
     const inheritedOverride = process.env.OPENCODEX_BUN_PATH;
     const inheritedSource = process.env.OCX_BUN_RUNTIME_SOURCE;
@@ -1056,9 +1286,6 @@ describe("launchd service plist", () => {
     mkdirSync(TEST_DIR, { recursive: true });
     writeFileSync(overrideBun, "x".repeat(2 * 1024 * 1024));
     try {
-      // OPENCODEX_BUN_PATH is consumed by the Node launcher before Bun can load a
-      // project dotenv. Once Bun is running, an unpaired value is untrusted and
-      // must never be persisted into a durable launcher.
       delete process.env.OCX_BUN_RUNTIME_SOURCE;
       delete process.env.OCX_BUN_RUNTIME_PATH;
       process.env.OPENCODEX_BUN_PATH = overrideBun;
@@ -1081,10 +1308,6 @@ describe("launchd service plist", () => {
       const trustedPlist = buildPlist();
       expect(trustedPlist).toContain("<key>OCX_BUN_RUNTIME_SOURCE</key><string>override</string>");
       expectTextToContainPath(trustedPlist, process.execPath);
-      // The systemd unit stamps the pair only when it BAKES that pair. A stable-launcher
-      // install runs `ocx` and lets it resolve the current package's Bun, so stamping a
-      // path there would pin the runtime to the directory a version upgrade deletes
-      // (#2898) — the opposite of what #848 asks for. Assert both modes explicitly.
       expect(buildUnit(resolvedProxyEnv(), { launcher: null })).toContain('Environment="OCX_BUN_RUNTIME_SOURCE=override"');
       const launched = buildUnit(resolvedProxyEnv(), { launcher: "/opt/shims/ocx" });
       expect(launched).not.toContain("OCX_BUN_RUNTIME_SOURCE");
@@ -1107,16 +1330,23 @@ describe("launchd service plist", () => {
     const oldCodexSqliteHome = process.env.CODEX_SQLITE_HOME;
     const oldOpenCodexHome = process.env.OPENCODEX_HOME;
     const oldApiAuthToken = process.env.OPENCODEX_API_AUTH_TOKEN;
+    const root = mkdtempSync(join(tmpdir(), "ocx-plist-&'-"));
+    const codexHome = join(root, "codex-home");
+    const openCodexHome = join(root, "opencodex-home");
+    const xml = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&apos;")
+      .replaceAll("\t", "&#9;").replaceAll("\n", "&#10;").replaceAll("\r", "&#13;");
     try {
-      process.env.CODEX_HOME = "/tmp/codex-home";
+      process.env.CODEX_HOME = codexHome;
       process.env.CODEX_SQLITE_HOME = "/tmp/codex-sqlite-home";
-      process.env.OPENCODEX_HOME = "/tmp/opencodex-home";
+      process.env.OPENCODEX_HOME = openCodexHome;
       process.env.OPENCODEX_API_AUTH_TOKEN = "local-secret";
       const plist = buildPlist();
-      expect(plist).toContain("<key>CODEX_HOME</key><string>/tmp/codex-home</string>");
+      expect(plist).toContain(`<key>CODEX_HOME</key><string>${xml(codexHome)}</string>`);
       expect(plist).toContain("<key>CODEX_SQLITE_HOME</key><string>/tmp/codex-sqlite-home</string>");
-      expect(plist).toContain("<key>OPENCODEX_HOME</key><string>/tmp/opencodex-home</string>");
-      expectTextToContainPath(plist, serviceApiTokenFilePath());
+      expect(plist).toContain(`<key>OPENCODEX_HOME</key><string>${xml(openCodexHome)}</string>`);
+      const quotedTokenPath = "'" + serviceApiTokenFilePath().split("'").join("'\\''") + "'";
+      expect(plist).toContain(xml(quotedTokenPath));
       expect(plist).not.toContain("local-secret");
       expect(plist).not.toContain("<key>OPENCODEX_API_AUTH_TOKEN</key>");
     } finally {
@@ -1128,15 +1358,10 @@ describe("launchd service plist", () => {
       else process.env.OPENCODEX_HOME = oldOpenCodexHome;
       if (oldApiAuthToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
       else process.env.OPENCODEX_API_AUTH_TOKEN = oldApiAuthToken;
+      removeTreeWithRetry(root);
     }
   });
 
-  // A POSIX unit must carry the literal POSIX path no matter which host writes it. The two
-  // cases above are where this actually bites: on a Windows host `resolve("/tmp/x")` anchors
-  // to the current drive and the generated file said `D:\tmp\codex-sqlite-home`, while
-  // CODEX_HOME beside it kept `/tmp/codex-home`. The same file disagreed with itself about two
-  // variables holding the same kind of value. This states the rule directly so the intent
-  // survives; on a POSIX host `resolve()` is identity here, so only Windows can catch it.
   test("carries an absolute POSIX sqlite home into POSIX units without host anchoring", () => {
     const inherited = process.env.CODEX_SQLITE_HOME;
     try {
@@ -1154,9 +1379,6 @@ describe("launchd service plist", () => {
     }
   });
 
-  // #2898. A version manager installs OpenCodex under a versioned directory and deletes the
-  // old one on upgrade; the baked Bun and CLI both live there. The shim does not move, so the
-  // unit has to name the shim and nothing from inside the version directory.
   test("a stable launcher install names the launcher and bakes no versioned path", () => {
     const launcher = "/home/u/.local/share/mise/shims/ocx";
     const unit = buildUnit(resolvedProxyEnv({}), {
@@ -1166,14 +1388,11 @@ describe("launchd service plist", () => {
 
     expect(unit).toContain(launcher);
     expect(unit).toContain("start --port");
-    // The versioned pair must be absent from BOTH the command and the environment: either one
-    // pins the service to a directory the next upgrade removes.
     expect(unit).not.toContain("OCX_BUN_RUNTIME_PATH");
     expect(unit).not.toContain("OCX_BUN_RUNTIME_SOURCE");
     expect(unit).not.toContain("OPENCODEX_BUN_PATH");
     expect(unit).not.toContain("/opt/opencodex/versioned/bun");
     expect(unit).not.toContain("cli/index.ts");
-    // The token still comes from the file at start, never from the unit (#2107).
     expectTextToContainPath(unit, serviceApiTokenFilePath());
     expect(unit).toContain("OPENCODEX_API_AUTH_TOKEN");
 
@@ -1184,65 +1403,38 @@ describe("launchd service plist", () => {
   });
 
 
-  // #3464. The macOS counterpart of the systemd launcher test above: a mise/asdf upgrade replaces
-  // the versioned package directory, and a plist that named the old Bun + CLI pair keeps launchd
-  // on the stale build until someone restarts it. Naming the shim lets the next start follow it.
-  test("a stable launcher install names the launcher in the plist and bakes no versioned path (#3464)", () => {
+  test("launchd stays bound to the package runtime instead of a mutable PATH launcher", async () => {
+    // A supplied launcher must not reach the credential-bearing ProgramArguments
+    // command. Assert on the extracted command rather than the whole plist: the
+    // same Bun path also legitimately appears under OCX_BUN_RUNTIME_PATH, so a
+    // plist-wide substring check cannot tell command from environment.
     const launcher = "/home/u/.local/share/mise/shims/ocx";
     const plist = buildPlist(resolvedProxyEnv({}), {
       launcher,
       runtime: { path: "/opt/opencodex/versioned/bun", source: "bundled", overrideEnv: "OPENCODEX_BUN_PATH" },
     });
 
-    expect(plist).toContain(launcher);
-    expect(plist).toContain("start --port");
-    for (const forbidden of [
-      "OCX_BUN_RUNTIME_PATH",
-      "OCX_BUN_RUNTIME_SOURCE",
-      "OPENCODEX_BUN_PATH",
-      "/opt/opencodex/versioned/bun",
-      "cli/index.ts",
-    ]) expect(plist).not.toContain(forbidden);
-    // The token still comes from the file at start, never from the plist.
-    expectTextToContainPath(plist, serviceApiTokenFilePath());
-    expect(plist).toContain("OPENCODEX_API_AUTH_TOKEN");
-    // launchdListenPort reads the same "start --port N" tail from either command shape.
-    expect(launchdListenPort({ readPlist: () => plist })).toBe(resolveServiceListenPort());
+    const command = /<key>ProgramArguments<\/key>\s*<array>\s*<string>\/bin\/sh<\/string>\s*<string>-lc<\/string>\s*<string>([^<]*)<\/string>/.exec(plist)?.[1];
+    expect(command).toBeDefined();
+    expectTextToContainPath(command!, "/opt/opencodex/versioned/bun");
+    expectTextToContainPath(command!, join("cli", "index.ts"));
+    expect(command!).not.toContain(launcher);
+    expect(command!).not.toContain("mise/shims");
 
-    // Without a launcher the plist keeps the previous shape, so source checkouts are unaffected.
-    const direct = buildPlist(resolvedProxyEnv({}), { launcher: null });
-    expectTextToContainPath(direct, join("cli", "index.ts"));
-    expect(direct).toContain("OCX_BUN_RUNTIME_PATH");
-    expect(direct).toContain("OCX_BUN_RUNTIME_SOURCE");
-  });
+    expectTextToContainPath(plist, "/opt/opencodex/versioned/bun");
+    expectTextToContainPath(plist, join("cli", "index.ts"));
+    expect(plist).toContain("OCX_BUN_RUNTIME_PATH");
+    expect(plist).toContain("OCX_BUN_RUNTIME_SOURCE");
+    expect(plist).not.toContain(launcher);
 
-  test("launcher mode preserves only a proof-bound Bun override, never an ambient one (#3464)", () => {
-    const launcher = "/home/u/.local/share/mise/shims/ocx";
-    const trusted = buildPlist(resolvedProxyEnv({}), {
-      launcher,
-      runtime: { path: "/custom/bun", source: "override", overrideEnv: "OPENCODEX_BUN_PATH" },
-    });
-    expect(trusted).toContain("<key>OPENCODEX_BUN_PATH</key><string>/custom/bun</string>");
-    expect(trusted).not.toContain("OCX_BUN_RUNTIME_PATH");
-
-    const bundled = buildPlist(resolvedProxyEnv({}), {
-      launcher,
-      runtime: { path: "/custom/bun", source: "bundled", overrideEnv: "OPENCODEX_BUN_PATH" },
-    });
-    expect(bundled).not.toContain("OPENCODEX_BUN_PATH");
-    expect(bundled).not.toContain("/custom/bun");
-  });
-
-  test("launcher paths with shell and XML metacharacters stay quoted in the plist (#3464)", () => {
-    const launcher = "/home/u/My Tools & Shims/it's/ocx";
-    const plist = buildPlist(resolvedProxyEnv({}), {
-      launcher,
-      runtime: { path: "/opt/bun", source: "bundled", overrideEnv: "OPENCODEX_BUN_PATH" },
-    });
-    // XML-escaped ampersand inside the ProgramArguments string; the shell quoting survives.
-    expect(plist).toContain("&amp;");
-    expect(plist).not.toContain("Shims/it's/ocx start");
-    expect(launchdListenPort({ readPlist: () => plist })).toBe(resolveServiceListenPort());
+    const service = await readText("src/service/launchd.ts");
+    const installLaunchd = service.slice(
+      service.indexOf("export function installLaunchd("),
+      service.indexOf("export function restartLaunchdJob"),
+    );
+    expect(installLaunchd).not.toContain("stableLauncherEntry");
+    expect(installLaunchd).toContain("buildPlist(resolvedProxyEnv(), { homes })");
+    expect(installLaunchd).toContain('writeServiceInstallState("scheduler")');
   });
 
   // The scenario itself, executed rather than asserted: retarget the shim the way an upgrade
@@ -1282,8 +1474,6 @@ describe("launchd service plist", () => {
     const windowsUnit = buildUnit(resolvedProxyEnv({}), { launcher: windowsShim });
     expectTextToContainPath(windowsUnit, windowsShim);
 
-    // Exercise the retarget through Bun on every host. Directly executing the old
-    // extensionless #!/bin/sh fixture was itself a POSIX-only assumption.
     expect(runShim()).toContain("V1");
 
     // The upgrade: shim retargeted, old version removed.
@@ -1347,8 +1537,6 @@ describe("service lifecycle cleanup ordering", () => {
       await expect(registerFreshWindowsSchedulerTask(xmlPath, attemptNonce)).rejects.toThrow(
         "refusing to mutate the machine-global Windows Task Scheduler from an armed test process",
       );
-      // The guard runs before even the test recorder. Before this regression fix the recorder
-      // receives `/create /tn opencodex-proxy ... /f`, proving the live runner was reachable.
       expect(observedCalls).toEqual([]);
     } finally {
       serviceModule.setQuerySchtasksForTests(null);
@@ -1417,23 +1605,13 @@ describe("service lifecycle cleanup ordering", () => {
 
   const registrationAttemptNonce = "service-test-attempt";
 
-  test("rollback preserves a task owned by another install attempt and reports residual state", async () => {
+  test.each([false, true])("rollback preserves a foreign task with allowUac=%s", async allowUac => {
     const deleteCalls: string[] = [];
-    const rollbackOwned = (serviceModule as unknown as {
-      rollbackWindowsSchedulerTaskOwnedByAttempt: (
-        attemptNonce: string,
-        taskName: string,
-        deps: {
-          queryXml: () => string;
-          deleteTask: () => Promise<void>;
-          probe: () => { status: "absent" | "present" | "unknown"; detail: string };
-        },
-      ) => Promise<string | null>;
-    }).rollbackWindowsSchedulerTaskOwnedByAttempt;
-
-    const result = await rollbackOwned("attempt-a", "opencodex-proxy", {
+    const result = await serviceModule.rollbackWindowsSchedulerTaskOwnedByAttempt("attempt-a", "opencodex-proxy", {
+      allowUac,
       queryXml: () => buildWindowsTaskXml("ignored.cmd", "launcher.vbs", "attempt-b"),
       deleteTask: async () => { deleteCalls.push("delete"); },
+      elevateDeleteTask: async () => { deleteCalls.push("elevate"); },
       probe: () => ({ status: "present", detail: "present" }),
     });
 
@@ -1442,27 +1620,17 @@ describe("service lifecycle cleanup ordering", () => {
     expect(result).toContain("Residual scheduler state: task opencodex-proxy remains registered");
   });
 
-  test("rollback deletes a task carrying this install attempt's nonce", async () => {
+  test.each([false, true])("rollback deletes this attempt's task with allowUac=%s", async allowUac => {
     const deleteCalls: string[] = [];
-    const rollbackOwned = (serviceModule as unknown as {
-      rollbackWindowsSchedulerTaskOwnedByAttempt: (
-        attemptNonce: string,
-        taskName: string,
-        deps: {
-          queryXml: () => string;
-          deleteTask: () => Promise<void>;
-          probe: () => { status: "absent" | "present" | "unknown"; detail: string };
-        },
-      ) => Promise<string | null>;
-    }).rollbackWindowsSchedulerTaskOwnedByAttempt;
-
-    const result = await rollbackOwned("attempt-a", "opencodex-proxy", {
+    const result = await serviceModule.rollbackWindowsSchedulerTaskOwnedByAttempt("attempt-a", "opencodex-proxy", {
+      allowUac,
       queryXml: () => buildWindowsTaskXml("ignored.cmd", "launcher.vbs", "attempt-a"),
-      deleteTask: async () => { deleteCalls.push("delete"); },
+      deleteTask: args => { deleteCalls.push(args.join(" ")); },
+      elevateDeleteTask: async args => { deleteCalls.push(`elevate ${args.join(" ")}`); },
       probe: () => ({ status: "absent", detail: "absent" }),
     });
 
-    expect(deleteCalls).toEqual(["delete"]);
+    expect(deleteCalls).toEqual([`${allowUac ? "elevate " : ""}/delete /tn opencodex-proxy /f`]);
     expect(result).toBeNull();
   });
 
@@ -1475,6 +1643,7 @@ describe("service lifecycle cleanup ordering", () => {
     try {
       writeFileSync(stagedXml, `\uFEFF${expectedXml}`, "utf16le");
       await registerFreshWindowsSchedulerTask(stagedXml, registrationAttemptNonce, {
+        allowUac: true,
         create: args => {
           calls.push(`create:${args.join(" ")}`);
           throw new WindowsSchtasksError("create", "access-denied", "denied");
@@ -1506,6 +1675,7 @@ describe("service lifecycle cleanup ordering", () => {
     try {
       writeFileSync(stagedXml, `\uFEFF${buildWindowsTaskXml(undefined, undefined, registrationAttemptNonce)}`, "utf16le");
       await expect(registerFreshWindowsSchedulerTask(stagedXml, registrationAttemptNonce, {
+        allowUac: true,
         create: () => {
           calls.push("create");
           throw new WindowsSchtasksError("create", "access-denied", "denied");
@@ -1529,6 +1699,7 @@ describe("service lifecycle cleanup ordering", () => {
     try {
       writeFileSync(stagedXml, `\uFEFF${buildWindowsTaskXml(undefined, undefined, registrationAttemptNonce)}`, "utf16le");
       await expect(registerFreshWindowsSchedulerTask(stagedXml, registrationAttemptNonce, {
+        allowUac: true,
         create: () => { calls.push("create"); throw new Error("scheduler unavailable"); },
         elevate: async () => { calls.push("elevate"); },
         probe: () => { calls.push("probe"); return { status: "present", detail: "present" }; },
@@ -1562,17 +1733,23 @@ describe("service lifecycle cleanup ordering", () => {
     }
   });
 
-  test("fresh registration requires the live Task Scheduler XML before cleanup can begin", async () => {
+  test.each([false, true])("fresh registration rolls back unreadable live XML with allowUac=%s", async allowUac => {
     const calls: string[] = [];
     const parent = mkdtempSync(join(tmpdir(), "ocx-service-live-xml-"));
     const xml = join(parent, "attempt.xml");
     try {
       writeFileSync(xml, `\uFEFF${buildWindowsTaskXml(undefined, undefined, registrationAttemptNonce)}`, "utf16le");
       await expect(registerFreshWindowsSchedulerTask(xml, registrationAttemptNonce, {
+        allowUac,
         create: () => { calls.push("create"); },
         probe: () => { calls.push("probe"); return { status: "present", detail: "present" }; },
         queryXml: () => { calls.push("query"); throw new Error("query denied"); },
-        rollback: async () => { calls.push("rollback"); return null; },
+        rollback: async (nonce, _task, options) => {
+          expect(nonce).toBe(registrationAttemptNonce);
+          expect(options?.allowUac).toBe(allowUac);
+          calls.push("rollback");
+          return null;
+        },
       })).rejects.toThrow(/live XML could not be verified/);
 
       expect(calls).toEqual(["create", "probe", "query", "rollback"]);
@@ -1590,6 +1767,7 @@ describe("service lifecycle cleanup ordering", () => {
     try {
       writeFileSync(xmlPath, `\uFEFF${originalXml}`, "utf16le");
       await registerFreshWindowsSchedulerTask(xmlPath, registrationAttemptNonce, {
+        allowUac: true,
         create: () => {
           writeFileSync(xmlPath, `\uFEFF${foreignXml}`, "utf16le");
           throw new WindowsSchtasksError("create", "access-denied", "denied");
@@ -1790,18 +1968,29 @@ describe("service lifecycle cleanup ordering", () => {
     }
   });
 
-  test("UAC cancellation removes only staged XML and never enters cleanup or asset publication", async () => {
+  test.each([undefined, true])("denied registration removes only staging with allowUac=%s", async allowUac => {
     const calls: string[] = [];
     mkdirSync(TEST_DIR, { recursive: true });
+    const stagedXml = join(TEST_DIR, "attempt.xml");
     const routingPath = join(TEST_DIR, "config.toml");
     const routingBefore = 'openai_base_url = "http://127.0.0.1:10100/v1"\nmodel_catalog_json = "keep.json"\n';
     writeFileSync(routingPath, routingBefore, "utf8");
-    await expect(installFreshWindowsSchedulerSafely({
-      stageRegistrationXml: () => { calls.push("stage"); return "attempt.xml"; },
-      register: async path => {
-        calls.push(`register:${path}`);
-        throw new Error("UAC prompt was cancelled");
+    const error = await installFreshWindowsSchedulerSafely({
+      allowUac,
+      stageRegistrationXml: nonce => {
+        calls.push("stage");
+        writeFileSync(stagedXml, `\uFEFF${buildWindowsTaskXml(undefined, undefined, nonce)}`, "utf16le");
+        return stagedXml;
       },
+      register: (path, nonce, policy) => registerFreshWindowsSchedulerTask(path, nonce, {
+        ...policy,
+        create: (args, options) => schtasks(args, { ...options, run: () => {
+          calls.push("create");
+          throw Object.assign(new Error("scheduler command failed"), { status: 1, stderr: Buffer.from("ERROR: Access is denied.") });
+        } }),
+        elevate: async () => { calls.push("elevate"); throw new Error("UAC prompt was cancelled"); },
+        probe: () => { throw new Error("unexpected probe"); },
+      }),
       recordOwnership: () => { calls.push("record-ownership"); return true; },
       prepare: async () => { calls.push("prepare"); },
       removeNativeService: () => { calls.push("remove-native-service"); },
@@ -1809,20 +1998,22 @@ describe("service lifecycle cleanup ordering", () => {
       runTask: () => { calls.push("run-task"); },
       writeState: () => { calls.push("write-state"); },
       rollbackTask: async () => { calls.push("rollback-task"); return null; },
-      removeStagedXml: path => { calls.push(`remove:${path}`); },
-    })).rejects.toThrow("UAC prompt was cancelled");
+      removeStagedXml: path => { expect(path).toBe(stagedXml); calls.push("remove"); },
+    }).then(() => null, (cause: unknown) => cause);
 
-    expect(calls).toEqual([
-      "stage",
-      "register:attempt.xml",
-      "remove:attempt.xml",
-    ]);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(WindowsSchtasksError);
+    const message = (error as Error).message;
+    expect(message).toMatch(allowUac ? /UAC prompt was cancelled/ : /ocx service install --scheduler --allow-uac.*already elevated terminal/);
+    expect(isWindowsSchtasksCreateAccessDenied(message)).toBe(false);
+    expect(calls).toEqual(allowUac ? ["stage", "create", "elevate", "remove"] : ["stage", "create", "remove"]);
     expect(readFileSync(routingPath, "utf8")).toBe(routingBefore);
   });
 
-  test("a pre-run commit failure rolls back only the newly-created registration", async () => {
+  test.each([false, true])("a pre-run commit failure rolls back the new registration with allowUac=%s", async allowUac => {
     const calls: string[] = [];
     await expect(installFreshWindowsSchedulerSafely({
+      allowUac,
       stageRegistrationXml: () => "attempt.xml",
       register: async () => { calls.push("register"); },
       recordOwnership: () => { calls.push("record-ownership"); return true; },
@@ -1831,7 +2022,11 @@ describe("service lifecycle cleanup ordering", () => {
       publishAssets: () => { calls.push("publish-assets"); },
       runTask: () => { calls.push("run-task"); },
       writeState: () => { calls.push("write-state"); },
-      rollbackTask: async () => { calls.push("rollback-task"); return null; },
+      rollbackTask: async (_nonce, _task, options) => {
+        expect(options?.allowUac).toBe(allowUac);
+        calls.push("rollback-task");
+        return null;
+      },
       removeStagedXml: () => { calls.push("remove-stage"); },
     })).rejects.toThrow(/previous proxy\/routing state was not assumed restored/);
 
@@ -1870,8 +2065,6 @@ describe("service lifecycle cleanup ordering", () => {
     process.env.OPENCODEX_HOME = home;
     let stagedPath = "";
     try {
-      // Seed the exact stale-null lifecycle: a conservative legacy refusal is cached,
-      // then the same root is deleted before this long-lived process installs fresh.
       mkdirSync(home, { recursive: true });
       writeFileSync(join(home, "legacy.txt"), "keep", "utf8");
       expect(recordOwnedConfigPath(home, join(home, "service-state.json"))).toBe(false);
@@ -2008,23 +2201,15 @@ describe("service lifecycle cleanup ordering", () => {
     ]);
   });
 
-  test("service install stops the recorded backend, requested backend, and standalone before loading assets", async () => {
+  test("Windows service install runs the checked stop, the standalone stop and Part B before loading assets", async () => {
     const calls: string[] = [];
-    const managerOps = (backend: "scheduler" | "native") => ({
-      status: () => { calls.push(`status:${backend}`); return "present"; },
-      stop: () => { calls.push(`stop:${backend}`); },
-    });
     await installServiceSafely("native", () => { calls.push("install:native"); }, {
       platform: "win32",
-      diagnose: () => ({ supported: true, installed: true, enabled: true, running: true, viable: true, startable: true, stale: false, conflict: false, backend: "scheduler", summary: "test" }),
-      managerOps,
+      windowsPartA: async () => { calls.push("partA"); return partAResult("stopped"); },
+      windowsPartB: async () => { calls.push("partB"); return partBResult("freed"); },
       stopTrackedProxy: async () => { calls.push("stop:standalone"); },
     });
-    expect(calls).toEqual([
-      "status:scheduler", "stop:scheduler",
-      "status:native", "stop:native",
-      "stop:standalone", "install:native",
-    ]);
+    expect(calls).toEqual(["partA", "stop:standalone", "partB", "install:native"]);
   });
 
   test("legacy systemd reports an absent unit without stopping cleanup or blocking install", async () => {
@@ -2117,20 +2302,12 @@ describe("service lifecycle cleanup ordering", () => {
   });
 
   test("service install fails closed before install on manager or standalone cleanup errors", async () => {
-    for (const failure of ["status", "stop", "standalone"] as const) {
+    for (const failure of ["partA", "partB", "standalone"] as const) {
       let installed = false;
       const run = installServiceSafely("scheduler", () => { installed = true; }, {
         platform: "win32",
-        diagnose: () => ({ supported: true, installed: true, enabled: true, running: true, viable: true, startable: true, stale: false, conflict: false, backend: "scheduler", summary: "test" }),
-        managerOps: () => ({
-          status: () => {
-            if (failure === "status") throw new Error("status failed");
-            return "present";
-          },
-          stop: () => {
-            if (failure === "stop") throw new Error("stop failed");
-          },
-        }),
+        windowsPartA: async () => { if (failure === "partA") throw new Error("partA failed"); return partAResult("stopped"); },
+        windowsPartB: async () => { if (failure === "partB") throw new Error("partB failed"); return partBResult("freed"); },
         stopTrackedProxy: async () => {
           if (failure === "standalone") throw new Error("standalone failed");
         },
@@ -2140,30 +2317,29 @@ describe("service lifecycle cleanup ordering", () => {
     }
   });
 
-  test("conflicting Windows install preparation stops both managers", async () => {
-    const stopped: string[] = [];
-    await prepareServiceInstall("scheduler", {
-      platform: "win32",
-      diagnose: () => ({ supported: true, installed: true, enabled: true, running: true, viable: false, startable: false, stale: false, conflict: true, backend: "scheduler", summary: "test" }),
-      managerOps: backend => ({ status: () => "present", stop: () => { stopped.push(backend); } }),
-      stopTrackedProxy: async () => {},
-    });
-    expect(stopped).toEqual(["scheduler", "native"]);
+  test("Windows install preparation refuses before replacing anything unless Part A stopped or found nothing", async () => {
+    for (const outcome of ALL_PART_A_FAILURES) {
+      const stopped: string[] = [];
+      await expect(prepareServiceInstall("scheduler", { platform: "win32", windowsPartA: async () => partAResult(outcome),
+        windowsPartB: async () => { stopped.push("partB"); return partBResult("freed"); },
+        stopTrackedProxy: async () => { stopped.push("standalone"); } })).rejects.toThrow(`could not be proven stopped (${outcome})`);
+      expect(stopped).toEqual([]);
+    }
   });
 
   test("direct service stop kills the tracked proxy before restoring native Codex", async () => {
-    const service = await readText("src/service.ts");
+    const service = await readText("src/service/cli.ts");
     const stopCase = service.slice(service.indexOf('case "stop":'), service.indexOf('case "status":'));
 
     expect(stopCase).toContain("ops.stop();");
     expect(stopCase).toContain("await stopTrackedProxyForServiceCommand();");
-    expect(stopCase).toContain("restoreNativeCodexAsync();");
+    expect(stopCase).toContain("restoreNativeCodexAsync({ stopping: true });");
     expect(stopCase.indexOf("ops.stop();")).toBeLessThan(stopCase.indexOf("stopTrackedProxyForServiceCommand();"));
-    expect(stopCase.indexOf("stopTrackedProxyForServiceCommand();")).toBeLessThan(stopCase.indexOf("restoreNativeCodexAsync();"));
+    expect(stopCase.indexOf("stopTrackedProxyForServiceCommand();")).toBeLessThan(stopCase.indexOf("restoreNativeCodexAsync({ stopping: true });"));
   });
 
   test("direct service uninstall kills the tracked proxy before deleting service assets", async () => {
-    const service = await readText("src/service.ts");
+    const service = await readText("src/service/cli.ts");
     const uninstallCase = service.slice(service.indexOf('case "uninstall":'), service.indexOf("default:"));
 
     expect(uninstallCase).toContain("ops.stop();");
@@ -2176,15 +2352,15 @@ describe("service lifecycle cleanup ordering", () => {
   });
 
   test("Windows service install ends the running task before rewriting its assets, with write retry", async () => {
-    const service = await readText("src/service.ts");
+    const service = await readText("src/service/windows-ops.ts");
     const assetsHelper = service.slice(
-      service.indexOf("function writeWindowsSchedulerAssets()"),
-      service.indexOf("function installWindows()"),
+      service.indexOf("function writeWindowsSchedulerAssets("),
+      service.indexOf("function installWindows("),
     );
-    const installWindows = service.slice(service.indexOf("function installWindows()"), service.indexOf("async function installWindowsNative()"));
+    const installWindows = service.slice(service.indexOf("function installWindows("), service.indexOf("async function installWindowsNative("));
 
-    const stopAt = installWindows.indexOf("stopWindows();");
-    const assetsAt = installWindows.indexOf("writeWindowsSchedulerAssets();");
+    const stopAt = installWindows.indexOf("(deps.stopScheduler ?? stopWindows)();");
+    const assetsAt = installWindows.indexOf("(deps.writeSchedulerAssets ?? writeWindowsSchedulerAssets)(runtime");
     const createAt = installWindows.indexOf("buildWindowsSchtasksCreateArgs");
     expect(stopAt).toBeGreaterThan(-1);
     expect(assetsAt).toBeGreaterThan(-1);
@@ -2194,23 +2370,22 @@ describe("service lifecycle cleanup ordering", () => {
     expect(installWindows).not.toContain("writeFileSync(script");
     expect(assetsHelper).toContain("writeServiceAssetWithRetry(script");
     expect(assetsHelper).toContain("windowsTaskXmlPath(),");
-    // Retry helper tolerates transient Windows file locks from the just-ended task.
     expect(service).toContain('code !== "EBUSY" && code !== "EPERM" && code !== "EACCES"');
   });
 
   test("fresh Windows scheduler wiring selects the pre-registration transaction", async () => {
-    const service = await readText("src/service.ts");
+    const service = await readText("src/service/cli.ts");
     const installCase = service.slice(service.indexOf('case "install":'), service.indexOf('case "start":'));
     expect(installCase).toContain('scheduler.status === "absent"');
-    expect(installCase).toContain("await installFreshWindowsSchedulerSafely()");
+    expect(installCase).toContain("await installFreshWindowsSchedulerSafely({ supervisionLatch, allowUac: parsed.allowUac })");
     expect(installCase.indexOf('scheduler.status === "absent"')).toBeLessThan(
-      installCase.indexOf("await installFreshWindowsSchedulerSafely()"),
+      installCase.indexOf("await installFreshWindowsSchedulerSafely({ supervisionLatch, allowUac: parsed.allowUac })"),
     );
   });
 
   test("Windows service uninstall verifies task deletion before removing assets", async () => {
-    const service = await readText("src/service.ts");
-    const uninstallWindows = service.slice(service.indexOf("function uninstallWindows()"), service.indexOf("function serviceDiagnosticsSummary()"));
+    const service = await readText("src/service/windows-ops.ts");
+    const uninstallWindows = service.slice(service.indexOf("function uninstallWindows()"));
 
     expect(uninstallWindows).toContain("probeWindowsSchedulerTask(TASK)");
     expect(uninstallWindows).toContain("windowsServiceScriptPath()");
@@ -2220,29 +2395,29 @@ describe("service lifecycle cleanup ordering", () => {
   });
 
   test("service cleanup falls back to findLiveProxy and clears the pid file", async () => {
-    const service = await readText("src/service.ts");
+    const service = await readText("src/service/orchestration.ts");
 
     expect(service).toContain('verifyPidIdentity');
     expect(service).toContain("removeRuntimePort(pid);");
-    expect(service).toContain('import { isProcessAlive, stopProxy } from "./lib/process-control";');
-    expect(service).toContain('import { findLiveProxy, proxyIdentityAt, SERVICE_STOP_LIVENESS } from "./server/proxy-liveness";');
+    expect(service).toContain('import { isProcessAlive, stopProxy } from "../lib/process-control";');
+    expect(service).toContain('import { findLiveProxy, proveLiveProxyOwnedByHome, proxyIdentityAt, SERVICE_STOP_LIVENESS } from "../server/proxy-liveness";');
     expect(service).toContain('type TrackedProxyCleanupResult = "none" | "stale" | "stopped";');
-    expect(service).toContain("async function stopTrackedProxyIfRunning(): Promise<TrackedProxyCleanupResult>");
+    const health = await readText("src/service/health.ts");
+    expect(health).toContain('import { proxyIdentityAt } from "../server/proxy-liveness";');
+    expect(service).toContain("async function stopTrackedProxyIfRunning(io: TrackedProxyStopIo = {}): Promise<TrackedProxyCleanupResult>");
     expect(service).toContain("...SERVICE_STOP_LIVENESS");
     expect(service).toContain("deadlineAt:");
     expect(service).toContain("SERVICE_STOP_LIVENESS");
-    expect(service).toContain("await stopProxy(trackedKillPid);");
-    expect(service).toContain("await stopProxy(liveKillPid);");
+    expect(service).toContain("await stopProxy(trackedKillPid, io);");
+    expect(service).toContain("await stopProxy(liveKillPid, io);");
     expect(service).toContain("removePid(pid);");
     expect(service).toContain('return "stopped";');
   });
 
 
   test("Windows scheduler stop does not wait on schtasks /end failure", async () => {
-    const service = await readText("src/service.ts");
+    const service = await readText("src/service/cli.ts");
     const stopCase = service.slice(service.indexOf('case "stop":'), service.indexOf('case "status":'));
-    // #764 is an /end that succeeds while the wrapper respawns; waiting only when
-    // /end errors cannot catch that path. Restart-window polling is proxyStillLiveAfterStop.
     expect(stopCase).not.toContain("WINDOWS_SCHEDULER_WRAPPER_RESTART_MS");
     expect(stopCase).not.toContain("schedulerEndOk");
     expect(stopCase).not.toContain("await Bun.sleep(");
@@ -2250,13 +2425,13 @@ describe("service lifecycle cleanup ordering", () => {
   });
 
   test("tracked proxy cleanup verifies health-reported pids before stopProxy", async () => {
-    const service = await readText("src/service.ts");
+    const service = await readText("src/service/orchestration.ts");
     expect(service).toContain("function verifiedKillTarget(pid: number | null | undefined): number | null");
     expect(service).toContain("const liveKillPid = verifiedKillTarget(live?.pid);");
     expect(service).toContain("const trackedKillPid = verifiedKillTarget(pid);");
   });
   test("service stop refuses success while the proxy is still live", async () => {
-    const service = await readText("src/service.ts");
+    const service = await readText("src/service/cli.ts");
     const stopCase = service.slice(service.indexOf('case "stop":'), service.indexOf('case "status":'));
     expect(stopCase).toContain("await proxyStillLiveAfterStop()");
     expect(stopCase).toContain("a proxy is still listening on port");
@@ -2265,16 +2440,16 @@ describe("service lifecycle cleanup ordering", () => {
   });
 
   test("native install refuses Microsoft-account logins before removing the scheduler backend", async () => {
-    const service = await readText("src/service.ts");
-    const installNative = service.slice(service.indexOf("async function installWindowsNative()"), service.indexOf("function startWindows()"));
-    expect(installNative.indexOf("assertWindowsNativeServiceAccountSupported()")).toBeLessThan(installNative.indexOf("uninstallWindows()"));
+    const service = await readText("src/service/windows-ops.ts");
+    const installNative = service.slice(service.indexOf("async function installWindowsNative("), service.indexOf("function startWindows()"));
+    expect(installNative.indexOf("(deps.assertNativeAccount ?? assertWindowsNativeServiceAccountSupported)()")).toBeLessThan(installNative.indexOf("(deps.uninstallScheduler ?? uninstallWindows)()"));
     expect(service).toContain("Microsoft-account Windows login");
   });
 
   test("service command cleanup logs kill failures without skipping restore/delete", async () => {
-    const service = await readText("src/service.ts");
+    const service = await readText("src/service/orchestration.ts");
 
-    expect(service).toContain("async function stopTrackedProxyForServiceCommand(): Promise<TrackedProxyCleanupResult>");
+    expect(service).toContain("async function stopTrackedProxyForServiceCommand(io: TrackedProxyStopIo = {}): Promise<TrackedProxyCleanupResult>");
     expect(service).toContain("catch (err)");
     expect(service).toContain("Failed to stop proxy");
     expect(service).toContain('return "none";');
@@ -2282,10 +2457,6 @@ describe("service lifecycle cleanup ordering", () => {
 });
 
 describe("service diagnostics", () => {
-  // deriveWindowsServiceDiagnostic now reads the registration XML itself, so these
-  // helpers express the old boolean fixtures as the documents that produce them.
-  // buildWindowsTaskXml() emits exactly the Command/Arguments the validator expects
-  // when both use the same defaults, so the fixture leaves the launcher default alone.
   const healthyTaskXml = () => buildWindowsTaskXml();
   /** Registered but reporting an explicitly disabled task. */
   const disabledTaskXml = () => healthyTaskXml()
@@ -2336,8 +2507,6 @@ describe("service diagnostics", () => {
       recordedBackend: "scheduler",
     }, deps)).toMatchObject({ viable: false, stale: true });
 
-    // The cached identity suppresses another resolver call. Empty and unscoped registrations
-    // also skip resolution when no identity has been cached, avoiding repeated sync timeouts.
     expect(deriveWindowsServiceDiagnosticForCurrentUser({
       ...base,
       schedulerXml: scoped,
@@ -2473,12 +2642,6 @@ describe("service diagnostics", () => {
     }
   });
 
-  // #2898: a version manager (mise, asdf) installs OpenCodex into a VERSIONED directory and
-  // deletes the old one on upgrade. The baked Bun and CLI both live in that directory, so the
-  // unit's `exec <old-bun> <old-cli>` stops resolving and Restart=on-failure restart-loops.
-  // When the install went through a stable launcher, the launcher is what systemd runs, so it
-  // is the only path whose absence means anything — and the replaced version directory must
-  // NOT be reported as stale.
   test("a launcher install judges staleness by the launcher, not the replaced version dir", () => {
     const oldOpenCodexHome = process.env.OPENCODEX_HOME;
     const stateDir = join(TEST_DIR, "launcher-paths-home");
@@ -2489,7 +2652,7 @@ describe("service diagnostics", () => {
       const launcher = join(import.meta.dir, "service.test.ts");
       const removedVersionDir = join(stateDir, "installs", "2.35.0");
 
-      // The upgrade case: version directory gone, launcher intact. Healthy.
+      // The upgrade case: version directory gone, launcher intact. Healthy on systemd.
       writeFileSync(statePath, JSON.stringify({
         version: 2,
         codexHome: stateDir,
@@ -2499,7 +2662,11 @@ describe("service diagnostics", () => {
         launcherPath: launcher,
         backend: "scheduler",
       }), "utf8");
-      expect(bakedServicePathsDiagnostic()).toBeNull();
+      // launchd never bakes a launcher anymore, so a recorded launcherPath on darwin can
+      // only have come from an install that ran a mutable PATH shim with the service token
+      // and proxy environment — stale whether or not the file it names still exists.
+      expect(bakedServicePathsDiagnostic("darwin")).toContain("STALE mutable launchd launcher");
+      expect(bakedServicePathsDiagnostic("linux")).toBeNull();
 
       // A launcher that is itself gone is genuinely stale, and names the launcher.
       const missingLauncher = join(stateDir, "shims", "ocx");
@@ -2512,7 +2679,8 @@ describe("service diagnostics", () => {
         launcherPath: missingLauncher,
         backend: "scheduler",
       }), "utf8");
-      const diagnostic = bakedServicePathsDiagnostic();
+      expect(bakedServicePathsDiagnostic("darwin")).toContain("STALE mutable launchd launcher");
+      const diagnostic = bakedServicePathsDiagnostic("linux");
       expect(diagnostic).toContain("STALE baked paths");
       expect(diagnostic).toContain(missingLauncher);
     } finally {
@@ -2522,7 +2690,7 @@ describe("service diagnostics", () => {
   });
 
   test("direct service status prints the diagnostics line", async () => {
-    const service = await readText("src/service.ts");
+    const service = await readText("src/service/cli.ts");
     const statusCase = service.slice(service.indexOf('case "status":'), service.indexOf('case "uninstall":'));
 
     expect(statusCase).toContain("Diagnostics:");
@@ -2565,13 +2733,6 @@ describe("service repair", () => {
     expect(calls).toEqual(["env", "auth", "stop", "assets", "start", "state"]);
   });
 
-  /**
-   * Rewriting the on-disk assets leaves the definition Task Scheduler holds untouched, so a
-   * task registered by an older version keeps its old triggers: status reports it stale and
-   * sends the user to repair, and repair changes nothing status is complaining about. Repair
-   * therefore re-registers, but only when the registered XML is actually stale, so the common
-   * case stays free of `schtasks /create` and its UAC prompt.
-   */
   test("repair re-registers a scheduler task whose registered definition is stale", async () => {
     const calls: string[] = [];
     let attemptNonce = "";
@@ -2598,7 +2759,6 @@ describe("service repair", () => {
       repairNative: async () => { calls.push("native"); },
       repairSystemd: () => { calls.push("systemd"); },
     });
-    // Re-registration happens after the assets exist and before the task is started.
     expect(calls).toEqual(["env", "auth", "stop", "assets", "reregister", "start", "state"]);
   });
 
@@ -2703,11 +2863,6 @@ describe("service repair", () => {
     expect(calls).toEqual(["env", "auth", "stop", "assets", "start", "state"]);
   });
 
-  /**
-   * Only a recognizable OpenCodex definition that predates session triggers may be replaced
-   * automatically. Anything else registered under the fixed task name belongs to someone
-   * else, so repair preserves it instead of overwriting it with `/create /f`.
-   */
   for (const [label, xml] of [
     ["a foreign definition", "<Task><Actions><Exec><Command>notepad.exe</Command></Exec></Actions></Task>"],
     ["a partially recognizable definition", buildWindowsTaskXml().replace(/<Principals>[\s\S]*?<\/Principals>/i, "")],
@@ -2729,7 +2884,6 @@ describe("service repair", () => {
         writeSchedulerState: () => { calls.push("state"); },
       })).rejects.toThrow(/not a recognized legacy OpenCodex definition/);
 
-      // Nothing was stopped, rewritten, replaced, or started.
       expect(calls).toEqual(["env", "auth", "read"]);
     });
   }
@@ -2756,11 +2910,6 @@ describe("service repair", () => {
     });
   }
 
-  /**
-   * Repair stops the task before replacing a stale definition, so a failed replacement must
-   * preserve whichever verified definition now owns the fixed task name. It may restart an
-   * exact prior or healthy successor, but never overwrite or run foreign/unknown state.
-   */
   for (const [label, failure] of [
     ["registration is rejected", new Error("ERROR: Access is denied.")],
     ["elevation is cancelled", new Error("The operation was canceled by the user.")],
@@ -2796,10 +2945,6 @@ describe("service repair", () => {
         repairSystemd: () => { calls.push("systemd"); },
       })).rejects.toThrow(failure.message);
 
-      // The definition is read before the task is stopped, so an unreadable registration
-      // never costs the user a running proxy. The proxy is then running again on whatever
-      // definition is still registered, and the install state is NOT rewritten. Skipping
-      // restore also avoids a second UAC prompt.
       expect(calls).toEqual(["env", "auth", "read", "stop", "assets", "reregister", "read", "read", "start"]);
     });
   }
@@ -2883,12 +3028,6 @@ describe("service repair", () => {
     expect(calls).toEqual(["stop", "assets", "reregister"]);
   });
 
-  /**
-   * The default read turns a failed `schtasks /query` into an empty string, so an
-   * unreadable pre-start readback must not be mistaken for a concurrent replacement.
-   * The task was already stopped by this point, so aborting there would leave a
-   * previously running proxy down for a purely transient query failure.
-   */
   test("repair still restarts when the pre-start readback is only transiently unreadable", async () => {
     const calls: string[] = [];
     const delays: number[] = [];
@@ -2916,7 +3055,6 @@ describe("service repair", () => {
       writeSchedulerState: () => { calls.push("state"); },
     });
 
-    // The proxy is running again on the definition this attempt verified.
     expect(calls).toEqual(["stop", "assets", "reregister", "start", "state"]);
     expect(delays).toEqual([50]);
   });
@@ -3166,8 +3304,6 @@ describe("launchctl load verification", () => {
       const out = runLaunchctl(["print", "gui/501/x"], {
         run: (() => ({ status: 0, stdout: "  ok  ", stderr: "" })) as never,
       });
-      // `status` is carried through now: a boolean cannot tell "no such service"
-      // (113) from "no such domain" (112), and only the first is an answer.
       expect(out).toEqual({ ok: true, stdout: "ok", stderr: "", status: 0 });
     });
 
@@ -3238,9 +3374,6 @@ describe("launchctl load verification", () => {
   });
 
 
-  // #3464. start and status compare the live job against the command the plist SHOULD carry.
-  // A launcher install carries the launcher line, so the comparison must follow the recorded
-  // install state or every healthy launcher-backed service reads as "an OLDER plist".
   describe("expectedLaunchdCommand follows the recorded launcher", () => {
     const entry = { bun: "/opt/opencodex/versioned/bun", cli: "/opt/opencodex/versioned/src/cli/index.ts" };
     const base = { version: 2 as const, codexHome: "/h/.codex", opencodexHome: "/h/.opencodex", backend: "scheduler" as const };
@@ -3273,10 +3406,12 @@ describe("launchctl load verification", () => {
     // A runLaunchctl RESULT, not a spawnSync result.
     const failedLoad = () => ({ ok: true, stdout: "", stderr: "Load failed: 5: Input/output error" });
     const cleanLoad = () => ({ ok: true, stdout: "", stderr: "" });
+    const readPlist = () => "<plist/>";
 
     test("returns without consulting launchd when the load is clean", () => {
       expect(() => startLaunchd({
         launchctl: cleanLoad,
+        readPlist: () => { throw new Error("must not read a plist on a clean load"); },
         matches: () => { throw new Error("must not be consulted on a clean load"); },
       })).not.toThrow();
     });
@@ -3290,7 +3425,7 @@ describe("launchctl load verification", () => {
       const log = spyOn(console, "log").mockImplementation(() => {});
       try {
         expect(() => startLaunchd({
-          launchctl: failedLoad,
+          launchctl: failedLoad, readPlist,
           matches: () => ({ loaded: true, matchesPlist: true }),
         })).not.toThrow();
       } finally {
@@ -3303,7 +3438,7 @@ describe("launchctl load verification", () => {
       const lines: string[] = [];
       const log = spyOn(console, "log").mockImplementation(m => { lines.push(String(m)); });
       try {
-        startLaunchd({ launchctl: failedLoad, matches: () => ({ loaded: true, matchesPlist: true }) });
+        startLaunchd({ launchctl: failedLoad, readPlist, matches: () => ({ loaded: true, matchesPlist: true }) });
       } finally {
         log.mockRestore();
       }
@@ -3312,177 +3447,34 @@ describe("launchctl load verification", () => {
 
     test("throws with the bootout hint when the loaded job is stale", () => {
       expect(() => startLaunchd({
-        launchctl: failedLoad,
+        launchctl: failedLoad, readPlist,
         matches: () => ({ loaded: true, matchesPlist: false }),
       })).toThrow(/bootout/);
     });
 
     test("throws with the repair hint when no job is loaded", () => {
-      // The plist exists (this is an installed service) — reloading it is `repair`,
-      // not a re-registration.
       expect(() => startLaunchd({
-        launchctl: failedLoad,
+        launchctl: failedLoad, readPlist,
         matches: () => ({ loaded: false, matchesPlist: false }),
       })).toThrow(/service repair/);
     });
   });
 
   /**
-   * #4141: after `ocx update` the job never came back. Repair on darwin is
-   * `installLaunchd`, which best-effort `unload`ed the plist and then threw on any
-   * `Load failed`. But `unload` does not evict a job bootstrapped into the GUI domain,
-   * and that is exactly the state modern launchd reports with "Load failed: 5:
-   * Input/output error" while exiting 0 — so a live-but-stale job was precisely the case
-   * that could not repair itself, and the thrown text carried the `bootout` recipe as a
-   * hint that nothing ever ran.
-   *
-   * These drive the injected seam. They never reach launchd: the live-service-manager
-   * guard refuses `bootout` from an armed test process, so a test on the real runner
-   * would fail closed on the guard rather than exercise anything.
+   * `installLaunchd` coverage lives in `tests/service/launchd-repair.test.ts`. It moved
+   * out of this file when the repair protocol grew a no-op pre-check, a plist backup and
+   * a rollback: those cases need an injected plist path (os.homedir() ignores HOME, so
+   * the suite sandbox does not move `~/Library/LaunchAgents`) and a full fixture per case.
    */
-  describe("installLaunchd", () => {
-    // A runLaunchctl RESULT, not a spawnSync result.
-    function recordingLaunchctl(loadResults: Array<{ ok: boolean; stderr: string }>) {
-      const argv: string[][] = [];
-      let loads = 0;
-      const launchctl = ((args: string[]) => {
-        argv.push([...args]);
-        if (args[0] !== "load") return { ok: true, stdout: "", stderr: "", status: 0 };
-        // Exhausting the queue is a fixture bug, not a passing case. Defaulting a missing
-        // entry to success once hid a retry that never got the failure it was meant to
-        // assert, so make the fixture state its own call count or fail loudly.
-        const next = loadResults[loads++];
-        if (!next) throw new Error(`unexpected load #${loads}: the fixture queued ${loadResults.length}`);
-        return { ok: next.ok, stdout: "", stderr: next.stderr, status: next.ok ? 0 : 1 };
-      }) as typeof runLaunchctl;
-      return { argv, launchctl };
-    }
-
-    const BOOTSTRAPPED = "Load failed: 5: Input/output error";
-
-    /**
-     * installLaunchd writes the plist under `homedir()/Library/LaunchAgents`. The preload
-     * already sandboxes HOME; pinning a fresh one per case keeps these from writing into
-     * whatever another test left there.
-     */
-    function withLaunchAgentHome(run: () => void): void {
-      const previousHome = process.env.HOME;
-      const previousUserProfile = process.env.USERPROFILE;
-      const dir = mkdtempSync(join(tmpdir(), "ocx-launchd-install-"));
-      process.env.HOME = dir;
-      process.env.USERPROFILE = dir;
-      try {
-        run();
-      } finally {
-        if (previousHome === undefined) delete process.env.HOME;
-        else process.env.HOME = previousHome;
-        if (previousUserProfile === undefined) delete process.env.USERPROFILE;
-        else process.env.USERPROFILE = previousUserProfile;
-      }
-    }
-
-    const verbs = (argv: string[][]): string[] => argv.map(args => args[0] ?? "");
-
-    test("evicts a stale job, and recovers on the retried load", () => {
-      const { argv, launchctl } = recordingLaunchctl([
-        { ok: true, stderr: BOOTSTRAPPED },
-        { ok: true, stderr: "" },
-      ]);
-
-      withLaunchAgentHome(() => {
-        expect(() => installLaunchd({ launchctl })).not.toThrow();
-      });
-
-      // The whole repair, in order. Red before the fix: it threw on the first
-      // `Load failed` without ever running `bootout`.
-      expect(verbs(argv)).toEqual(["bootout", "load", "bootout", "load"]);
-      // The legacy verb is gone: it is what failed to evict the job in the first place.
-      expect(verbs(argv)).not.toContain("unload");
-      expect(argv[0]?.[1]).toMatch(/^gui\/\d+\/com\.opencodex\.proxy$/);
-      expect(argv[2]?.[1]).toBe(argv[0]?.[1]);
-      expect(argv[1]?.slice(0, 2)).toEqual(["load", "-w"]);
-      expect(argv[3]?.slice(0, 2)).toEqual(["load", "-w"]);
-    });
-
-    test("a clean load is never retried, so a healthy job is evicted once and reloaded", () => {
-      const { argv, launchctl } = recordingLaunchctl([{ ok: true, stderr: "" }]);
-
-      withLaunchAgentHome(() => {
-        expect(() => installLaunchd({ launchctl })).not.toThrow();
-      });
-
-      expect(verbs(argv)).toEqual(["bootout", "load"]);
-    });
-
-    test("still throws when the job survives both evictions", () => {
-      const { argv, launchctl } = recordingLaunchctl([
-        { ok: true, stderr: BOOTSTRAPPED },
-        { ok: true, stderr: BOOTSTRAPPED },
-      ]);
-
-      withLaunchAgentHome(() => {
-        expect(() => installLaunchd({ launchctl })).toThrow(/could not load/);
-      });
-
-      // Bounded: two evictions and two loads, then the diagnosable throw. A loop here
-      // would turn a wedged domain into a hang.
-      expect(verbs(argv)).toEqual(["bootout", "load", "bootout", "load"]);
-    });
-
-    /**
-     * `launchctlLoadFailed` matches "Bootstrap failed" as well as "Load failed", and both
-     * mean the same thing here: something is still bootstrapped in the domain. So this
-     * retries, and the regex itself is left alone — it is the 2026-08-02 silent-success
-     * guard, and the fix is to recover from the condition rather than stop detecting it.
-     */
-    test("a Bootstrap failed load takes the same eviction and retry", () => {
-      const bootstrapFailed = { ok: false, stderr: "Bootstrap failed: 37: Operation already in progress" };
-      const { argv, launchctl } = recordingLaunchctl([bootstrapFailed, bootstrapFailed]);
-
-      withLaunchAgentHome(() => {
-        expect(() => installLaunchd({ launchctl })).toThrow(/could not load/);
-      });
-
-      expect(verbs(argv)).toEqual(["bootout", "load", "bootout", "load"]);
-    });
-
-    /**
-     * The retry is scoped to that signal on purpose. A load that fails for another
-     * reason — a malformed plist, say — is not fixed by evicting a job, so retrying
-     * would only delay the real stderr reaching the operator.
-     */
-    test("a plain non-zero load with unrelated stderr throws without a second eviction", () => {
-      const { argv, launchctl } = recordingLaunchctl([
-        { ok: false, stderr: "Could not read plist: invalid XML" },
-      ]);
-
-      withLaunchAgentHome(() => {
-        expect(() => installLaunchd({ launchctl })).toThrow(/invalid XML/);
-      });
-
-      expect(verbs(argv)).toEqual(["bootout", "load"]);
-    });
-  });
 });
 
-/**
- * Registration is not service. `launchctl load` succeeding (or `systemctl enable`,
- * or `schtasks /run`) proves the manager accepted the job, not that the proxy bound
- * a port — so `install`/`start` printed a green checkmark for a service that never
- * served. These helpers answer the second question.
- */
 describe("auth preflight retry command (260804 #970 follow-up)", () => {
   // Calls the PRODUCTION selector, not a copy of its logic. An earlier version of this
   // test re-implemented the predicate as a local lambda and would have stayed green with
   // the fix reverted — a guard that cannot fail is worse than no guard.
   test("serviceRetryCommand picks the command that can actually succeed", () => {
-    // Registered and healthy enough to refresh in place: repair, no elevation needed.
     expect(serviceRetryCommand({ installed: true, conflict: false })).toBe("ocx service repair");
-    // Nothing registered: repairService() would refuse, so install is the only option.
     expect(serviceRetryCommand({ installed: false, conflict: false })).toBe("ocx service install");
-    // Task Scheduler AND WinSW both present: repairService() refuses this outright
-    // (see the conflict guard in repairService), and installWindows removes the native
-    // backend first, so install is the valid recovery.
     expect(serviceRetryCommand({ installed: true, conflict: true })).toBe("ocx service install");
   });
 });
@@ -3495,8 +3487,6 @@ describe("service serving confirmation", () => {
       })).toBe(18222);
     });
 
-    // The command's own Bun/CLI paths precede the argument; a path containing the
-    // literal must not shadow it.
     test("prefers the argument tail over a path that looks like one", () => {
       expect(launchdListenPort({
         readPlist: () => "<string>exec '/opt/start --port 9999/bun' '/c' start --port 18222</string>",
@@ -3620,12 +3610,6 @@ describe("service serving confirmation", () => {
       expect(serviceInstallHealthMs("darwin")).toBe(SERVICE_INSTALL_HEALTH_MS);
     });
 
-    // The failure line reports what the run actually spent, not what it was allowed to.
-    // With the Windows budget the loop exits at 45s and the post-deadline grace knock
-    // adds its 500ms sleep, so the real wait is 45.5s. Reporting the budget printed 45s
-    // for a 45.5s wait -- a small gap here, but the same expression understates every
-    // future grace the loop grows, and the reader is using this number to judge whether
-    // the service was still coming up (#3009).
     test("reports the wait it actually spent, grace knock included", async () => {
       const errors: string[] = [];
       const previousError = console.error;
@@ -3765,7 +3749,6 @@ describe("service serving confirmation", () => {
       expect(systemdNeedsDaemonReload({ show: () => "NeedDaemonReload=no" })).toBe(false);
     });
 
-    // No user bus, or not installed: never block a start we cannot judge.
     test("is false when the query fails", () => {
       expect(systemdNeedsDaemonReload({ show: () => { throw new Error("no bus"); } })).toBe(false);
     });
@@ -3781,7 +3764,7 @@ describe("service serving confirmation", () => {
    * instrument this file already uses for the adjacent install-ordering invariant.
    */
   test("service start reloads and restarts systemd for a changed unit", async () => {
-    const service = await readText("src/service.ts");
+    const service = await readText("src/service/systemd.ts");
     const startSystemd = service.slice(
       service.indexOf("function startSystemd()"),
       service.indexOf("function stopSystemd()"),
@@ -3828,7 +3811,6 @@ describe("service serving confirmation", () => {
       expect(windowsListenPort({ readScript: () => "start --port 70000 " })).toBeNull();
     });
 
-    // The generated wrapper is the real contract; assert against it, not a sketch.
     test("reads the port out of a real generated wrapper", () => {
       expect(windowsListenPort({ readScript: () => buildWindowsServiceScript() }))
         .toBe(resolveServiceListenPort());
@@ -3875,7 +3857,6 @@ describe("service definitions are not world-readable", () => {
       writeServiceDefinitionFile(path, buildUnit(resolvedProxyEnv({ HTTP_PROXY: "http://u:p@127.0.0.1:7890" })), "utf8");
 
       expect(modeOf(path)).toBe("600");
-      // The credential is still written — this test pins who can read it, not that it is absent.
       expect(readFileSync(path, "utf8")).toContain("u:p@127.0.0.1");
     } finally {
       removeTreeWithRetry(dir);
@@ -3927,8 +3908,6 @@ describe("credential-bearing definitions harden the Windows ACL strictly", () =>
   });
 
   test("a bare proxy URL is not a secret, so an icacls stall must not fail the install", () => {
-    // Before #2107 these files had no hardening at all; refusing an install over a stall
-    // would regress a user who has nothing to protect.
     const unit = buildUnit(resolvedProxyEnv({ HTTP_PROXY: "http://127.0.0.1:7890", NO_PROXY: "localhost" }));
 
     expect(definitionCarriesCredential(unit)).toBe(false);

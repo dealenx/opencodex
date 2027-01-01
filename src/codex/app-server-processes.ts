@@ -9,16 +9,18 @@
  */
 import { execFile, execFileSync, type ExecFileException } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { isBunExecutableBasename } from "../lib/bun-executable-name";
+import { quotePowerShell } from "../lib/powershell-quote.mjs";
 import { isProcessAlive, waitForExit } from "../lib/process-control";
 import {
   resolveTrustedWindowsPowerShellExe,
   resolveTrustedWindowsTaskkillExe,
 } from "../lib/windows-elevation";
-import { readCodexCatalogPath } from "./catalog/parsing";
+import { readCodexCatalogPath } from "./paths";
 
 export const STALE_CODEX_APP_SERVER_HINT =
-  "If Codex still shows an older model list, restart its long-lived app-server process after sync (ocx sync --restart-codex). "
-  + "On Windows the desktop app itself may also need a full restart (ocx sync --restart-desktop-app).";
+  "If Codex still shows an older model list, run `ocx sync --restart-codex`: it restarts the long-lived app-server "
+  + "processes and fully restarts the Codex desktop app, whose model picker is what actually holds the stale list.";
 
 /** Attach the shared dashboard hint only after a catalog or models_cache write. */
 export function attachStaleAppServerHint<T extends {
@@ -100,12 +102,13 @@ export function isWindowsCodexCandidateCommandLine(commandLine: string): boolean
     || WINDOWS_CODEX_CODE_MODE_HOST_CANDIDATE_RE.test(commandLine);
 }
 
-/** Embed a regex source in a PowerShell single-quoted -match operand (`''` escapes `'`). */
+/** Embed a regex source in a PowerShell single-quoted -match operand. */
 function powerShellSingleQuotedIgnoreCaseMatch(patternSource: string): string {
-  return `'(?i)${patternSource.replace(/'/g, "''")}'`;
+  return quotePowerShell("(?i)" + patternSource);
 }
 
 export interface CodexAppServerProcess {
+  executable?: string;
   pid: number;
   commandLine: string;
 }
@@ -207,7 +210,7 @@ function isCodeModeHostToken(token: string): boolean {
 function isInterpreterToken(token: string): boolean {
   const base = tokenBasename(token);
   return base === "node" || base === "node.exe"
-    || base === "bun" || base === "bun.exe"
+    || isBunExecutableBasename(base)
     || base === "deno" || base === "deno.exe";
 }
 
@@ -332,6 +335,32 @@ export function isCodexAppServerCommandLine(commandLine: string, executable?: st
   return false;
 }
 
+/**
+ * True when the command line is ANY live Codex session, not just an app-server.
+ *
+ * The update-blocking contract needs the broader reading: an interactive TUI, a
+ * one-shot `codex exec`, or an app-server all have the package's binaries in use,
+ * so every subcommand counts. The executable identity stays exactly as strict as
+ * {@link isCodexAppServerCommandLine} - only the argv discipline is dropped. A
+ * coincidental codex-shaped argument can never open this matcher.
+ */
+export function isCodexSessionCommandLine(commandLine: string, executable?: string): boolean {
+  const trimmed = commandLine.trim();
+  let tokens = tokenizeCommandLine(trimmed);
+  if (executable) {
+    if (isCodeModeHostToken(executable) || isCodexExecutableToken(executable)) return true;
+  }
+  if (tokens.length === 0) return false;
+  if (isCodeModeHostProcess(tokens)) return true;
+  // Same interpreter unwrap the app-server matcher uses: a codex-shaped token must
+  // immediately follow the interpreter so an interpreter flag value is never read
+  // as the entrypoint.
+  if (isInterpreterToken(tokens[0]!) && tokens.length > 1 && isCodexExecutableToken(tokens[1]!)) {
+    tokens = tokens.slice(1);
+  }
+  return isCodexExecutableToken(tokens[0]!);
+}
+
 function parseUnixProcStatusUid(status: string): number | undefined {
   const match = /^Uid:\s+(\d+)/m.exec(status);
   if (!match) return undefined;
@@ -339,7 +368,7 @@ function parseUnixProcStatusUid(status: string): number | undefined {
   return Number.isSafeInteger(uid) ? uid : undefined;
 }
 
-function listUnixProcSnapshots(uid: number | undefined): ProcessSnapshot[] {
+function listUnixProcSnapshots(uid: number | undefined, requireComplete = true): ProcessSnapshot[] {
   // procfs missing on a Linux-shaped platform is an enumeration failure, not
   // "no processes" — the staleness collector must not read it as not_running.
   if (!existsSync("/proc")) throw new Error("procfs_unavailable");
@@ -359,15 +388,16 @@ function listUnixProcSnapshots(uid: number | undefined): ProcessSnapshot[] {
       const commandLine = argv.join(" ").trim();
       if (!commandLine) continue;
       out.push({ pid, commandLine, executable: argv[0], uid: processUid });
-    } catch {
-      /* process exited mid-scan */
+    } catch (error) {
+      // Complete observations may ignore only disappearance. Restart target
+      // enumeration can skip an unreadable PID while retaining verified ones.
+      if (requireComplete && (error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
     }
   }
   return out;
 }
 
 function listDarwinSnapshots(uid: number | undefined): ProcessSnapshot[] {
-  const out: ProcessSnapshot[] = [];
   const commandOutput = uid !== undefined
     ? execFileSync("/bin/ps", ["-u", String(uid), "-o", "pid=,command="], {
       encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], timeout: 5_000,
@@ -382,6 +412,28 @@ function listDarwinSnapshots(uid: number | undefined): ProcessSnapshot[] {
     : execFileSync("/bin/ps", ["-axo", "pid=,comm="], {
       encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], timeout: 5_000,
     });
+  return parseDarwinSnapshotOutputs(commandOutput, executableOutput, uid);
+}
+
+/**
+ * Request-path twin of {@link listDarwinSnapshots}: the two `ps` children run off the
+ * event loop, so a stalled process-table read cannot park the proxy. Failure still
+ * propagates as a rejected read, matching the synchronous contract.
+ */
+async function listDarwinSnapshotsAsync(uid: number | undefined): Promise<ProcessSnapshot[]> {
+  const [commandOutput, executableOutput] = await Promise.all([
+    uid !== undefined
+      ? execFileTextAsync("/bin/ps", ["-u", String(uid), "-o", "pid=,command="], 5_000)
+      : execFileTextAsync("/bin/ps", ["-axo", "pid=,uid=,command="], 5_000),
+    uid !== undefined
+      ? execFileTextAsync("/bin/ps", ["-u", String(uid), "-o", "pid=,comm="], 5_000)
+      : execFileTextAsync("/bin/ps", ["-axo", "pid=,comm="], 5_000),
+  ]);
+  return parseDarwinSnapshotOutputs(commandOutput, executableOutput, uid);
+}
+
+function parseDarwinSnapshotOutputs(commandOutput: string, executableOutput: string, uid: number | undefined): ProcessSnapshot[] {
+  const out: ProcessSnapshot[] = [];
   const executableByPid = new Map<number, string>();
   for (const raw of executableOutput.split(/\r?\n/)) {
     const match = /^\s*(\d+)\s+(.+)$/.exec(raw);
@@ -417,14 +469,21 @@ function listDarwinSnapshots(uid: number | undefined): ProcessSnapshot[] {
 }
 
 /**
- * Windows snapshots scoped to the invoking user via Win32_Process GetOwner.
+ * Windows snapshots scoped to the invoking user by each candidate's token SID.
  * PowerShell is the sole path: WMIC lacks reliable owner data and is disabled on
  * many Windows 11 installs; returning unscoped rows would contradict the
  * current-user restart contract.
  *
- * CIM instance methods must use Invoke-CimMethod (direct .GetOwner() calls fail).
- * Candidates are pre-filtered to Codex basename / code-mode-host command lines
- * so we do not pay GetOwner per every process on the machine.
+ * Owners come from OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) and
+ * OpenProcessToken(TOKEN_QUERY) in the same PowerShell process, not from
+ * Win32_Process GetOwner: one Invoke-CimMethod call costs about as much as the
+ * whole Win32_Process walk (0.4-1.3 s measured), so one call per candidate outran
+ * the 8 s enumeration deadline at ~20 Codex processes and the state read `unknown`.
+ * GetProcessTimes binds the opened handle to the CIM row's CreationDate so a reused
+ * PID is skipped instead of misclassified. A candidate whose token cannot be read
+ * falls back to the old per-process GetOwner (direct .GetOwner() calls fail; it must
+ * be Invoke-CimMethod). Candidates are pre-filtered to Codex basename /
+ * code-mode-host command lines.
  * Exported for the Windows integration regression that exercises the real
  * PowerShell enumeration.
  */
@@ -455,6 +514,70 @@ export function parseWindowsSnapshotOutput(output: string): ProcessSnapshot[] {
   return out;
 }
 
+/**
+ * PowerShell setting `$tok` to an in-memory P/Invoke type exposing OpenProcess,
+ * OpenProcessToken, GetProcessTimes and CloseHandle, or to `$null` when the session
+ * cannot build one (Constrained Language Mode). Emitted rather than Add-Type:
+ * Add-Type spawns csc.exe, measured at +1.9 s per scan.
+ */
+export const WINDOWS_TOKEN_TYPE_POWERSHELL = [
+  "$tok=$null",
+  "try {",
+  "  $tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object Reflection.AssemblyName 'OcxTok'),'Run').DefineDynamicModule('OcxTok').DefineType('OcxTok','Public,Sealed,Abstract')",
+  "  foreach($d in @(",
+  "    @('OpenProcess','kernel32.dll',[IntPtr],@([uint32],[bool],[uint32])),",
+  "    @('OpenProcessToken','advapi32.dll',[bool],@([IntPtr],[uint32],[IntPtr].MakeByRefType())),",
+  "    @('GetProcessTimes','kernel32.dll',[bool],@([IntPtr],[IntPtr],[IntPtr],[IntPtr],[IntPtr])),",
+  "    @('CloseHandle','kernel32.dll',[bool],@([IntPtr]))",
+  "  )) {",
+  "    $tb.DefinePInvokeMethod($d[0],$d[1],'Public,Static,PinvokeImpl','Standard',$d[2],[Type[]]$d[3],'Winapi','Auto').SetImplementationFlags('PreserveSig')",
+  "  }",
+  "  $tok=$tb.CreateType()",
+  "} catch { $tok=$null }",
+].join("\n");
+
+/**
+ * PowerShell, run per Win32_Process in `$_`, setting:
+ * - `$sid` to its owner SID when the handle's creation time matches the CIM row and
+ *   the token is readable;
+ * - `$reused=$true` when the live PID has a different creation time (the CIM row's
+ *   process exited and Windows recycled the PID), so callers skip it without GetOwner;
+ * - `$sid=$null` when the type is unavailable or the handle/token/identity cannot be
+ *   read, so callers fall back to GetOwner.
+ * Needs PROCESS_QUERY_LIMITED_INFORMATION (0x1000) and TOKEN_QUERY (8). Every opened
+ * process/token handle and native buffer is released in `finally`.
+ */
+export const WINDOWS_TOKEN_SID_POWERSHELL = [
+  "$sid=$null",
+  "$reused=$false",
+  "if($tok){",
+  "  $h=[IntPtr]::Zero; $k=[IntPtr]::Zero; $b=[IntPtr]::Zero",
+  "  try {",
+  "    $h=$tok::OpenProcess(0x1000,$false,[uint32]$_.ProcessId)",
+  "    if($h -ne [IntPtr]::Zero){",
+  "      $b=[Runtime.InteropServices.Marshal]::AllocHGlobal(32)",
+  "      $b8=[IntPtr]($b.ToInt64()+8); $b16=[IntPtr]($b.ToInt64()+16); $b24=[IntPtr]($b.ToInt64()+24)",
+  "      if($tok::GetProcessTimes($h,$b,$b8,$b16,$b24)){",
+  "        $ft=[Runtime.InteropServices.Marshal]::ReadInt64($b,0)",
+  "        $cd=$_.CreationDate",
+  "        if($ft -gt 0 -and $cd){",
+  "          $ct=([datetime]$cd).ToUniversalTime().Ticks-504911232000000000",
+  "          if($ft-$ct -gt 10000 -or $ct-$ft -gt 10000){ $reused=$true }",
+  "          elseif($tok::OpenProcessToken($h,8,[ref]$k)){",
+  "            $w=$null",
+  "            try { $w=New-Object System.Security.Principal.WindowsIdentity $k; $sid=$w.User.Value } finally { if($w){$w.Dispose()} }",
+  "          }",
+  "        }",
+  "      }",
+  "    }",
+  "  } catch { $sid=$null } finally {",
+  "    if($b -ne [IntPtr]::Zero){[Runtime.InteropServices.Marshal]::FreeHGlobal($b)}",
+  "    if($k -ne [IntPtr]::Zero){[void]$tok::CloseHandle($k)}",
+  "    if($h -ne [IntPtr]::Zero){[void]$tok::CloseHandle($h)}",
+  "  }",
+  "}",
+].join("\n");
+
 function windowsSnapshotPowerShellCommand(): string {
   // Newlines keep -Command as a real script (space-joined statements need ';').
   // Double-quoted format string so `t expands to a real tab.
@@ -466,7 +589,10 @@ function windowsSnapshotPowerShellCommand(): string {
   const codeModeMatch = powerShellSingleQuotedIgnoreCaseMatch(WINDOWS_CODEX_CODE_MODE_HOST_CANDIDATE_RE.source);
   return [
     "$ErrorActionPreference='SilentlyContinue'",
-    "$me=[System.Security.Principal.WindowsIdentity]::GetCurrent().Name",
+    "$id=[System.Security.Principal.WindowsIdentity]::GetCurrent()",
+    "$me=$id.Name",
+    "$mySid=$id.User.Value",
+    WINDOWS_TOKEN_TYPE_POWERSHELL,
     // -ErrorAction Stop plus the outer try is what makes a TOP-LEVEL query failure
     // observable. Under SilentlyContinue alone, a failing Get-CimInstance emits nothing
     // and the enumeration is indistinguishable from "no Codex process is running" —
@@ -482,10 +608,17 @@ function windowsSnapshotPowerShellCommand(): string {
     "  )",
     "} | ForEach-Object {",
     "  try {",
-    "    $o=Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction Stop",
-    "    if($null -eq $o -or $o.ReturnValue -ne 0 -or [string]::IsNullOrWhiteSpace($o.User)){\"__OCX_ENUM_INCOMPLETE__\"; return}",
-    "    $owner=if($o.Domain){\"$($o.Domain)\\$($o.User)\"}else{$o.User}",
-    "    if($owner -ine $me){return}",
+    WINDOWS_TOKEN_SID_POWERSHELL,
+    "    if($reused){return}",
+    "    if($sid){",
+    "      if($sid -ne $mySid){return}",
+    "      $owner=$me",
+    "    } else {",
+    "      $o=Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction Stop",
+    "      if($null -eq $o -or $o.ReturnValue -ne 0 -or [string]::IsNullOrWhiteSpace($o.User)){\"__OCX_ENUM_INCOMPLETE__\"; return}",
+    "      $owner=if($o.Domain){\"$($o.Domain)\\$($o.User)\"}else{$o.User}",
+    "      if($owner -ine $me){return}",
+    "    }",
     "    $cmd=($_.CommandLine -replace \"`t\",\" \")",
     "    \"{0}`t{1}`t{2}\" -f $_.ProcessId, $cmd, $owner",
     "  } catch { \"__OCX_ENUM_INCOMPLETE__\" }",
@@ -518,10 +651,51 @@ async function listWindowsSnapshotsAsync(): Promise<ProcessSnapshot[]> {
   return parseWindowsSnapshotOutput(output);
 }
 
-function defaultListSnapshots(platform: NodeJS.Platform, getuid: () => number | undefined): ProcessSnapshot[] {
+function defaultListSnapshots(platform: NodeJS.Platform, getuid: () => number | undefined, requireComplete = true): ProcessSnapshot[] {
   if (platform === "win32") return listWindowsSnapshots();
   if (platform === "darwin") return listDarwinSnapshots(getuid());
-  return listUnixProcSnapshots(getuid());
+  return listUnixProcSnapshots(getuid(), requireComplete);
+}
+
+/**
+ * Request-path twin of {@link defaultListSnapshots}: the child-process enumerations
+ * (Windows PowerShell, darwin ps) wait off the event loop. Linux /proc reads are
+ * bounded filesystem I/O rather than a subprocess deadline, so they stay synchronous
+ * underneath without reintroducing a multi-second park.
+ */
+async function defaultListSnapshotsAsync(
+  platform: NodeJS.Platform,
+  getuid: () => number | undefined,
+  requireComplete = true,
+): Promise<ProcessSnapshot[]> {
+  if (platform === "win32") return listWindowsSnapshotsAsync();
+  if (platform === "darwin") return listDarwinSnapshotsAsync(getuid());
+  return listUnixProcSnapshots(getuid(), requireComplete);
+}
+
+export interface ListProcessSnapshotsOptions {
+  platform?: NodeJS.Platform;
+  getuid?: () => number | undefined;
+}
+
+/**
+ * Raw process snapshots for callers that need to match their own predicate.
+ *
+ * Throws on enumeration failure. That is the contract routing-adoption needs:
+ * a thrown read is "could not enumerate" and must never collapse to an empty
+ * list. listCodexAppServerProcesses maps the same failure to [] for the #476
+ * kill path, which would otherwise print a false adopted for #4550.
+ */
+export function listProcessSnapshots(options: ListProcessSnapshotsOptions = {}): ProcessSnapshot[] {
+  const platform = options.platform ?? process.platform;
+  const getuid = options.getuid ?? (() => {
+    try {
+      return typeof process.getuid === "function" ? process.getuid() : undefined;
+    } catch {
+      return undefined;
+    }
+  });
+  return defaultListSnapshots(platform, getuid);
 }
 
 export function listCodexAppServerProcesses(io: CodexAppServerProcessIo = {}): CodexAppServerProcess[] {
@@ -540,7 +714,7 @@ export function listCodexAppServerProcesses(io: CodexAppServerProcessIo = {}): C
     // Restart/kill contract (#476): enumeration failure means no targets —
     // never signal a process we could not verify.
     try {
-      snapshots = defaultListSnapshots(platform, getuid);
+      snapshots = defaultListSnapshots(platform, getuid, false);
     } catch {
       snapshots = [];
     }
@@ -551,9 +725,121 @@ export function listCodexAppServerProcesses(io: CodexAppServerProcessIo = {}): C
     if (seen.has(snapshot.pid)) continue;
     if (!isCodexAppServerCommandLine(snapshot.commandLine, snapshot.executable)) continue;
     seen.add(snapshot.pid);
-    matched.push({ pid: snapshot.pid, commandLine: snapshot.commandLine });
+    matched.push({
+      pid: snapshot.pid,
+      commandLine: snapshot.commandLine,
+      ...(snapshot.executable ? { executable: snapshot.executable } : {}),
+    });
   }
   return matched;
+}
+
+/**
+ * Enumeration outcome for callers that must DEFER on an unreadable process table.
+ *
+ * {@link listCodexAppServerProcesses} maps enumeration failure to an empty list because its
+ * kill contract must never signal a process it could not verify. The Codex CLI update
+ * workflow needs the opposite reading: "no matches" and "could not look" lead to different
+ * decisions, and only the first one may allow an install to proceed.
+ */
+export type CodexAppServerProcessScan =
+  | Readonly<{ kind: "observed"; processes: readonly CodexAppServerProcess[] }>
+  | Readonly<{ kind: "unavailable" }>;
+
+function scanProcessSnapshots(
+  io: CodexAppServerProcessIo,
+  matches: (commandLine: string, executable?: string) => boolean,
+): CodexAppServerProcessScan {
+  const platform = io.platform ?? process.platform;
+  const getuid = io.getuid ?? (() => {
+    try {
+      return typeof process.getuid === "function" ? process.getuid() : undefined;
+    } catch {
+      return undefined;
+    }
+  });
+  let snapshots: ProcessSnapshot[];
+  try {
+    snapshots = io.listSnapshots ? io.listSnapshots() : defaultListSnapshots(platform, getuid);
+  } catch {
+    return Object.freeze({ kind: "unavailable" as const });
+  }
+  return matchProcessSnapshots(snapshots, matches);
+}
+
+/**
+ * Request-path twin of {@link scanProcessSnapshots}: an injected async source, or the
+ * real enumeration's child processes, resolve off the event loop. The fail-closed
+ * contract is unchanged — an unreadable process table is still `unavailable`.
+ */
+async function scanProcessSnapshotsAsync(
+  io: CodexAppServerProcessIo,
+  matches: (commandLine: string, executable?: string) => boolean,
+): Promise<CodexAppServerProcessScan> {
+  const platform = io.platform ?? process.platform;
+  const getuid = io.getuid ?? (() => {
+    try {
+      return typeof process.getuid === "function" ? process.getuid() : undefined;
+    } catch {
+      return undefined;
+    }
+  });
+  let snapshots: ProcessSnapshot[];
+  try {
+    snapshots = io.listSnapshotsAsync
+      ? await io.listSnapshotsAsync()
+      : io.listSnapshots
+        ? io.listSnapshots()
+        : await defaultListSnapshotsAsync(platform, getuid);
+  } catch {
+    return Object.freeze({ kind: "unavailable" as const });
+  }
+  return matchProcessSnapshots(snapshots, matches);
+}
+
+function matchProcessSnapshots(
+  snapshots: readonly ProcessSnapshot[],
+  matches: (commandLine: string, executable?: string) => boolean,
+): CodexAppServerProcessScan {
+  const seen = new Set<number>();
+  const matched: CodexAppServerProcess[] = [];
+  for (const snapshot of snapshots) {
+    if (seen.has(snapshot.pid)) continue;
+    if (!matches(snapshot.commandLine, snapshot.executable)) continue;
+    seen.add(snapshot.pid);
+    matched.push({ pid: snapshot.pid, commandLine: snapshot.commandLine });
+  }
+  return Object.freeze({ kind: "observed" as const, processes: Object.freeze(matched) });
+}
+
+/** Same matcher and snapshot sources as {@link listCodexAppServerProcesses}, failing closed. */
+export function scanCodexAppServerProcesses(io: CodexAppServerProcessIo = {}): CodexAppServerProcessScan {
+  return scanProcessSnapshots(io, isCodexAppServerCommandLine);
+}
+
+/**
+ * {@link isCodexSessionCommandLine} over the same snapshot sources, failing closed.
+ *
+ * Any live Codex session counts - TUI, exec or app-server all hold the installed
+ * package open while npm would be replacing it, and a missed TUI was the reported
+ * source of a half-written install on Linux. The kill path keeps the narrower
+ * {@link isCodexAppServerCommandLine} because a signal must never leave its
+ * verified contract; this scan decides whether it is SAFE to install, so it may
+ * only err toward deferring.
+ */
+export function scanCodexSessionProcesses(io: CodexAppServerProcessIo = {}): CodexAppServerProcessScan {
+  // Shared installs may be held open by another readable user's session. This
+  // read-only scan is broader than the unchanged same-user restart/kill path.
+  return scanProcessSnapshots({ ...io, getuid: io.getuid ?? (() => undefined) }, isCodexSessionCommandLine);
+}
+
+/**
+ * Async twin of {@link scanCodexSessionProcesses} for request paths: planning and the
+ * apply re-scan must not park the proxy event loop on a process-table child wait.
+ * Same broader read-only scope, same fail-closed contract.
+ */
+export function scanCodexSessionProcessesAsync(io: CodexAppServerProcessIo = {}): Promise<CodexAppServerProcessScan> {
+  return scanProcessSnapshotsAsync({ ...io, getuid: io.getuid ?? (() => undefined) }, isCodexSessionCommandLine);
 }
 
 export function formatStaleCodexAppServerWarning(
@@ -563,8 +849,8 @@ export function formatStaleCodexAppServerWarning(
   return (
     `WARNING: ${processes.length} Codex app-server process(es) still running (PID${processes.length === 1 ? "" : "s"}: ${pids}). `
     + "Disk catalog/cache were updated, but Codex may keep showing the old model list until those processes restart. "
-    + "Re-run with `ocx sync --restart-codex` (or `ocx sync-cache --restart-codex`) to send SIGTERM only to matching app-server processes. "
-    + "On Windows the desktop app itself may also need a full restart (`ocx sync --restart-desktop-app`). "
+    + "Re-run with `ocx sync --restart-codex` (or `ocx sync-cache --restart-codex`) to restart those processes and the Codex desktop app. "
+    + "Use `--restart-app-server-only` to leave the desktop app running. "
     + "Active turns may be interrupted."
   );
 }
@@ -761,6 +1047,58 @@ function catalogStatusFromProcesses(
   return { state: stale ? "stale" : "fresh", processes: withStarts, catalogMtimeMs };
 }
 
+interface ComputedCodexAppServerCatalogStatus {
+  status: CodexAppServerCatalogStatus;
+  processes: CodexAppServerProcess[];
+}
+
+/**
+ * Compute one catalog-state observation while retaining the command lines from the
+ * same process enumeration. The public collector deliberately exposes only the
+ * identity and timestamp projection; post-write warning code also needs the matched
+ * process records, and re-enumerating there creates a race between classification and
+ * reporting (as well as a second expensive Windows CIM walk).
+ */
+function computeCodexAppServerCatalogStatus(
+  io: CodexAppServerProcessIo,
+): ComputedCodexAppServerCatalogStatus {
+  const platform = io.platform ?? process.platform;
+  const getuid = io.getuid ?? (() => {
+    try {
+      return typeof process.getuid === "function" ? process.getuid() : undefined;
+    } catch {
+      return undefined;
+    }
+  });
+  let snapshots: ProcessSnapshot[];
+  let enumerationFailed = false;
+  const enumerate = io.listSnapshots ?? (() => defaultListSnapshots(platform, getuid));
+  try {
+    snapshots = enumerate();
+  } catch {
+    // A failed process read is unknown, never proof that nothing is running.
+    snapshots = [];
+    enumerationFailed = true;
+  }
+  const processes = codexAppServerProcessesFromSnapshots(snapshots);
+  if (processes.length === 0) {
+    return {
+      processes,
+      status: enumerationFailed
+        ? { state: "unknown", processes: [], catalogMtimeMs: null }
+        : { state: "not_running", processes: [], catalogMtimeMs: null },
+    };
+  }
+  const catalogMtimeMs = (io.catalogMtimeMs ?? defaultCatalogMtimeMs)();
+  const starts = io.readStartMs
+    ? new Map(processes.map(proc => [proc.pid, io.readStartMs!(proc.pid)] as const))
+    : readProcessStartMsBatch(processes.map(proc => proc.pid), platform);
+  return {
+    processes,
+    status: catalogStatusFromProcesses(processes, catalogMtimeMs, starts),
+  };
+}
+
 // Short TTL: process listing + stat run once per window even under per-turn
 // guidance calls (#857).
 let catalogStateCache: { atMs: number; status: CodexAppServerCatalogStatus } | null = null;
@@ -864,41 +1202,7 @@ export function collectCodexAppServerCatalogState(
     && now - catalogStateCache.atMs < catalogStateTtlMs(catalogStateCache.status.state)) {
     return catalogStateCache.status;
   }
-  const compute = (): CodexAppServerCatalogStatus => {
-    const platform = io.platform ?? process.platform;
-    const getuid = io.getuid ?? (() => {
-      try {
-        return typeof process.getuid === "function" ? process.getuid() : undefined;
-      } catch {
-        return undefined;
-      }
-    });
-    let snapshots: ProcessSnapshot[];
-    let enumerationFailed = false;
-    const enumerate = io.listSnapshots ?? (() => defaultListSnapshots(platform, getuid));
-    try {
-      snapshots = enumerate();
-    } catch {
-      // Enumeration failure must never read as "nothing running" — that would let
-      // positive model guidance through on guesswork (#857). The injected seam gets
-      // the same contract as the default path: whoever enumerates, a failure to read
-      // the process list is unknown, not an empty machine.
-      snapshots = [];
-      enumerationFailed = true;
-    }
-    const processes = codexAppServerProcessesFromSnapshots(snapshots);
-    if (processes.length === 0) {
-      return enumerationFailed
-        ? { state: "unknown", processes: [], catalogMtimeMs: null }
-        : { state: "not_running", processes: [], catalogMtimeMs: null };
-    }
-    const catalogMtimeMs = (io.catalogMtimeMs ?? defaultCatalogMtimeMs)();
-    const starts = io.readStartMs
-      ? new Map(processes.map(proc => [proc.pid, io.readStartMs!(proc.pid)] as const))
-      : readProcessStartMsBatch(processes.map(proc => proc.pid), platform);
-    return catalogStatusFromProcesses(processes, catalogMtimeMs, starts);
-  };
-  const status = compute();
+  const status = computeCodexAppServerCatalogStatus(io).status;
   if (fullyDefault) {
     catalogStateCache = { atMs: now, status };
   }
@@ -1053,6 +1357,38 @@ export async function collectCodexAppServerCatalogStateForRequest(
 }
 
 /**
+ * Dashboard read of the request-path catalog state, bounded by `deadlineMs`.
+ *
+ * The request collector keeps the event loop free, but a cold Windows probe still
+ * takes 4-7s (CIM walk plus GetOwner per candidate), and the Models and Subagents
+ * pages cannot render their rosters until these routes answer. The reading only
+ * drives an advisory banner, so a slow probe answers `unknown` (which renders no
+ * banner) and keeps running; its result is cached for the next poll.
+ *
+ * The deadline bounds the Windows path, where the request collector is asynchronous. On
+ * other platforms the request collector keeps its existing synchronous read (a /proc walk on
+ * Linux, `ps` on macOS, typically tens of milliseconds), which completes before the deadline
+ * timer can fire; making those reads asynchronous is outside this change.
+ */
+export async function collectCodexAppServerCatalogStateWithin(
+  deadlineMs: number,
+  io: CodexAppServerProcessIo = {},
+): Promise<CodexAppServerCatalogStatus> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<CodexAppServerCatalogStatus>(resolve => {
+    timer = setTimeout(() => resolve({ state: "unknown", processes: [], catalogMtimeMs: null }), deadlineMs);
+  });
+  try {
+    return await Promise.race([collectCodexAppServerCatalogStateForRequest(io), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Deadline for dashboard catalog-state reads; a cached reading answers well within it. */
+export const DASHBOARD_CATALOG_STATE_DEADLINE_MS = 250;
+
+/**
  * Drop memoized catalog state after a relevant catalog/cache write and before
  * the post-write state read. Advancing the generation prevents an older
  * in-flight Windows CIM refresh from publishing its pre-write result after the
@@ -1176,6 +1512,21 @@ export interface AfterCatalogWriteAppServerOptions {
   restart: boolean;
   log?: Pick<Console, "log" | "error"> | null;
   io?: CodexAppServerProcessIo;
+  /**
+   * Pids already covered by a desktop-app restart in this same command.
+   *
+   * The app-server is a CHILD of the Codex desktop app on every platform, so signalling
+   * it and then quitting the app interrupts the operator's in-flight turn twice in one
+   * command. Excluding the desktop tree leaves the quit to do that work once.
+   *
+   * Standalone app-servers - the npm wrapper pair, SSH bootstraps - are not members of
+   * that tree and are still signalled. An empty list means no exclusion, which is what a
+   * failed discovery or probe yields: a missed exclusion costs an extra interruption, a
+   * wrong one leaves a stale app-server serving a roster that no longer exists.
+   */
+  excludePids?: readonly number[];
+  /** Restrict a stop to another lifecycle owner after handling the SSH server. */
+  includeProcess?: (process: CodexAppServerProcess) => boolean;
 }
 
 export interface AfterCatalogWriteAppServerResult {
@@ -1189,14 +1540,30 @@ export interface AfterCatalogWriteAppServerResult {
 export function afterCatalogWriteHandleAppServers(
   options: AfterCatalogWriteAppServerOptions,
 ): AfterCatalogWriteAppServerResult {
-  const processes = listCodexAppServerProcesses(options.io);
+  const excluded = new Set(options.excludePids ?? []);
   const hint = STALE_CODEX_APP_SERVER_HINT;
+  if (!options.restart) {
+    // A running process is not necessarily stale. Classify the exact process
+    // enumeration that supplies the warning, and stay quiet when freshness cannot be
+    // established rather than presenting an unknown observation as a known mismatch.
+    const observed = computeCodexAppServerCatalogStatus(options.io ?? {});
+    const starts = new Map(observed.status.processes.map(process => [process.pid, process.startedAtMs]));
+    const catalogMtimeMs = observed.status.catalogMtimeMs;
+    const processes = observed.processes.filter(process => !excluded.has(process.pid));
+    const staleProcesses = catalogMtimeMs === null
+      ? []
+      : processes.filter(process => {
+        const startedAtMs = starts.get(process.pid);
+        return startedAtMs !== null && startedAtMs !== undefined && startedAtMs <= catalogMtimeMs;
+      });
+    if (staleProcesses.length === 0) return { processes, warned: false, hint };
+    options.log?.error(formatStaleCodexAppServerWarning(staleProcesses));
+    return { processes: staleProcesses, warned: true, hint };
+  }
+  const processes = listCodexAppServerProcesses(options.io)
+    .filter(process => !excluded.has(process.pid) && (options.includeProcess?.(process) ?? true));
   if (processes.length === 0) {
     return { processes, warned: false, hint };
-  }
-  if (!options.restart) {
-    options.log?.error(formatStaleCodexAppServerWarning(processes));
-    return { processes, warned: true, hint };
   }
   options.log?.log(
     `Stopping Codex app-server process(es): ${processes.map(process => process.pid).join(", ")} `
@@ -1240,17 +1607,16 @@ export function afterCatalogWriteHandleAppServers(
  * Failure is swallowed: startup synchronization is best-effort and must not stop
  * the proxy from coming up.
  *
- * The memoized state is dropped first. {@link collectCodexAppServerCatalogState}
- * caches for 5s when every io field is defaulted, so a `fresh` reading taken
- * before the write would otherwise be replayed after it and this would stay
- * silent about the very staleness it exists to report.
+ * Drop cached readings first so a pre-write `fresh` result cannot mask a stale
+ * app-server. The proxy is already listening, so use the request collector to
+ * keep serving /healthz during Windows PowerShell discovery.
  */
-export function warnIfStaleCodexAppServersAfterStartupWrite(
+export async function warnIfStaleCodexAppServersAfterStartupWriteAsync(
   options: { log?: Pick<Console, "error">; io?: CodexAppServerProcessIo } = {},
-): { warned: boolean } {
+): Promise<{ warned: boolean }> {
   try {
     resetCodexAppServerCatalogStateCache();
-    const status = collectCodexAppServerCatalogState(options.io ?? {});
+    const status = await collectCodexAppServerCatalogStateForRequest(options.io ?? {});
     if (status.state !== "stale") return { warned: false };
     options.log?.error(formatStaleCodexAppServerWarning(status.processes));
     return { warned: true };

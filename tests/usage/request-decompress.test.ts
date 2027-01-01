@@ -1,6 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { deflateRawSync, deflateSync } from "node:zlib";
+import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import {
+  attachParsedRequestBody,
   DecompressedBodyTooLargeError,
   decodeRequestBody,
   describeInboundBodyRefusal,
@@ -9,13 +11,16 @@ import {
   MIN_CONFIGURABLE_INBOUND_BODY_BYTES,
   readBoundedJsonRequestBody,
   readJsonRequestBody,
+  takeParsedRequestBody,
   resolveInboundBodyLimitBytes,
   UnsupportedContentEncodingError,
 } from "../../src/server/request-decompress";
 import { MANAGEMENT_JSON_BODY_MAX_BYTES } from "../../src/server/management/body";
 import { handleManagementAPI } from "../../src/server/management-api";
 import { decodeRequestErrorResponse } from "../../src/server/responses/core";
+import { serializedJsonByteLength } from "../../src/server/json-serialized-bytes";
 import type { OcxConfig } from "../../src/types";
+import { fixturePath } from "../helpers/repo-root";
 
 const PAYLOAD = { model: "gpt-5.5", input: "hello", stream: true };
 const PAYLOAD_BYTES = new TextEncoder().encode(JSON.stringify(PAYLOAD));
@@ -213,6 +218,7 @@ describe("decodeRequestBody", () => {
     // 100MB is over the old limit and under the current one, so it must now decode.
     const OLD_CAP = 64 * 1024 * 1024;
     const between = new Uint8Array(OLD_CAP + 36 * 1024 * 1024); // ~100MB, < MAX_DECOMPRESSED_BODY_BYTES
+    for (let offset = 0; offset < between.byteLength; offset += 65_536) crypto.getRandomValues(between.subarray(offset, offset + 65_536));
     expect(between.byteLength).toBeGreaterThan(OLD_CAP);
     expect(between.byteLength).toBeLessThan(MAX_DECOMPRESSED_BODY_BYTES);
     const compressed = Bun.zstdCompressSync(between);
@@ -231,7 +237,6 @@ describe("configurable inbound body limit (Issue #3573)", () => {
   });
 
   test("the opt-in raises the limit for the 922k-context case", () => {
-    // The value #3573 asked for: 512 MiB, which is also the ceiling.
     expect(resolveInboundBodyLimitBytes(512 * 1024 * 1024)).toBe(512 * 1024 * 1024);
     expect(resolveInboundBodyLimitBytes(300 * 1024 * 1024)).toBe(300 * 1024 * 1024);
     expect(resolveInboundBodyLimitBytes(300 * 1024 * 1024)).toBeGreaterThan(MAX_DECOMPRESSED_BODY_BYTES);
@@ -273,7 +278,6 @@ describe("configurable inbound body limit (Issue #3573)", () => {
     const response = decodeRequestErrorResponse(error, "responses");
     expect(response.status).toBe(413);
     const payload = await response.json() as { error: { message: string; code: string } };
-    // #4112 classifies the UPSTREAM 413 on this same surface as context_length_exceeded.
     expect(payload.error.code).toBe("inbound_body_too_large");
     expect(payload.error.code).not.toBe("context_length_exceeded");
     // The diagnostic has to say whose limit it is and which key moves it, or the operator
@@ -315,6 +319,77 @@ describe("configurable inbound body limit (Issue #3573)", () => {
 });
 
 describe("readJsonRequestBody", () => {
+  const accountingBodies = [
+    ["Unicode and escaped surrogates", new TextEncoder().encode('{"text":"中文😀é","escaped":"\\ud800\\udc00\\ud800x\\udc00"}')],
+    ["numeric normalization and duplicate keys", new TextEncoder().encode(' { "n": 1e20, "small": 1e-7, "zero": -0, "dup": 1, "dup": 2 } ')],
+    ["replacement decoding and BOM", Uint8Array.from([0xef, 0xbb, 0xbf, 0x22, 0xff, 0x22])],
+  ] as const;
+
+  for (const encoding of ["identity", "zstd", "gzip", "deflate"] as const) {
+    for (const [label, decoded] of accountingBodies) {
+      test(`keeps exact request-copy accounting for ${encoding}: ${label}`, async () => {
+        const wire = encoding === "identity" ? decoded
+          : encoding === "zstd" ? Bun.zstdCompressSync(decoded)
+          : encoding === "gzip" ? Bun.gzipSync(decoded)
+          : deflateSync(decoded);
+        const text = new TextDecoder().decode(decoded);
+        const expected = JSON.parse(text);
+        const textBytes = new TextEncoder().encode(text).byteLength;
+        const parsedBytes = new TextEncoder().encode(JSON.stringify(expected)).byteLength;
+        // Accepted request copies remain observed even when they exceed the translator cap.
+        const budget = createTranslatorBudget({ maxTurnBytes: 1 });
+        try {
+          const request = new Request("http://localhost/v1/responses", {
+            method: "POST",
+            headers: { "content-encoding": encoding, "content-length": String(wire.byteLength) },
+            body: wire,
+          });
+          expect(await readJsonRequestBody(request, budget)).toEqual(expected);
+          expect(budget.snapshot()).toMatchObject({
+            currentBytes: parsedBytes,
+            highWaterBytes: wire.byteLength + (encoding === "identity" ? 0 : decoded.byteLength)
+              + textBytes + parsedBytes,
+            overflows: 0,
+          });
+        } finally {
+          budget.dispose();
+        }
+        expect(budget.snapshot().currentBytes).toBe(0);
+      });
+    }
+  }
+
+  test("request-copy accounting avoids allocating UTF-8 copies of the body", async () => {
+    const text = JSON.stringify({ input: "x".repeat(256 * 1024) });
+    const wire = new TextEncoder().encode(text);
+    const request = new Request("http://localhost/v1/responses", { method: "POST", body: wire });
+    const budget = createTranslatorBudget();
+    const encode = spyOn(TextEncoder.prototype, "encode");
+    try {
+      expect(await readJsonRequestBody(request, budget)).toEqual(JSON.parse(text));
+      expect(budget.snapshot().currentBytes).toBe(wire.byteLength);
+      expect(encode).not.toHaveBeenCalled();
+    } finally {
+      encode.mockRestore();
+      budget.dispose();
+    }
+  });
+
+  test("releases observed request copies after malformed JSON and empty-body fallback", async () => {
+    for (const text of ['{"input":', "  \n"]) {
+      const budget = createTranslatorBudget();
+      const request = new Request("http://localhost/v1/responses", { method: "POST", body: text });
+      try {
+        const pending = readBoundedJsonRequestBody(request, 1024, budget, { emptyBodyFallback: null });
+        if (text.trim() === "") expect(await pending).toBeNull();
+        else await expect(pending).rejects.toBeInstanceOf(SyntaxError);
+        expect(budget.snapshot().currentBytes).toBe(0);
+      } finally {
+        budget.dispose();
+      }
+    }
+  });
+
   test("reports a compressed declaration without reading or echoing request metadata", async () => {
     const { body, stats } = trackedBodyStream([Bun.gzipSync(PAYLOAD_BYTES)]);
     const req = new Request("http://localhost/v1/responses/compact?private-query", {
@@ -550,5 +625,117 @@ describe("readJsonRequestBody", () => {
       body: Bun.zstdCompressSync(new TextEncoder().encode("{\"model\":")),
     });
     await expect(readJsonRequestBody(req)).rejects.toBeInstanceOf(SyntaxError);
+  });
+});
+
+describe("large JSON wire buffers", () => {
+  const threshold = 2 * 1024 * 1024;
+  const text = "a".repeat(threshold + 73);
+  const bytes = new TextEncoder().encode(JSON.stringify({ text }));
+  function request(length: number) {
+    let offset = 0;
+    return new Request("http://localhost/v1/responses", {
+      method: "POST",
+      headers: { "content-length": String(length) },
+      body: new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (offset >= bytes.length) return controller.close();
+          controller.enqueue(bytes.subarray(offset, offset + 65537));
+          offset += 65537;
+        },
+      }),
+    });
+  }
+
+  test("reads exactly the delivered bytes even when growth crosses the declaration", async () => {
+    for (const length of [threshold, bytes.length, bytes.length + 4096]) {
+      expect(await readBoundedJsonRequestBody(request(length), 3 * threshold)).toEqual({ text });
+    }
+    await expect(readBoundedJsonRequestBody(request(threshold), threshold))
+      .rejects.toBeInstanceOf(DecompressedBodyTooLargeError);
+  });
+});
+
+describe("serializedJsonByteLength", () => {
+  test("counts long strings without losing escape or surrogate semantics", () => {
+    const prefix = "A".repeat(2 * 1024 * 1024);
+    for (const suffix of ["", "é漢字😀", "\ud800", "\udc00", "\u0000\n", '"', "\\"]) {
+      const value = [prefix + suffix];
+      expect(serializedJsonByteLength(value)).toBe(Buffer.byteLength(JSON.stringify(value), "utf8"));
+    }
+  });
+
+  test("matches the UTF-8 length of JSON.stringify for parsed JSON", () => {
+    const sources = [
+      "null", "true", "false", "0", "-0", "1e20", "1e400", "-1e400", "0.1", "1.5e-7", "123456789012345678901234567890",
+      "\"\"", "\"plain\"", "\"\\ud800\"", "\"\\udc00x\\ud83d\\ude00\"", "\"\\u0000\\u001f\\u007f\"", "\"é漢字\\\"\\\\\\n\"",
+      "[]", "{}", "[[]]", "[{}]", "{\"a\":{}}", "[[],[[]],{}]", "[1,\"x\",null,true,[2,3],{\"k\":[]}]",
+      "{\"__proto__\":{\"x\":1},\"constructor\":[1]}", "{\"a\":1,\"a\":2}", "{\"2\":1,\"1\":2,\"b\":3,\"a\":4}",
+      "{\"\\ud800\":\"\\udfff\",\"é\":\"漢\"}", JSON.stringify({ input: [{ role: "user", content: "x".repeat(1000) }] }),
+    ];
+    for (const source of sources) {
+      const parsed: unknown = JSON.parse(source);
+      expect([source, serializedJsonByteLength(parsed)]).toEqual([source, Buffer.byteLength(JSON.stringify(parsed), "utf8")]);
+    }
+  });
+
+  test("measures nesting deeper than a recursive serializer can walk", () => {
+    const depth = 500_000;
+    const parsed: unknown = JSON.parse("[".repeat(depth) + "]".repeat(depth));
+    expect(() => JSON.stringify(parsed)).toThrow(RangeError);
+    expect(serializedJsonByteLength(parsed)).toBe(2 * depth);
+  });
+
+  test("measures wide and mixed containers exactly", () => {
+    const wide = JSON.parse("[" + Array(1_000_000).fill("0").join(",") + "]");
+    expect(serializedJsonByteLength(wide)).toBe(Buffer.byteLength(JSON.stringify(wide), "utf8"));
+    const mixed = JSON.parse(JSON.stringify({ a: Array.from({ length: 50_000 }, (_, i) => ({ [`k${i}`]: [i, "é", null] })) }));
+    expect(serializedJsonByteLength(mixed)).toBe(Buffer.byteLength(JSON.stringify(mixed), "utf8"));
+  });
+});
+
+describe("a parsed body bound to its own request (#8600)", () => {
+  test("goes only with that request, once; a request built from it, as a policy fallback or a compaction recovery builds one, reads its own body", async () => {
+    const original = new Request("http://127.0.0.1/v1/responses", { method: "POST", headers: { "content-type": "application/json" } });
+    const parsed = { model: "a/m", input: "hi" };
+    attachParsedRequestBody(original, parsed);
+    // How policy-fallback.ts and compaction-recovery.ts build their next request: a new Request from the old one's URL and headers.
+    const headers = new Headers(original.headers);
+    const child = new Request(original.url, { method: "POST", headers, body: JSON.stringify({ ...parsed, model: "b/m" }), signal: original.signal });
+    expect(takeParsedRequestBody(child)).toBeUndefined();
+    expect(await child.json()).toEqual({ model: "b/m", input: "hi" });
+    expect(takeParsedRequestBody(original)).toEqual({ body: parsed });
+    expect(takeParsedRequestBody(original)).toBeUndefined();
+  });
+});
+
+describe("readBoundedJsonRequestBody wire copy release", () => {
+  // The measurement runs in a fresh process: see the fixture for why a shared process cannot hold it.
+  test("releases compressed wire bytes before JSON.parse while preserving facts and budget accounting", () => {
+    const run = Bun.spawnSync({ cmd: [process.execPath, fixturePath("request-decompress-wire-release.ts")], stdout: "pipe", stderr: "pipe" });
+    expect(run.stderr.toString()).toBe("");
+    expect(run.exitCode).toBe(0);
+    const result = JSON.parse(run.stdout.toString().trim()) as {
+      parsed: unknown; expected: unknown; compressedBytes: number; decodedBytes: number; weakRawSeen: boolean;
+      rawAliveDuringDecode: boolean | null; rawAliveDuringParse: boolean | null; facts: unknown;
+      budget: { currentBytes: number; highWaterBytes: number }; inboundReservedBytes: number;
+    };
+    expect(result.compressedBytes).toBeGreaterThan(0);
+    expect(result.compressedBytes).toBeLessThan(64 * 1024);
+    expect(result.parsed).toEqual(result.expected);
+    expect(result.weakRawSeen).toBe(true);
+    expect(result.rawAliveDuringDecode).toBe(false);
+    expect(result.rawAliveDuringParse).toBe(false);
+    expect(result.facts).toEqual({
+      wireBytes: result.compressedBytes,
+      encoding: "zstd",
+      decodedBytes: result.decodedBytes,
+      receiveMs: expect.any(Number),
+    });
+    expect(result.budget).toMatchObject({
+      currentBytes: result.decodedBytes,
+      highWaterBytes: result.compressedBytes + result.decodedBytes * 3,
+    });
+    expect(result.inboundReservedBytes).toBe(Math.max(result.compressedBytes, result.decodedBytes));
   });
 });

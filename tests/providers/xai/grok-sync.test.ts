@@ -25,6 +25,52 @@ function tempGrokHome(): { root: string; grokHome: string } {
 }
 
 describe("syncGrokConfig", () => {
+  test("declined caller admission performs no catalog work or file writes", async () => {
+    let fetchCalls = 0, injectCalls = 0;
+    const result = await syncGrokConfig(10190, baseConfig, { admit: () => false }, {
+      fetchAllModels: async () => { fetchCalls++; return []; },
+      injectGrokConfig: () => { injectCalls++; return { ok: true, changed: true, message: "unexpected" }; },
+    });
+    expect(result).toMatchObject({ ok: true, changed: false });
+    expect(fetchCalls).toBe(0);
+    expect(injectCalls).toBe(0);
+  });
+
+  for (const change of ["disabled", "stopping", "unchanged"] as const) {
+    test(`rechecks caller admission after a delayed catalog: ${change}`, async () => {
+      const { root, grokHome } = tempGrokHome();
+      const original = "# user Grok config\n";
+      writeFileSync(join(grokHome, "config.toml"), original);
+      let finishCatalog!: (models: CatalogModel[]) => void;
+      const catalog = new Promise<CatalogModel[]>(resolve => { finishCatalog = resolve; });
+      let enabled = true, running = true, injectCalls = 0;
+      const options = { grokHome, admit: () => enabled && running };
+      try {
+        const pending = syncGrokConfig(10190, baseConfig, options, {
+          fetchAllModels: () => catalog,
+          injectGrokConfig: (...args) => { injectCalls++; return injectGrokConfig(...args); },
+        });
+        if (change === "disabled") enabled = false;
+        if (change === "stopping") running = false;
+        finishCatalog([]);
+        const result = await pending;
+        if (change === "unchanged") {
+          expect(result).toMatchObject({ ok: true, changed: true });
+          expect(injectCalls).toBe(1);
+          expect(readFileSync(join(grokHome, "config.toml"), "utf8")).toContain("opencodex managed block");
+        } else {
+          expect(result).toMatchObject({ ok: true, changed: false });
+          expect(injectCalls).toBe(0);
+          expect(readFileSync(join(grokHome, "config.toml"), "utf8")).toBe(original);
+          expect(existsSync(join(grokHome, "config.toml.bak-opencodex"))).toBe(false);
+        }
+      } finally {
+        finishCatalog([]);
+        removeTreeWithRetry(root);
+      }
+    });
+  }
+
   test("injects natives plus routed models with catalog context windows", async () => {
     const { root, grokHome } = tempGrokHome();
     try {
@@ -182,9 +228,6 @@ describe("syncGrokConfig", () => {
     expect(catalogModelIds?.has(hiddenNative)).toBe(true);
   });
 
-  // Native slugs used to be injected as a bare { id }, so no `context_window` line was written
-  // and Grok fell back to its own 200k default — understating gpt-5.6-sol, which is 372k. The
-  // window comes from the same accessor the dashboard uses, so the two surfaces agree.
   test("native slugs carry their real context window, not Grok's 200k default", async () => {
     seedCodexModelEntitlementsForTests("main", ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]);
     const { root, grokHome } = tempGrokHome();
@@ -260,6 +303,7 @@ describe("syncGrokConfig", () => {
       const result = await syncGrokConfig(10100, config, {
         grokHome,
         hostname: "100.64.0.10",
+        probeHostname: "::1",
       }, {
         fetchAllModels: async () => [],
         injectGrokConfig,
@@ -268,6 +312,35 @@ describe("syncGrokConfig", () => {
       expect(result).toMatchObject({ ok: true, changed: true });
       const content = readFileSync(join(grokHome, "config.toml"), "utf8");
       expect(content).toContain('base_url = "http://127.0.0.1:10102/v1"');
+      expect(content).not.toContain("100.64.0.10");
+    } finally {
+      removeTreeWithRetry(root);
+    }
+  });
+
+  test("the companion form writes the PUBLIC port on loopback, matching the one-port hub (#4236)", async () => {
+    const { root, grokHome } = tempGrokHome();
+    try {
+      const config = {
+        ...baseConfig,
+        runtimeRole: "hub",
+        hostname: "100.64.0.10",
+        // No port: the listener shares the proxy port on 127.0.0.1, so the fence grok writes is
+        // the same origin `ocx claude` and Claude Desktop hardcode.
+        unauthenticatedLoopbackListener: { enabled: true },
+      } as OcxConfig;
+      const result = await syncGrokConfig(10100, config, {
+        grokHome,
+        hostname: "100.64.0.10",
+        probeHostname: "::1",
+      }, {
+        fetchAllModels: async () => [],
+        injectGrokConfig,
+      });
+
+      expect(result).toMatchObject({ ok: true, changed: true });
+      const content = readFileSync(join(grokHome, "config.toml"), "utf8");
+      expect(content).toContain('base_url = "http://127.0.0.1:10100/v1"');
       expect(content).not.toContain("100.64.0.10");
     } finally {
       removeTreeWithRetry(root);

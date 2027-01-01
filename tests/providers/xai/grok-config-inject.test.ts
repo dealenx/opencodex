@@ -52,6 +52,24 @@ describe("Grok config injection", () => {
     expect(readFileSync(configPath, "utf8")).toBe(userContent);
   });
 
+  test("leaves a config that is not UTF-8 alone, byte for byte", () => {
+    const configPath = join(grokHome, "config.toml");
+    injectGrokConfig(10100, [{ id: "first" }], { grokHome });
+    // "한글" as Windows saves it in the Korean code page, next to the block OpenCodex manages.
+    const bytes = Buffer.concat([Buffer.from("# "), Buffer.from([0xc7, 0xd1, 0xb1, 0xdb]), Buffer.from("\n"), readFileSync(configPath)]);
+    writeFileSync(configPath, bytes);
+
+    const refused = { ok: false, changed: false, message: expect.stringContaining("config.toml is not UTF-8 text") };
+    expect(injectGrokConfig(10101, [{ id: "second" }], { grokHome })).toMatchObject(refused);
+    expect(stripGrokConfig({ grokHome })).toMatchObject(refused);
+    // A bind that needs a token would have removed the block, so it says that the block is still there.
+    expect(injectGrokConfig(10101, [{ id: "second" }], { grokHome, hostname: "0.0.0.0" })).toMatchObject({
+      ok: true, changed: false, skippedReason: "non-loopback", message: expect.stringContaining("may remain. Could not strip"),
+    });
+    expect(readFileSync(configPath).equals(bytes)).toBe(true);
+    expect(existsSync(join(grokHome, "config.toml.bak-opencodex"))).toBe(false);
+  });
+
   test("replaces the managed region idempotently", () => {
     const configPath = join(grokHome, "config.toml");
     injectGrokConfig(10100, [{ id: "old-model" }], { grokHome });
@@ -62,6 +80,28 @@ describe("Grok config injection", () => {
     expect(content).not.toContain("old-model");
     expect(content).toContain("[model.ocx-new-model]");
     expect(content).toContain("[model.ocx-newer-model]");
+  });
+
+  test("treats managed markers in model metadata as TOML data", () => {
+    const configPath = join(grokHome, "config.toml");
+    const userContent = 'theme = "dark"\n';
+    writeFileSync(configPath, userContent, "utf8");
+    const hostileId = `provider/${BEGIN_MARKER} ${END_MARKER} stale-tail`;
+
+    injectGrokConfig(10100, [{ id: hostileId }], { grokHome });
+    const injected = readFileSync(configPath, "utf8");
+    expect(() => Bun.TOML.parse(injected)).not.toThrow();
+
+    const stripped = stripGrokConfig({ grokHome });
+    expect(stripped).toMatchObject({ ok: true, changed: true });
+    expect(readFileSync(configPath, "utf8")).toBe(userContent);
+
+    injectGrokConfig(10100, [{ id: hostileId }], { grokHome });
+    injectGrokConfig(10100, [{ id: "replacement" }], { grokHome });
+    const replaced = readFileSync(configPath, "utf8");
+    expect(replaced).not.toContain("stale-tail");
+    expect(replaced).toContain('model = "replacement"');
+    expect(() => Bun.TOML.parse(replaced)).not.toThrow();
   });
 
   test("emits a shared model_providers block and per-model references (grok 0.2.109+)", () => {
@@ -115,7 +155,6 @@ describe("Grok config injection", () => {
     expect(content).toContain("[model.ocx-quoted-2]");
     expect(content).toContain("[model.ocx-spaced-2]");
     expect(content).toContain("[model.ocx-single-2]");
-    // Exactly one bare-form [model.ocx-quoted] must NOT exist (only the user's quoted header).
     expect(content).not.toContain("[model.ocx-quoted]");
     // The whole file must stay valid TOML (no duplicate table definitions).
     expect(() => Bun.TOML.parse(content)).not.toThrow();
@@ -194,7 +233,6 @@ describe("Grok config injection", () => {
       ["mixed quoting with whitespace", `[ "model" . 'ocx-mine' ]`],
       ["bare (baseline)", "[model.ocx-mine]"],
       ["array of tables", "[[model.ocx-mine]]"],
-      ["sub-table", "[model.ocx-mine.extra]"],
       ["trailing comment", '[model."ocx-mine"] # mine'],
     ];
 
@@ -208,8 +246,126 @@ describe("Grok config injection", () => {
         const generated = written.slice(written.indexOf(BEGIN_MARKER));
         expect(generated).toContain("[model.ocx-mine-2]");
         expect(generated).not.toContain("[model.ocx-mine]\n");
+        expect(() => Bun.TOML.parse(written)).not.toThrow();
       });
     }
+
+    test("uses an unsuffixed alias when only a deeper user table exists", () => {
+      const userContent = "[model.ocx-mine.extra]\nx = 1\n";
+      writeFileSync(configPath(), userContent, "utf8");
+
+      const result = injectGrokConfig(10100, [{ id: "mine" }], { grokHome });
+
+      const written = readFileSync(configPath(), "utf8");
+      expect(result).toMatchObject({ ok: true, changed: true });
+      expect(written.startsWith(userContent)).toBe(true);
+      expect(written.slice(written.indexOf(BEGIN_MARKER))).toContain("[model.ocx-mine]\n");
+      expect(() => Bun.TOML.parse(written)).not.toThrow();
+    });
+
+    test("repeated injection and strip restore a deeper user table exactly", () => {
+      const userContent = "[model.ocx-mine.extra]\nx = 1\n";
+      writeFileSync(configPath(), userContent, "utf8");
+
+      const first = injectGrokConfig(10100, [{ id: "mine" }], { grokHome });
+      const firstContent = readFileSync(configPath(), "utf8");
+      expect(first).toMatchObject({ ok: true, changed: true });
+      expect(() => Bun.TOML.parse(firstContent)).not.toThrow();
+
+      const second = injectGrokConfig(10100, [{ id: "mine" }], { grokHome });
+      const secondContent = readFileSync(configPath(), "utf8");
+      expect(second.ok).toBe(true);
+      expect(secondContent).toBe(firstContent);
+      expect(() => Bun.TOML.parse(secondContent)).not.toThrow();
+
+      const stripped = stripGrokConfig({ grokHome });
+      const restored = readFileSync(configPath(), "utf8");
+      expect(stripped).toMatchObject({ ok: true, changed: true });
+      expect(restored).toBe(userContent);
+      expect(() => Bun.TOML.parse(restored)).not.toThrow();
+    });
+
+    test("suffixes when a dotted key defines the parent of a deeper user table", () => {
+      const userContent = '[model]\n"ocx-mine".selected = true\n[model.ocx-mine.extra]\nx = 1\n';
+      writeFileSync(configPath(), userContent, "utf8");
+      expect(() => Bun.TOML.parse(userContent)).not.toThrow();
+
+      const result = injectGrokConfig(10100, [{ id: "mine" }], { grokHome });
+
+      const written = readFileSync(configPath(), "utf8");
+      expect(result).toMatchObject({ ok: true, changed: true });
+      expect(written.slice(written.indexOf(BEGIN_MARKER))).toContain("[model.ocx-mine-2]\n");
+      expect(() => Bun.TOML.parse(written)).not.toThrow();
+    });
+
+    test("validates the final config after rewriting references to a suffixed alias", () => {
+      writeFileSync(configPath(), '[models]\ndefault = "ocx-mine"\n', "utf8");
+      injectGrokConfig(10100, [{ id: "mine" }], { grokHome });
+      const withUserCollision = readFileSync(configPath(), "utf8").replace(
+        BEGIN_MARKER,
+        '[model]\n"ocx-mine".selected = true\n[model.ocx-mine.extra]\nx = 1\n\n' + BEGIN_MARKER,
+      );
+      writeFileSync(configPath(), withUserCollision, "utf8");
+
+      const result = injectGrokConfig(10100, [{ id: "mine" }], { grokHome });
+
+      const written = readFileSync(configPath(), "utf8");
+      expect(result).toMatchObject({ ok: true, changed: true });
+      expect(written.slice(written.indexOf(BEGIN_MARKER))).toContain("[model.ocx-mine-2]\n");
+      expect((Bun.TOML.parse(written) as { models: { default: string } }).models.default).toBe("ocx-mine-2");
+    });
+
+    test("retries nested alias reservation when reference rewriting cannot parse the first candidate", () => {
+      writeFileSync(configPath(), '[models]\ndefault = "ocx-mine"\n', "utf8");
+      injectGrokConfig(10100, [{ id: "mine" }], { grokHome });
+      const withNestedUser = readFileSync(configPath(), "utf8").replace(
+        BEGIN_MARKER,
+        '[model.ocx-mine.model]\nx = 1\n\n' + BEGIN_MARKER,
+      );
+      writeFileSync(configPath(), withNestedUser, "utf8");
+      const result = injectGrokConfig(10100, [{ id: "mine" }], { grokHome });
+      const written = readFileSync(configPath(), "utf8");
+      expect(result).toMatchObject({ ok: true, changed: true });
+      expect(written).toContain("[model.ocx-mine-2]");
+      expect((Bun.TOML.parse(written) as { models: { default: string } }).models.default).toBe("ocx-mine-2");
+    });
+
+    test("suffixes when a user child table occupies a generated scalar field", () => {
+      const userContent = "[model.ocx-mine.model]\nx = 1\n";
+      writeFileSync(configPath(), userContent, "utf8");
+
+      const result = injectGrokConfig(10100, [{ id: "mine" }], { grokHome });
+
+      const written = readFileSync(configPath(), "utf8");
+      expect(result).toMatchObject({ ok: true, changed: true });
+      expect(written.slice(written.indexOf(BEGIN_MARKER))).toContain("[model.ocx-mine-2]\n");
+      expect(() => Bun.TOML.parse(written)).not.toThrow();
+    });
+
+    test("keeps conservative nested-table reservation for malformed user TOML", () => {
+      const userContent = "broken = ???\n[model.ocx-mine.extra]\nx = 1\n";
+      writeFileSync(configPath(), userContent, "utf8");
+      expect(() => Bun.TOML.parse(userContent)).toThrow();
+
+      const result = injectGrokConfig(10100, [{ id: "mine" }], { grokHome });
+
+      const written = readFileSync(configPath(), "utf8");
+      expect(result).toMatchObject({ ok: true, changed: true });
+      expect(written.slice(written.indexOf(BEGIN_MARKER))).toContain("[model.ocx-mine-2]\n");
+    });
+
+    test("refuses a valid user file when neither alias choice parses", () => {
+      const userContent = "[model_providers.opencodex]\nx = 1\n";
+      writeFileSync(configPath(), userContent, "utf8");
+      expect(() => Bun.TOML.parse(userContent)).not.toThrow();
+
+      const result = injectGrokConfig(10100, [{ id: "mine" }], { grokHome });
+
+      expect(result).toMatchObject({ ok: false, changed: false });
+      expect(result.message).toContain("neither alias choice produced valid TOML");
+      expect(readFileSync(configPath(), "utf8")).toBe(userContent);
+      expect(existsSync(`${configPath()}.bak-opencodex`)).toBe(false);
+    });
 
     test("does not reserve aliases from unrelated tables", () => {
       // [models.*] and [model_providers.*] are different tables entirely — reserving from them

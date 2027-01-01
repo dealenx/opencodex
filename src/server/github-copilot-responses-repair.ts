@@ -1,19 +1,11 @@
-/**
- * Client-facing repair for GitHub Copilot's `vscode-chat` Responses stream.
- *
- * Copilot can rotate opaque response/item ids between lifecycle events, expose
- * provider-private reasoning ciphertext, and attach per-delta obfuscation
- * padding while the authoritative complete tool input arrives on `.done`.
- * Stock Responses clients cannot reconcile that dialect. This stateful block
- * rewrite emits one coherent Responses SSE stream while the inspection branch
- * keeps the raw upstream snapshot for provider replay.
- */
 import {
   TranslatorBudgetExceededError,
   type TranslatorBudget,
 } from "../lib/translator-budget";
 import {
   replaceSseDataPayload,
+  splitSseBlock,
+  sseLineEnding as blockNewline,
   sseDataPayload,
   type SseBlockRewrite,
 } from "./sse-payload-rewrite";
@@ -46,14 +38,9 @@ function byteLength(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
 
-function blockNewline(block: string): "\r\n" | "\n" {
-  return block.includes("\r\n") ? "\r\n" : "\n";
-}
-
 /** Keep a named SSE block's `event:` field aligned with its JSON `type`. */
 function withEventName(block: string, eventName: string): string {
-  const newline = blockNewline(block);
-  const lines = block.split(/\r?\n/);
+  const { newline, lines } = splitSseBlock(block);
   let replaced = false;
   const rewritten = lines.flatMap((line) => {
     if (!line.startsWith("event:")) return [line];
@@ -177,10 +164,6 @@ export function createGithubCopilotResponsesBlockRewrite(
       return existing;
     }
     if (itemTrackingTainted || items.size >= MAX_TRACKED_ITEMS) {
-      // Keep relaying client-visible events after the count cap, but stop
-      // retaining new output-index mappings. The current event still receives
-      // the provider id, while earlier retained mappings remain available for
-      // stable ids. Byte-budget failures stay hard failures.
       itemTrackingTainted = true;
       return { id: candidateId, type: itemType, encryptedReasoning };
     }

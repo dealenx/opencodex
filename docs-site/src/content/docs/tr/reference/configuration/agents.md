@@ -11,8 +11,9 @@ kontrol eder.
 
 | Alan | Tip | Varsayılan | Anlamı |
 | --- | --- | --- | --- |
-| `multiAgentMode?` | `"v1" \| "default" \| "v2"` | `"default"` | `v1` her katalog modelini v1 olarak damgalar; `v2` her modeli v2 olarak damgalar. `default` yukarı akış sabitlemelerini geri yükler (Sol/Terra v2, Luna v1) ve aksi takdirde yerel `multi_agent_v2` bayrağını takip eder. Yeni oturumlara uygulanır. |
-| `subagentModels?` | `string[]` | `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5` | Alt ajan seçicisinde ilk olarak öne çıkan en fazla beş yalın yerel, hesap nitelikli `<secici>/<yerel-openai-modeli>` veya yönlendirilen `saglayici/model` kimliği. Kontrol paneli yalnızca yalın yerel ve yönlendirilen kimlikleri sunar ve kaydederken tam hesap nitelikli seçimleri atlar; tam seçimler için `ocx agent subagents set` kullanın veya yapılandırmayı düzenleyin. [Tek seferlik Astra yükseltmesinden](/reference/configuration/agents/#astra-roster-upgrade) sonra açık bir boş liste korunur. |
+| `multiAgentMode?` | `"v1" \| "default" \| "v2" \| "v2-plaintext"` | `"default"` | `v1` ve `v2`, `multiAgentModeByModel` içinde ayrı ayarı olmayan modeller için varsayılan modu belirler. `default` yukarı akış sabitlemelerini geri yükler (Sol/Terra v2, Luna v1) ve aksi takdirde yerel `multi_agent_v2` bayrağını takip eder. Katalog sabitlemeleri yeni oturumlara uygulanır. `v2-plaintext` genel zorlamayı kapalı tutarak V2 seçer ve uygun görevleri düz metin iletir; derleme mevcut V2 oturumlarının sonraki uygun isteklerini de etkiler. Giriş için `--acknowledge-plaintext-agent-messages` gerekir. |
+| `multiAgentModeByModel?` | `Record<string, "v1" \| "v2" \| "v2-plaintext">` | `{}` | Katalog kimliğine göre seçilen mod, genel ve karma ayarlardan önce gelir. `ocx v2 model-mode` komutunu kullanın. `v1` için genel V2 zorlaması kapalı olmalıdır. `v2-plaintext` seçerken `--acknowledge-plaintext-agent-messages` gerekir. |
+| `subagentModels?` | `string[]` | `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6-luna` | Alt ajan seçicisinde öne çıkan en fazla 16 yalın yerel, hesap nitelikli `<selector>/<native-openai-model>` veya yönlendirilen `provider/model` kimliği. Kontrol paneli yeni seçimler için yalın yerel ve yönlendirilen kimlikleri sunar. Kaydederken, geçerli katalogda bulunmayanlar dahil, önceden yapılandırılmış tam hesap nitelikli kimlikleri korur. Yeni bir tam hesap nitelikli kimlik eklemek için `ocx agent subagents set` kullanın veya yapılandırmayı düzenleyin. [Tek seferlik Astra yükseltmesinden](/reference/configuration/agents/#astra-roster-upgrade) sonra açıkça boş bırakılan liste korunur. |
 | `injectionModel?` | `string` | — | Proxy kaynaklı v2 yetkilendirme rehberliğinde kullanılan tercih edilen yerel veya yönlendirilen alt ajan modeli. |
 | `injectionEffort?` | `string` | — | Yalnızca `injectionModel` ile anlamlı olan tercih edilen çaba (`low` ile `ultra` arası). |
 | `injectionPrompt?` | `string` | — | Yerleşik v2 rehberlik gövdesinin yerini alır. `{{model}}`, `{{effort}}`, `{{roster}}` ve `{{fallback}}` destekler. Yapılandırılmış bir `injectionModel`, özel istemi oluşturmak için yeterlidir. |
@@ -23,11 +24,11 @@ kontrol eder.
 | `subagentModelFallbackPollMs?` | `number` | `60000` | Kullanılabilirlik probu önbellek aralığı. 1000 ms'nin altındaki değerler varsayılana geri döner. |
 | `effortCap?` | `string` | — | Uygun v2 ana turları ve işaretlenmiş çocuk turları için kesin tavan. `low` ile `ultra` arasını kabul eder. |
 | `subagentEffortCap?` | `string` | — | Yalnızca oluşturulan çocuk turları için ek tavan. Her iki sınır da geçerli olduğunda daha düşük olan kazanır. |
-| `agentTaskRecovery?` | `object` | — | Yönlendirilen sağlayıcılara gönderilen arka uçta şifrelenmiş v2 görevleri için deneysel isteğe bağlı kurtarma. `enabled: true` olmadıkça devre dışıdır; bkz. [Şifrelenmiş v2 görev kurtarma](#sifrelenmis-v2-gorev-kurtarma). |
+| `plaintextV2AgentMessages?` | `boolean` | — (ayarlanmamış) | Deneysel tercih. Açık `true` veya `multiAgentMode: "v2-plaintext"`, uygun yerel ChatGPT v2 ebeveynlerinin `spawn_agent`, `send_message` ve `followup_task` mesaj argümanlarını düz metin üretmesini ister. Bkz. [Düz metin v2 ajan mesajları](#düz-metin-v2-ajan-mesajları). |
+| `agentTaskRecovery?` | `object` | — | Yönlendirilen sağlayıcılara gönderilen arka uçta şifrelenmiş v2 görevleri için deneysel isteğe bağlı kurtarma. `enabled: true` olmadıkça devre dışıdır; bkz. [Şifrelenmiş v2 görev kurtarma](#şifrelenmiş-v2-görev-kurtarma). |
 
-Arayüzü kontrol paneli veya `ocx v2 status|on|off|mode <v1|default|v2>|threads
-<n>|mode-hint <metin|--clear>` ile yönetin. Mod değişiklikleri yeni oturumlara
-uygulanır. `maxConcurrentThreadsPerSession`, bir `config.json` anahtarı değil,
+Arayüzü kontrol paneli veya `ocx v2 status|on|off|mode <v1|default|v2|v2-plaintext>|keep-native-v1 <on|off>|threads
+<n>|mode-hint <text|--clear>` ile yönetin. Katalog sabitlemesi değişiklikleri yeni oturumlara uygulanır; düz metin derleyicisi mevcut ayarı, mevcut V2 oturumlarının sonraki uygun istekleri dahil uygun isteklerde izler. `maxConcurrentThreadsPerSession`, bir `config.json` anahtarı değil,
 bir `PUT /api/v2` alanıdır; `ocx v2 threads <n>`, v2 etkinleştirildikten sonra
 Codex'in `$CODEX_HOME/config.toml` dosyasındaki `[features.multi_agent_v2]`
 altına `max_concurrent_threads_per_session` yazar.
@@ -44,8 +45,9 @@ yürütme çabasını **değiştirmez**. Bir `null` değeri anahtarı kaldırır
 çabadan türetilen politika (ultra = proaktif, aksi takdirde açık) devam eder;
 boş veya yalnızca boşluk içeren değerler reddedilir çünkü mevcut bir boş
 geçersiz kılma ultra kaynaklı Proaktif mesajı bile bastırır. Alt Ajanlar kontrol
-panelinin Ultra modu **açık** anahtarı hem yerel özelliği hem de açık bir v2
-yüzeyini (`multiAgentMode: "v2"`, `ocx v2 mode v2` ile eşdeğer) gerektirir; tek
+panelinin Ultra modu **açık** anahtarı, yerel özellik etkinken açık v2
+yüzeyini (`multiAgentMode: "v2"`, `ocx v2 mode v2` ile eşdeğer) veya genel
+zorlamayı kapalı tutan `multiAgentMode: "v2-plaintext"` modunu gerektirir; tek
 başına `ocx v2 on` bu kontrol paneli geçidini karşılamaz.
 
 Yönetim API'si `GET`/`PUT /api/v2`, `/api/injection-model`, `/api/effort-caps`,
@@ -64,13 +66,14 @@ kaldırılır), bu da Codex'in bir Varsayılan mod oturumunu duraklatmasına ve
 akışta geliştirilme aşamasındadır ve yalnızca yeni oturumlara uygulanır; yüklü
 Codex derlemesi bayrağı henüz tanımadığında anahtar yüksek sesle başarısız olur.
 
+Codex CLI güncellemesi kurulumu kullanırken özellik komutu çalıştırılmadan önce `codex_cli_selection_busy` ve `retryable: true` ile HTTP 503 döner. Güncelleme bitince yeniden deneyin; yapılandırma yazma hataları 502 döndürmeye devam eder.
+
 ## Kadro ve rehberlik
 
-Geçerli v2 kadrosu, yapılandırılmış, seçicide görünen, önceliğe göre sıralanmış,
-v2 ile uyumlu ve enjekte edilen katalogda bulunan ilk beş modeldir. V2
-uygunluğu, açık bir `"v2"`, `null` veya bulunmayan yukarı akış sabitlemesini
-uygun olarak değerlendirir; gerçek bir `"v1"` sabitlemesi hariç tutulur. Hariç
-tutulan girdiler daha sonra uygun olabilmeleri için yapılandırmada kalır.
+Etkin v2 kadrosu, `"disabled"` olanlar çıkarıldıktan sonra seçicide görünen ve öncelik sırasına göre
+ilk 16'ya giren modellerden yapılandırdıklarınızı içerir. Yalnızca `"v2"` olan alt ajanlar görevi
+başkasına devredebilir. `"v1"`, `null` veya eksik alan, alt ajanın görevi kendi başına yapmasına
+izin verir. Dışarıda kalan girdiler yapılandırmada saklanır.
 
 Arayüz algılama araç şeklini kullanır. `send_input`, `resume_agent` veya
 `close_agent` içeren ad alanlı bir `spawn_agent` v1'dir. `send_message`,
@@ -132,18 +135,43 @@ kurtarır.
 ```json
 {
   "multiAgentMode": "v2",
-  "subagentModels": ["gpt-5.5", "anthropic/claude-sonnet-5"],
-  "injectionModel": "gpt-5.5",
+  "subagentModels": ["gpt-6.1-sol", "anthropic/claude-sonnet-5"],
+  "injectionModel": "gpt-6.1-sol",
   "injectionEffort": "high",
   "syncCodexSubagentDefaults": true,
-  "subagentModelFallback": ["gpt-5.4-mini"],
+  "subagentModelFallback": ["gpt-6-luna"],
   "subagentModelFallbackByModel": {
-    "gpt-5.5": ["gpt-5.4-mini"]
+    "gpt-6.1-sol": ["gpt-6-luna"]
   },
   "subagentModelFallbackPollMs": 60000,
   "subagentEffortCap": "high"
 }
 ```
+
+## Düz metin v2 ajan mesajları
+
+`plaintextV2AgentMessages` yeni yapılandırmada ayarlanmamıştır. Açık `true` veya
+ayrı seçilen `multiAgentMode: "v2-plaintext"` bu deneysel yolu etkinleştirir. Mod,
+genel zorlamayı kapatırken yeni oturumlar için V2 katalog sabitlemelerini ayarlar.
+Kontrol panelindeki onayla veya `ocx v2 mode v2-plaintext --live --acknowledge-plaintext-agent-messages`
+ile girin; `PUT /api/v2` üzerinden giriş için `plaintextAgentMessagesAcknowledged: true`
+gerekir. Mod bağımsız boole değerini değiştirmez; moddan çıkınca önceki davranışı korunur.
+
+Derleyici mevcut V2 oturumları dahil sonraki uygun isteklerde geçerli ayarı izler.
+Çağıran Responses protokolünü kullanmalı ve son hedef kurallı ChatGPT Codex iletimi
+olmalıdır: `adapter: "openai-responses"`, `authMode: "forward"` ve tam olarak
+`https://chatgpt.com/backend-api/codex`. Varsayılan koşul budur. Resmî OpenAI API üzerinde
+çalışan bir alt ajanın ürettiği **yeni** V2 mesajlarını denemek için proxy sürecinde
+`OPENCODEX_EXPERIMENTAL_API_V2_PLAINTEXT=1` değerini de ayarlayın; mevcut düz metin ayarı da gönderen
+model için etkin olmalıdır. Bu anahtar yalnızca `https://api.openai.com/v1/responses`
+adresine gönderen, anahtarla kimlik doğrulayan bir `openai-responses` bağdaştırıcısı ekler.
+Alt ajan yanıtları alıcı sağlayıcı tarafından okunabilir ve geçmişte tutulabilir. Özel ağ
+geçitleri, diğer sağlayıcılara rotalar ve Responses dışı çağıranlar hariç kalır; iki ayar da
+eski mesajları çözmez.
+Mevcut şifreli metin çözülmez, kayıtlı geçmiş yeniden yazılmaz ve devre dışı bırakma
+geçmişte, sağlayıcı isteklerinde veya yerel yanıt/hata ayıklama durumunda tutulmuş
+kopyaları silmez. [Alt ajan yüzeyleri](/tr/guides/sub-agent-surface/) ve
+[v1 varsayılanı](/tr/guides/subagent-v1-default/) kapsamı ve riskleri açıklar.
 
 ## Şifrelenmiş v2 görev kurtarma
 
@@ -259,5 +287,14 @@ hiçbir basamak uymuyorsa opencodex çabayı kaldırır ve sağlayıcı varsayı
 uygulanmasına izin verir. `max` ve `ultra` kabul edilirken kontrol paneli `low`
 ile `xhigh` arasını sunar.
 
+Yapılandırılmış sınırlar, model effort sabitlemesi olmayan uygun yerel Chat Completions turlarına da uygulanır. Sağlayıcının iletim değerine eşleme yalnızca sabitleme uygulandığında veya sınır değeri değiştirdiğinde yapılır; aksi hâlde yerel çağıran değeri özgün yazımını korur.
+
 v1, varsayılan ve v2 davranışının yeni başlayanlara yönelik açıklaması için [Alt
 ajan yüzeyleri](/tr/guides/sub-agent-surface/) sayfasına bakın.
+
+## V1 eşitlemesi sırasında CLI güncellemeleri
+
+`multiAgentMode: "v1"` eşitlemesinin Codex'in genel v2 geçersiz kılmasını kapatması
+gerekiyorsa, devam eden bir Codex CLI güncellemesi eşitlemeyi geçici olarak reddedebilir.
+Güncelleme bittikten sonra yeniden deneyin. Zaten v1 kullanan bir Codex dizini, yerel
+özellik komutu gerekmediği için güncelleme sırasında da eşitlenebilir.

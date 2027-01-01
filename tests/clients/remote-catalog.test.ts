@@ -250,6 +250,55 @@ describe("remote Desktop snapshot consumer", () => {
 });
 
 describe("remote catalog adversarial consumer", () => {
+  test("enforces a total deadline even while catalog bytes keep arriving", async () => {
+    let timer: ReturnType<typeof setInterval> | undefined;
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"models":['));
+        timer = setInterval(() => controller.enqueue(new Uint8Array([0x20])), 5);
+      },
+      cancel() {
+        cancelled = true;
+        clearInterval(timer);
+      },
+    });
+
+    const startedAt = performance.now();
+    await expect(downloadClientCatalog("https://hub.example.test", "ocx_data_test", {
+      timeoutMs: 20,
+      fetchImpl: async () => new Response(body, { headers: JSON_HEADERS }),
+    })).rejects.toMatchObject({ code: "unreachable" });
+    expect(performance.now() - startedAt).toBeLessThan(1_500);
+    expect(cancelled).toBe(true);
+  });
+
+  test("cancels an HTTP error body before rejecting", async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array([0x20])); },
+      // A cancel that never settles must not hold the error path: the download
+      // still has to reject with the HTTP status error inside the bound below.
+      cancel() { cancelled = true; return new Promise<void>(() => {}); },
+    });
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bounded = Promise.race([
+      downloadClientCatalog("https://hub.example.test", "ocx_data_test", {
+        fetchImpl: async () => new Response(body, { status: 500 }),
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("catalog download outlived a never-resolving body cancel")), 1_000);
+      }),
+    ]);
+    try {
+      await expect(bounded).rejects.toMatchObject({ code: "catalog_http_500" });
+    } finally {
+      clearTimeout(timer);
+    }
+    expect(cancelled).toBe(true);
+  });
+
   test("allows a catalog download to exceed five seconds while bytes keep arriving", async () => {
     const chunks = ['{"models":[', '{"slug":"provider/model"}', ']}'];
     const server = Bun.serve({
@@ -305,9 +354,6 @@ describe("remote catalog adversarial consumer", () => {
     const result = await downloadClientCatalog("https://hub.example.test", "ocx_data_test", {
       fetchImpl: async () => response(body, { ...JSON_HEADERS, "X-OpenCodex-Key-Id": "client-key-1" }),
     });
-    // No etag in the result: /v1/catalog emits no validator (Phase 1, D2), and the fixture's
-    // ETag header is deliberately left in place to prove the client ignores one even when a
-    // hub sends it.
     expect(result).toEqual({ kind: "fresh", body, keyId: "client-key-1" });
   });
 
@@ -376,11 +422,6 @@ describe("remote catalog adversarial consumer", () => {
   });
 
   test("any 304 is a protocol error and non-JSON content is refused", async () => {
-    // The client sends no conditional request — /v1/catalog emits no validator (Phase 1,
-    // D2) — so a 304 can only come from a hub that is misconfigured or being impersonated.
-    // Earlier revisions of this phase distinguished "304 with no last-known-good" from
-    // "304 whose ETag disagrees with the one we sent"; neither situation is reachable now,
-    // and the single refusal below is strictly wider than both.
     await expect(downloadClientCatalog("https://hub.example.test", "ocx_data_test", {
       fetchImpl: async () => new Response(null, { status: 304 }),
     })).rejects.toMatchObject({ code: "catalog_unexpected_304" });

@@ -1,6 +1,8 @@
 import { describe, expect, test, beforeEach, afterEach, spyOn } from "bun:test";
+import { bindStoredCodexPoolRoutingForTests } from "../helpers/codex-pool-routing";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import * as fs from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
@@ -13,6 +15,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
  * 49 errors in run 33590540220 were before/after hooks failing on the same path.
  */
 let TEST_DIR = "";
+const previousHome = process.env.OPENCODEX_HOME;
 let ACCOUNTS_PATH = "";
 
 const ICACLS_OK = { success: true, exitCode: 0, timedOut: false, stdout: "" };
@@ -25,13 +28,15 @@ function installScratchHome(): void {
   TEST_DIR = mkdtempSync(join(tmpdir(), "ocx-codex-accounts-"));
   ACCOUNTS_PATH = join(TEST_DIR, "codex-accounts.json");
   process.env.OPENCODEX_HOME = TEST_DIR;
+  bindStoredCodexPoolRoutingForTests();
 }
 
 async function removeScratchHome(): Promise<void> {
   await flushConfigDirHardeningForTests();
   setIcaclsRunnerForTests(null);
   setAsyncIcaclsRunnerForTests(null);
-  delete process.env.OPENCODEX_HOME;
+  if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+  else process.env.OPENCODEX_HOME = previousHome;
   if (TEST_DIR) removeTreeWithRetry(TEST_DIR);
   TEST_DIR = "";
 }
@@ -80,6 +85,142 @@ describe("codex-account-store CRUD", () => {
     expect(store.readCodexAccountRecord("pending")?.lastCodexValidationStatus).toBe("ok");
   });
 
+  test("quota history identity survives refresh but explicit publication retires the writer", async () => {
+    const store = await import("../../src/codex/account-store");
+    const credential = { accessToken: "history-access", refreshToken: "history-refresh", expiresAt: Date.now() + 3600_000, chatgptAccountId: "history-account" };
+    const generation = store.saveCodexAccountCredential("history", credential);
+    const writer = store.capturePoolQuotaWriter("history", { ...credential, generation })!;
+    expect(writer.historyIdentity).toMatch(/^[a-f0-9-]{36}$/);
+    expect(store.isPoolQuotaWriterLive(writer)).toBe(true);
+    const refreshed = { ...credential, accessToken: "history-refreshed-access", refreshToken: "history-refreshed-grant" };
+    expect(store.saveCodexAccountCredentialIfGeneration("history", generation, refreshed)).toBe(true);
+    expect(store.poolQuotaHistoryIdentity("history")).toBe(writer.historyIdentity);
+    expect(store.isPoolQuotaWriterLive(writer)).toBe(false);
+    const refreshedWriter = store.capturePoolQuotaWriter("history", { ...refreshed, generation: generation + 1 })!;
+    expect(refreshedWriter.historyIdentity).toBe(writer.historyIdentity);
+    expect(store.getCodexAccountCredential("history")).toEqual(refreshed);
+    const clock = spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+    try {
+      store.saveCodexAccountCredential("history", refreshed);
+      const replaced = store.poolQuotaHistoryIdentity("history");
+      expect(replaced).not.toBe(writer.historyIdentity);
+      store.saveCodexAccountCredential("history", refreshed);
+      expect(store.poolQuotaHistoryIdentity("history")).not.toBe(replaced);
+    } finally { clock.mockRestore(); }
+    expect(store.isPoolQuotaWriterLive(refreshedWriter)).toBe(false);
+  });
+
+  test("quota history aliases retain distinct publication identities through refresh", async () => {
+    const store = await import("../../src/codex/account-store");
+    const credential = { accessToken: "alias-access", refreshToken: "alias-refresh", expiresAt: Date.now() + 3600_000, chatgptAccountId: "alias-account" };
+    const generation = store.saveCodexAccountCredential("owner", credential);
+    store.saveCodexAccountCredential("alias", credential);
+    const ownerIdentity = store.poolQuotaHistoryIdentity("owner");
+    const aliasIdentity = store.poolQuotaHistoryIdentity("alias");
+    expect(ownerIdentity).not.toBe(aliasIdentity);
+    const refreshed = { ...credential, accessToken: "alias-refreshed", refreshToken: "alias-new-refresh" };
+    store.commitExchangedCodexCredentials(["owner", "alias"].map(id => ({ id, expectedGeneration: generation, ...refreshed })));
+    expect(store.getCodexAccountCredential("owner")).toEqual(refreshed);
+    expect(store.poolQuotaHistoryIdentity("owner")).toBe(ownerIdentity);
+    expect(store.poolQuotaHistoryIdentity("alias")).toBe(aliasIdentity);
+    store.removeCodexAccountCredential("alias");
+    expect(store.poolQuotaHistoryIdentity("alias")).toBeUndefined();
+    store.saveCodexAccountCredential("alias", refreshed);
+    expect(store.poolQuotaHistoryIdentity("alias")).not.toBe(aliasIdentity);
+  });
+
+  test("legacy history identity initializes once without advancing credential generation or epoch", async () => {
+    const store = await import("../../src/codex/account-store");
+    const { codexCredentialMutationEpoch } = await import("../../src/codex/credential-mutation-epoch");
+    const credential = { accessToken: "legacy-history-access", refreshToken: "legacy-history-refresh", expiresAt: Date.now() + 3600_000, chatgptAccountId: "legacy-history-account" };
+    writeFileSync(ACCOUNTS_PATH, JSON.stringify({ legacy: credential }));
+    const epoch = codexCredentialMutationEpoch();
+    expect(store.poolQuotaHistoryIdentity("legacy")).toBeUndefined();
+    expect(store.capturePoolQuotaWriter("legacy", { ...credential, generation: 1 })).toBeUndefined();
+    expect(store.capturePoolQuotaWriter("legacy", { ...credential, accessToken: "wrong", generation: 0 })).toBeUndefined();
+    expect(store.capturePoolQuotaWriter("legacy", { ...credential, chatgptAccountId: "wrong", generation: 0 })).toBeUndefined();
+    const writer = store.capturePoolQuotaWriter("legacy", { ...credential, generation: 0 })!;
+    expect(store.capturePoolQuotaWriter("legacy", { ...credential, generation: 0 })).toEqual(writer);
+    expect(store.readCodexAccountRecord("legacy")?.generation).toBe(0);
+    expect(codexCredentialMutationEpoch()).toBe(epoch);
+    expect(store.loadCodexAccountStore()).toEqual({ legacy: credential });
+    expect(JSON.stringify(writer)).not.toContain(credential.accessToken);
+    expect(JSON.stringify(writer)).not.toContain(credential.refreshToken);
+    expect(store.capturePoolQuotaWriter("__main__", { ...credential, generation: 0 })).toBeUndefined();
+  });
+
+  test("malformed optional history metadata cannot discard an otherwise usable credential", async () => {
+    const store = await import("../../src/codex/account-store");
+    const credential = { accessToken: "metadata-access", refreshToken: "metadata-refresh", expiresAt: Date.now() + 3600_000, chatgptAccountId: "metadata-account" };
+    writeFileSync(ACCOUNTS_PATH, JSON.stringify({ metadata: { credential, generation: 3, quotaHistoryIdentity: 42 } }));
+    expect(store.getCodexAccountCredential("metadata")).toEqual(credential);
+    expect(store.poolQuotaHistoryIdentity("metadata")).toBeUndefined();
+    expect(store.capturePoolQuotaWriter("metadata", { ...credential, generation: 3 })?.historyIdentity).toMatch(/^[a-f0-9-]{36}$/);
+  });
+
+  test("joined refresh isolates workspaces, blocks replaying rotated grants, and hands off same-workspace joins", async () => {
+    const store = await import("../../src/codex/account-store");
+    const now = Date.now();
+    const origFetch = globalThis.fetch;
+    const runJoin = async (
+      otherWs: string, rotate: boolean,
+      onDone: (calls: number, handoffs: [string, number, number][], ownerRes: Awaited<ReturnType<typeof store.getValidCodexToken>>, otherRes: PromiseSettledResult<Awaited<ReturnType<typeof store.getValidCodexToken>>>) => void,
+    ) => {
+      const rt = `shared-${otherWs}-${rotate}`;
+      store.saveCodexAccountCredential("owner", { accessToken: "owner-old", refreshToken: rt, expiresAt: now - 1_000, chatgptAccountId: "acct-owner" });
+      store.saveCodexAccountCredential("other", { accessToken: "other-old", refreshToken: rt, expiresAt: now - 1_000, chatgptAccountId: otherWs });
+      const handoffs: [string, number, number][] = [];
+      const unregister = store.registerCodexRefreshGenerationHandoff((a, f, t) => { handoffs.push([a, f, t]); });
+      let entered = () => {}, calls = 0;
+      const firstEntered = new Promise<void>(r => { entered = r; });
+      globalThis.fetch = (async () => {
+        calls += 1;
+        if (calls === 1) { entered(); await new Promise(r => setTimeout(r, 40)); }
+        return Response.json({
+          access_token: calls === 1 ? "owner-new" : "other-new",
+          refresh_token: rotate ? `rotated-${calls}` : rt,
+          expires_in: 3600,
+        });
+      }) as typeof fetch;
+      try {
+        const ownerP = store.getValidCodexToken("owner");
+        await firstEntered;
+        const otherRes = await Promise.allSettled([store.getValidCodexToken("other")]);
+        onDone(calls, handoffs, await ownerP, otherRes[0]!);
+      } finally { unregister(); globalThis.fetch = origFetch; }
+    };
+    // 1) Different workspace + rotated grant: never adopt wrong workspace or resend rotated token.
+    await runJoin("acct-other", true, (calls, _h, owner, other) => {
+      expect(calls).toBe(1);
+      expect(owner).toMatchObject({ chatgptAccountId: "acct-owner", accessToken: "owner-new" });
+      expect(other.status).toBe("rejected");
+      const reason = other.status === "rejected" ? other.reason : null;
+      expect(reason).toBeInstanceOf(store.TokenRefreshError);
+      expect(reason).toMatchObject({ reason: "revoked", code: "refresh_token_reused" });
+      expect(store.isTerminalCodexPoolRefreshFailure(reason)).toBe(true);
+      expect(store.getCodexAccountCredential("other")).toMatchObject({ chatgptAccountId: "acct-other", accessToken: "other-old" });
+    });
+    // 2) Different workspace + non-rotated grant: joiner retries safely on its own workspace.
+    await runJoin("acct-other-nr", false, (calls, handoffs, owner, other) => {
+      expect(calls).toBe(2);
+      expect(owner.chatgptAccountId).toBe("acct-owner");
+      expect(other.status).toBe("fulfilled");
+      if (other.status === "fulfilled") expect(other.value).toMatchObject({ chatgptAccountId: "acct-other-nr", accessToken: "other-new" });
+      expect(store.getCodexAccountCredential("other")).toMatchObject({ chatgptAccountId: "acct-other-nr", accessToken: "other-new" });
+      expect(handoffs.some(([id]) => id === "other")).toBe(true);
+    });
+    // 3) Same workspace + different old access token (alias propagation skipped): joined CAS dispatches exact handoff.
+    const prevOtherGen = store.readCodexAccountRecord("other")!.generation;
+    await runJoin("acct-owner", true, (calls, handoffs, owner, other) => {
+      expect(calls).toBe(1);
+      expect(owner.chatgptAccountId).toBe("acct-owner");
+      expect(other.status).toBe("fulfilled");
+      const joinedFrom = prevOtherGen + 1; // saveCodexAccountCredential bumped prevOtherGen -> prevOtherGen + 1
+      expect(handoffs).toContainEqual(["other", joinedFrom, joinedFrom + 1]);
+      expect(store.getCodexAccountCredential("other")).toMatchObject({ chatgptAccountId: "acct-owner", accessToken: "owner-new" });
+    });
+  });
+
   test("save and load credential round-trip", async () => {
     const { saveCodexAccountCredential, getCodexAccountCredential } = await import("../../src/codex/account-store");
     const cred = { accessToken: "tk_a", refreshToken: "rf_a", expiresAt: Date.now() + 3600_000, chatgptAccountId: "acc_a" };
@@ -108,7 +249,7 @@ describe("codex-account-store CRUD", () => {
       refreshToken: "new-refresh",
       expiresAt: Date.now() + 3600_000,
       chatgptAccountId: "new-account",
-    });
+    }, { explicitLogin: true });
 
     const backups = readdirSync(TEST_DIR).filter(name => name.startsWith("codex-accounts.json.invalid-"));
     expect(backups).toHaveLength(1);
@@ -127,7 +268,7 @@ describe("codex-account-store CRUD", () => {
 
   test("every successful credential commit and tombstone advances one shared mutation epoch", async () => {
     const {
-      commitRefreshedCodexCredentialWithAliases,
+      commitExchangedCodexCredentials,
       markCodexAccountValidated,
       readCodexAccountRecord,
       saveCodexAccountCredential,
@@ -153,7 +294,9 @@ describe("codex-account-store CRUD", () => {
     expect(codexCredentialMutationEpoch()).toBe(start + 2);
 
     const secondGeneration = readCodexAccountRecord("epoch")!.generation;
-    expect(commitRefreshedCodexCredentialWithAliases("epoch", secondGeneration, third).committed).toBe(true);
+    expect(commitExchangedCodexCredentials([{ id: "epoch", expectedGeneration: secondGeneration, ...third }])).toHaveLength(1);
+    expect(codexCredentialMutationEpoch()).toBe(start + 3);
+    expect(commitExchangedCodexCredentials([{ id: "epoch", expectedGeneration: secondGeneration, ...third }])).toHaveLength(0);
     expect(codexCredentialMutationEpoch()).toBe(start + 3);
 
     tombstoneCodexAccount("epoch");
@@ -337,7 +480,6 @@ describe("codex-account-store CRUD", () => {
     expect(record.lastCodexValidationStatus).toBe("ok");
     expect(record.lastCodexValidationTerminal).toBeUndefined();
 
-    // The same verdict against the CURRENT generation is accepted.
     expect(markCodexAccountValidationFailed("fenced", "refresh_revoked", {
       expectedGeneration: record.generation,
       terminal: true,
@@ -361,7 +503,6 @@ describe("codex-account-store CRUD", () => {
     markCodexAccountValidationFailed("terminal", "refresh_revoked", { terminal: true });
     expect(readCodexAccountRecord("terminal")!.lastCodexValidationTerminal).toBe(true);
 
-    // A transient failure afterwards must neither clear nor re-assert the terminal marker.
     markCodexAccountValidationFailed("terminal", "http_status:500");
     expect(readCodexAccountRecord("terminal")!.lastCodexValidationTerminal).toBe(true);
 
@@ -380,7 +521,6 @@ describe("codex-account-store CRUD", () => {
     expect(saveCodexAccountCredentialIfGeneration("terminal", generation, rotated)).toBe(true);
     const record = readCodexAccountRecord("terminal")!;
     expect(record.lastCodexValidationTerminal).toBeUndefined();
-    // The non-terminal half of the verdict is still preserved metadata.
     expect(record.lastCodexValidationStatus).toBe("failed");
   });
 
@@ -404,7 +544,7 @@ describe("codex-account-store CRUD", () => {
 
     try {
       const result = await getValidCodexToken("refresh-success");
-      expect(result).toEqual({ accessToken: "new", chatgptAccountId: "acc", generation: startGeneration + 1 });
+      expect(result).toEqual({ accessToken: "new", chatgptAccountId: "acc", generation: startGeneration + 1, bearerRound: null });
       expect(getCodexAccountCredential("refresh-success")).toMatchObject({ accessToken: "new", refreshToken: "new-r" });
       expect(readCodexAccountRecord("refresh-success")!.refreshGrantFingerprint).not.toBe(startFingerprint);
       expect(readCodexAccountRecord("refresh-success")!.refreshGrantFingerprint).toBe(refreshGrantFingerprintForToken("new-r"));
@@ -527,7 +667,9 @@ describe("codex-account-store CRUD", () => {
   test("stale refresh lock is reclaimed", async () => {
     const { getValidCodexToken, saveCodexAccountCredential } = await import("../../src/codex/account-store");
     saveCodexAccountCredential("refresh-stale-lock", { accessToken: "old", refreshToken: "old-r", expiresAt: 0, chatgptAccountId: "acc" });
-    writeFileSync(refreshLockPathForToken("old-r"), JSON.stringify({ acquiredAt: Date.now() - 61_000, pid: 12345 }) + "\n");
+    const lockPath = refreshLockPathForToken("old-r"), old = new Date(Date.now() - 61_000);
+    writeFileSync(lockPath, JSON.stringify({ acquiredAt: old.getTime(), pid: 12345 }) + "\n");
+    utimesSync(lockPath, old, old);
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async () => new Response(JSON.stringify({ access_token: "new", expires_in: 3600 }), { status: 200 })) as typeof fetch;
 
@@ -535,6 +677,35 @@ describe("codex-account-store CRUD", () => {
       const result = await getValidCodexToken("refresh-stale-lock");
       expect(result.accessToken).toBe("new");
       expect(result.generation).toBe(2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("a refresh lock that is still being initialized is not reclaimed as stale", async () => {
+    const { getValidCodexToken, saveCodexAccountCredential } = await import("../../src/codex/account-store");
+    saveCodexAccountCredential("refresh-empty-lock", { accessToken: "old", refreshToken: "empty-r", expiresAt: 0, chatgptAccountId: "acc" });
+    // The owner creates the lock file and writes its metadata as two steps, so a live lock is
+    // briefly unreadable. Treating that window as stale let a waiter delete a lock whose owner
+    // was still inside its critical section, and both then ran the refresh.
+    const lockPath = refreshLockPathForToken("empty-r");
+    writeFileSync(lockPath, "");
+    let fetchCalls = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ access_token: "new", expires_in: 3600 }), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const pending = getValidCodexToken("refresh-empty-lock");
+      await new Promise(resolve => setTimeout(resolve, 200));
+      expect(existsSync(lockPath)).toBe(true);
+      expect(fetchCalls).toBe(0);
+      unlinkSync(lockPath);
+      const result = await pending;
+      expect(result.accessToken).toBe("new");
+      expect(fetchCalls).toBe(1);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -602,6 +773,7 @@ describe("codex-account-store CRUD", () => {
       const admitted = Array.from({ length: 32 }, (_, index) => getValidCodexToken(`flight-${index}`));
       await Promise.resolve();
       await expect(getValidCodexToken("flight-32")).rejects.toBeInstanceOf(CodexCredentialRefreshBusyError);
+      for (const deadline = Date.now() + 4_000; fetchCalls < 32 && Date.now() < deadline;) await Bun.sleep(5);
       expect(fetchCalls).toBe(32);
       release();
       await Promise.all(admitted);
@@ -611,42 +783,29 @@ describe("codex-account-store CRUD", () => {
     }
   });
 
-  test("stale refresh flight is aborted and replaced without deleting the replacement", async () => {
-    const {
-      CodexCredentialRefreshStaleError,
-      getValidCodexToken,
-      saveCodexAccountCredential,
-    } = await import("../../src/codex/account-store");
-    saveCodexAccountCredential("stale-flight", {
-      accessToken: "old",
-      refreshToken: "stale-refresh",
-      expiresAt: 0,
-      chatgptAccountId: "account",
-    });
+  test("a stale flight that still waits for another process is replaced, and only one token is sent", async () => {
+    const { CodexCredentialRefreshStaleError, getValidCodexToken, saveCodexAccountCredential } = await import("../../src/codex/account-store");
+    saveCodexAccountCredential("stale-flight", { accessToken: "old", refreshToken: "stale-refresh", expiresAt: 0, chatgptAccountId: "account" });
+    const lockPath = refreshLockPathForToken("stale-refresh");
+    writeFileSync(lockPath, JSON.stringify({ acquiredAt: Date.now() + 120_001, pid: 12345 }) + "\n");
     const originalFetch = globalThis.fetch;
     let fetchCalls = 0;
-    globalThis.fetch = (async (_input, init) => {
+    globalThis.fetch = (async () => {
       fetchCalls += 1;
-      if (fetchCalls === 1) {
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
-        });
-      }
-      return new Response(JSON.stringify({ access_token: "replacement", expires_in: 3600 }), { status: 200 });
-    }) as typeof fetch;
+      return Response.json({ access_token: "replacement", expires_in: 3600 });
+    }) as unknown as typeof fetch;
     const first = getValidCodexToken("stale-flight");
+    first.catch(() => {});
+    const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 120_001);
     try {
-      while (fetchCalls === 0) await Promise.resolve();
-      const now = Date.now();
-      const clock = spyOn(Date, "now").mockReturnValue(now + 120_001);
-      try {
-        const replacement = getValidCodexToken("stale-flight");
-        await expect(first).rejects.toBeInstanceOf(CodexCredentialRefreshStaleError);
-        expect((await replacement).accessToken).toBe("replacement");
-      } finally {
-        clock.mockRestore();
-      }
+      const replacement = getValidCodexToken("stale-flight");
+      await expect(first).rejects.toBeInstanceOf(CodexCredentialRefreshStaleError);
+      expect(fetchCalls).toBe(0);
+      unlinkSync(lockPath);
+      expect((await replacement).accessToken).toBe("replacement");
+      expect(fetchCalls).toBe(1);
     } finally {
+      clock.mockRestore();
       globalThis.fetch = originalFetch;
     }
   });
@@ -737,7 +896,11 @@ describe("codex-account-store CRUD", () => {
   });
 
   test("a forced refresh rotates a time-valid credential that upstream rejected (#2887)", async () => {
-    const { forceRefreshCodexPoolToken, readCodexAccountRecord, saveCodexAccountCredential } =
+    const {
+      forceRefreshCodexPoolToken,
+      readCodexAccountRecord,
+      saveCodexAccountCredential,
+    } =
       await import("../../src/codex/account-store");
     // Far beyond the refresh skew: getValidCodexToken would return this untouched, which is
     // exactly why a 401 on it was unrecoverable.
@@ -832,8 +995,6 @@ describe("codex-account-store CRUD", () => {
         forceRefreshCodexPoolToken("forced-concurrent", { rejectedGeneration: generation, rejectedAccessToken: "rejected" }),
       ]);
       expect(calls).toBe(1);
-      // One generation increment, not two: a second bump would invalidate the affinity the
-      // first caller just handed forward.
       expect(readCodexAccountRecord("forced-concurrent")!.generation).toBe(generation + 1);
       expect(both.some(r => r.status === "fulfilled" && r.value.accessToken === "rotated")).toBe(true);
     } finally {
@@ -850,7 +1011,12 @@ describe("codex-account-store CRUD", () => {
    * healthy account marked for reauthentication on behalf of a live request.
    */
   test("cancelling the caller that opened a refresh flight does not cancel a live joiner (#2892)", async () => {
-    const { forceRefreshCodexPoolToken, readCodexAccountRecord, saveCodexAccountCredential } =
+    const {
+      forceRefreshCodexPoolToken,
+      readCodexAccountRecord,
+      registerCodexRefreshGenerationHandoff,
+      saveCodexAccountCredential,
+    } =
       await import("../../src/codex/account-store");
     saveCodexAccountCredential("cancel-owner", {
       accessToken: "rejected",
@@ -861,6 +1027,8 @@ describe("codex-account-store CRUD", () => {
     const generation = readCodexAccountRecord("cancel-owner")!.generation;
 
     const originalFetch = globalThis.fetch;
+    const handoffs: Array<[string, number, number]> = [];
+    const unregisterHandoff = registerCodexRefreshGenerationHandoff((...handoff) => handoffs.push(handoff));
     let sawAbort = false;
     let calls = 0;
     let releaseFetch: (() => void) | undefined;
@@ -900,7 +1068,11 @@ describe("codex-account-store CRUD", () => {
       expect(joined.accessToken).toBe("rotated");
       expect(calls).toBe(1);
       expect(readCodexAccountRecord("cancel-owner")!.credential!.accessToken).toBe("rotated");
+      // Completion is attached to the detached flight, not to either request's wait.
+      // The cancelled owner therefore cannot strand process-local affinities at G.
+      expect(handoffs).toEqual([["cancel-owner", generation, generation + 1]]);
     } finally {
+      unregisterHandoff();
       globalThis.fetch = originalFetch;
     }
   });
@@ -1020,7 +1192,6 @@ describe("codex-account-store CRUD", () => {
     globalThis.fetch = (async () => {
       calls += 1;
       await new Promise(resolve => setTimeout(resolve, 10));
-      // Same refresh grant retained, so an ordinary caller joins this very flight.
       return Response.json({ access_token: "rotated", refresh_token: "grant", expires_in: 3600 });
     }) as typeof fetch;
 
@@ -1071,6 +1242,82 @@ describe("codex-account-store CRUD", () => {
     }
   });
 
+  test("nested error object with refresh_token_invalidated classifies as revoked", async () => {
+    const { forceRefreshCodexPoolToken, readCodexAccountRecord, saveCodexAccountCredential, TokenRefreshError } =
+      await import("../../src/codex/account-store");
+    saveCodexAccountCredential("invalidated-grant", {
+      accessToken: "rejected",
+      refreshToken: "grant",
+      expiresAt: Date.now() + 3600_000,
+      chatgptAccountId: "acc",
+    });
+    const generation = readCodexAccountRecord("invalidated-grant")!.generation;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      Response.json(
+        {
+          error: {
+            message: "Your session has ended. Please log in again.",
+            type: "invalid_request_error",
+            param: null,
+            code: "refresh_token_invalidated",
+          },
+        },
+        { status: 401 },
+      )) as typeof fetch;
+
+    try {
+      await forceRefreshCodexPoolToken("invalidated-grant", {
+        rejectedGeneration: generation,
+        rejectedAccessToken: "rejected",
+      });
+      throw new Error("expected a TokenRefreshError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(TokenRefreshError);
+      expect((error as InstanceType<typeof TokenRefreshError>).reason).toBe("revoked");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("nested error object with refresh_token_expired classifies as expired", async () => {
+    const { forceRefreshCodexPoolToken, readCodexAccountRecord, saveCodexAccountCredential, TokenRefreshError } =
+      await import("../../src/codex/account-store");
+    saveCodexAccountCredential("expired-grant", {
+      accessToken: "rejected",
+      refreshToken: "grant",
+      expiresAt: Date.now() + 3600_000,
+      chatgptAccountId: "acc",
+    });
+    const generation = readCodexAccountRecord("expired-grant")!.generation;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      Response.json(
+        {
+          error: {
+            message: "The refresh token has expired.",
+            type: "invalid_request_error",
+            param: null,
+            code: "refresh_token_expired",
+          },
+        },
+        { status: 401 },
+      )) as typeof fetch;
+
+    try {
+      await forceRefreshCodexPoolToken("expired-grant", {
+        rejectedGeneration: generation,
+        rejectedAccessToken: "rejected",
+      });
+      throw new Error("expected a TokenRefreshError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(TokenRefreshError);
+      expect((error as InstanceType<typeof TokenRefreshError>).reason).toBe("expired");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   test("a replacement landing mid-refresh is not reported as this call's own lineage (#2887 review)", async () => {
     // `selfRefreshed` is what gates the affinity handoff. An external replacement must not
     // set it: that credential may be a different upstream identity, so inheriting the
@@ -1108,7 +1355,6 @@ describe("codex-account-store CRUD", () => {
       if (!(result instanceof Error)) {
         expect(result.selfRefreshed).toBe(false);
       }
-      // The replacement survives regardless.
       expect(readCodexAccountRecord("external")!.credential!.accessToken).toBe("external-access");
     } finally {
       globalThis.fetch = originalFetch;
@@ -1116,8 +1362,6 @@ describe("codex-account-store CRUD", () => {
   });
 
   test("a transient error merely mentioning invalid_grant stays transient (#2887 review 2)", async () => {
-    // Matching the phrase anywhere in the combined code+description text would retire a
-    // healthy account on an upstream blip — reintroducing the defect this path fixes.
     const { forceRefreshCodexPoolToken, readCodexAccountRecord, saveCodexAccountCredential, TokenRefreshError } =
       await import("../../src/codex/account-store");
     saveCodexAccountCredential("blip", {
@@ -1152,11 +1396,8 @@ describe("codex-account-store CRUD", () => {
       await import("../../src/codex/account-store");
     const expiresAt = 0;
     const shared = { refreshToken: "dormant-grant", expiresAt, chatgptAccountId: "acc" };
-    // Owner drives the refresh. `dormant` is an untouched duplicate that never calls in — the
-    // record the rotated grant used to skip, leaving it to send a dead grant on its next refresh.
     saveCodexAccountCredential("dormant-owner", { accessToken: "shared-old", ...shared });
     saveCodexAccountCredential("dormant-alias", { accessToken: "shared-old", ...shared });
-    // Negative cases: each must be left strictly alone.
     saveCodexAccountCredential("alias-other-account", {
       accessToken: "shared-old",
       refreshToken: "dormant-grant",
@@ -1204,12 +1445,11 @@ describe("codex-account-store CRUD", () => {
       expect(otherAccount.credential?.refreshToken).toBe("dormant-grant");
       expect(otherAccount.generation).toBe(otherAccountGeneration);
 
-      // An alias whose access token already moved on must NOT be given a generation bump with a
-      // stale JWT, and must not be handed back a possibly-rejected bearer.
+      // An alias whose access token already moved on still held the used grant. It gets the new
+      // credential whole as well, because nothing may send that grant again.
       const movedOn = readCodexAccountRecord("alias-moved-on")!;
-      expect(movedOn.credential?.accessToken).toBe("already-newer");
-      expect(movedOn.credential?.refreshToken).toBe("dormant-grant");
-      expect(movedOn.generation).toBe(movedOnGeneration);
+      expect(movedOn.credential).toEqual(owner.credential!);
+      expect(movedOn.generation).toBe(movedOnGeneration + 1);
 
       expect(readCodexAccountRecord("alias-other-grant")!.credential?.refreshToken).toBe("unrelated-grant");
     } finally {
@@ -1272,7 +1512,6 @@ describe("codex-account-store CRUD", () => {
     })) as typeof fetch;
     try {
       await getValidCodexToken("tokenful-owner");
-      // The owner rotated.
       expect(readCodexAccountRecord("tokenful-owner")!.credential!.refreshToken).toBe("tokenful-rotated");
       // The tombstone kept its stale grant and stayed deleted: propagation skipped it on `deletedAt`
       // alone, since its credential was present and every other eligibility field matched the owner.
@@ -1321,10 +1560,107 @@ describe("codex-account-store CRUD", () => {
       expect(tokenCalls).toBe(1);
       expect(result.accessToken).toBe("own-new");
       expect(getCodexAccountCredential("foreign-caller")?.accessToken).not.toBe("sibling-fresh");
-      // The sibling is untouched: this path must not write to another identity's record.
       expect(getCodexAccountCredential("foreign-sibling")?.accessToken).toBe("sibling-fresh");
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("a propagated alias gets its own generation handoff from the shared flight (#5135 review)", async () => {
+    // Thread-affinity entries are generation-fenced, and a dormant alias commits at its OWN
+    // generation when it adopts the rotated credential. Handing off only the owner leaves the
+    // alias's affinities at alias.generation - 1, where the exact-generation liveness check
+    // fails them on the next request.
+    const {
+      getValidCodexToken,
+      readCodexAccountRecord,
+      registerCodexRefreshGenerationHandoff,
+      saveCodexAccountCredential,
+    } = await import("../../src/codex/account-store");
+    const shared = { accessToken: "aff-old", refreshToken: "aff-grant", expiresAt: 0, chatgptAccountId: "acc" };
+    saveCodexAccountCredential("aff-owner", { ...shared });
+    saveCodexAccountCredential("aff-alias", { ...shared });
+    const ownerGeneration = readCodexAccountRecord("aff-owner")!.generation;
+    const aliasGeneration = readCodexAccountRecord("aff-alias")!.generation;
+
+    const handoffs: Array<[string, number, number]> = [];
+    const unregisterHandoff = registerCodexRefreshGenerationHandoff((...handoff) => handoffs.push(handoff));
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => Response.json({
+      access_token: "aff-new",
+      refresh_token: "aff-rotated",
+      expires_in: 3600,
+    })) as typeof fetch;
+
+    try {
+      await getValidCodexToken("aff-owner");
+
+      expect(handoffs).toEqual([
+        ["aff-owner", ownerGeneration, ownerGeneration + 1],
+        ["aff-alias", aliasGeneration, aliasGeneration + 1],
+      ]);
+    } finally {
+      unregisterHandoff();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("a throwing handoff cannot fail the flight, starve other handoffs, or skip plan reconciliation (#5135 review)", async () => {
+    // Handoffs run after the rotated credential is already persisted, so a listener failure
+    // surfacing through the shared refreshPromise would report a refresh that never failed to
+    // every surviving waiter — and would skip both the remaining listeners and the plan note.
+    const {
+      getValidCodexToken,
+      readCodexAccountRecord,
+      registerCodexRefreshGenerationHandoff,
+      saveCodexAccountCredential,
+    } = await import("../../src/codex/account-store");
+    const { loadConfig, saveConfig } = await import("../../src/config");
+    const { resetJwtPlanNotesForTests } = await import("../../src/codex/plan-from-token");
+    resetJwtPlanNotesForTests();
+
+    saveConfig({
+      port: 10199,
+      providers: {},
+      defaultProvider: "openai",
+      codexAccounts: [{ id: "fragile-flight", email: "fragile@example.test", plan: "plus", isMain: false }],
+    });
+    saveCodexAccountCredential("fragile-flight", {
+      accessToken: planJwt("plus"),
+      refreshToken: "fragile-grant",
+      expiresAt: 0,
+      chatgptAccountId: "acct-plan-flight",
+    });
+    const generation = readCodexAccountRecord("fragile-flight")!.generation;
+
+    const handoffs: Array<[string, number, number]> = [];
+    // Registered first so it runs first: the recording listener behind it must still fire.
+    const unregisterThrowing = registerCodexRefreshGenerationHandoff(() => {
+      throw new Error("listener exploded");
+    });
+    const unregisterRecording = registerCodexRefreshGenerationHandoff((...handoff) => handoffs.push(handoff));
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => Response.json({
+      access_token: planJwt("pro"),
+      refresh_token: "fragile-rotated",
+      expires_in: 3600,
+    })) as typeof fetch;
+
+    try {
+      const result = await getValidCodexToken("fragile-flight");
+
+      expect(result.accessToken).toBe(planJwt("pro"));
+      expect(readCodexAccountRecord("fragile-flight")!.credential?.refreshToken).toBe("fragile-rotated");
+      expect(handoffs).toEqual([["fragile-flight", generation, generation + 1]]);
+      expect(loadConfig().codexAccounts?.[0]?.plan).toBe("pro");
+      expect(loadConfig().codexAccounts?.[0]?.planSource).toBe("jwt");
+    } finally {
+      unregisterThrowing();
+      unregisterRecording();
+      warn.mockRestore();
+      globalThis.fetch = originalFetch;
+      resetJwtPlanNotesForTests();
     }
   });
 
@@ -1406,32 +1742,28 @@ describe("shared refresh flight plan reconciliation (#2892 gap 2 follow-up)", ()
   });
 
   test("records with EMPTY account ids are never treated as the same identity (#2892 review)", async () => {
-    const { getValidCodexToken, readCodexAccountRecord, saveCodexAccountCredential } =
+    const { CodexCredentialUnavailableError, getValidCodexToken, readCodexAccountRecord } =
       await import("../../src/codex/account-store");
     // Grant fingerprint, access token and expiry all match, and both ids are "". Two empty strings
     // compare equal but prove nothing about which upstream account either record was meant to use,
     // so propagation must fail closed rather than write a credential into an unidentified record.
     const shared = { accessToken: "anon-old", refreshToken: "anon-grant", expiresAt: 0, chatgptAccountId: "" };
-    saveCodexAccountCredential("anon-owner", { ...shared });
-    saveCodexAccountCredential("anon-alias", { ...shared });
-    const aliasGeneration = readCodexAccountRecord("anon-alias")!.generation;
+    const stored = JSON.stringify({ "anon-owner": { credential: shared, generation: 1 },
+      "anon-alias": { credential: shared, generation: 2 } });
+    writeFileSync(ACCOUNTS_PATH, stored);
 
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async () => Response.json({
-      access_token: "anon-new",
-      refresh_token: "anon-rotated",
-      expires_in: 3600,
-    })) as typeof fetch;
+    let sends = 0;
+    globalThis.fetch = (async () => { sends += 1; throw new Error("invalid identity must not refresh"); }) as typeof fetch;
     try {
-      await getValidCodexToken("anon-owner");
-
-      // The owner still rotates normally.
-      expect(readCodexAccountRecord("anon-owner")!.credential?.refreshToken).toBe("anon-rotated");
-      // The unidentified record is untouched, generation included.
-      const alias = readCodexAccountRecord("anon-alias")!;
-      expect(alias.credential?.accessToken).toBe("anon-old");
-      expect(alias.credential?.refreshToken).toBe("anon-grant");
-      expect(alias.generation).toBe(aliasGeneration);
+      // Neither unidentified record is admitted; no refresh or propagation can start.
+      for (const id of ["anon-owner", "anon-alias"]) {
+        expect(readCodexAccountRecord(id)).toBeNull();
+        await expect(getValidCodexToken(id)).rejects.toBeInstanceOf(CodexCredentialUnavailableError);
+      }
+      expect(sends).toBe(0);
+      // Both credentials and generations remain byte-identical on disk.
+      expect(fs.readFileSync(ACCOUNTS_PATH, "utf8")).toBe(stored);
     } finally {
       globalThis.fetch = originalFetch;
     }

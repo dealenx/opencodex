@@ -1,4 +1,5 @@
 import { handleResponses } from "../../src/server/responses";
+import type { DataPlaneAdmission } from "../../src/server/auth-cors";
 import type { TranslatorBudget } from "../../src/lib/translator-budget";
 import type { OcxConfig } from "../../src/types";
 
@@ -46,6 +47,19 @@ function routingEnvelope(
 }
 
 export const ROUTING_ENVELOPE = routingEnvelope();
+
+function finalAnswerEnvelope(withTaskName: boolean, taskName = "/root/worker", sender = "/root"): string {
+  return [
+    "Message Type: FINAL_ANSWER",
+    ...(withTaskName ? [`Task name: ${taskName}`] : []),
+    `Sender: ${sender}`,
+    "Payload:",
+    "",
+  ].join("\n");
+}
+
+export const FINAL_ANSWER_ENVELOPE = finalAnswerEnvelope(false);
+export const FINAL_ANSWER_TASK_ENVELOPE = finalAnswerEnvelope(true);
 
 export function agentMessage(content: Array<Record<string, unknown>>): unknown[] {
   return [{
@@ -147,7 +161,7 @@ export async function post(
   input: unknown[],
   headers: HeadersInit = {},
   abortSignal?: AbortSignal,
-  options: { tools?: unknown[]; translatorBudget?: TranslatorBudget; promptCacheKeyIsSharedCohort?: boolean } = {},
+  options: { tools?: unknown[]; toolChoice?: unknown; translatorBudget?: TranslatorBudget; promptCacheKeyIsSharedCohort?: boolean; admission?: DataPlaneAdmission } = {},
 ): Promise<Response> {
   return handleResponses(new Request("http://localhost/v1/responses", {
     method: "POST",
@@ -155,9 +169,10 @@ export async function post(
       "content-type": "application/json",
       ...Object.fromEntries(new Headers(headers)),
     },
-    body: JSON.stringify({ model, input, stream: false, ...(options.tools ? { tools: options.tools } : {}) }),
+    body: JSON.stringify({ model, input, stream: false, ...(options.tools ? { tools: options.tools } : {}), ...(options.toolChoice ? { tool_choice: options.toolChoice } : {}) }),
   }), config, { model: "", provider: "" }, {
     abortSignal,
+    admission: options.admission,
     translatorBudget: options.translatorBudget,
     promptCacheKeyIsSharedCohort: options.promptCacheKeyIsSharedCohort,
   });

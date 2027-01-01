@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef } from "react";
-import { useT } from "../i18n/shared";
+import { useT } from "../i18n/translation-context";
 import { IconAlert } from "../icons";
-import type { CodexAccountEntry } from "./codex-account-pool-types";
+import type { CodexAccountEntry } from "../hooks/useCodexAccountPool";
 import type { CodexAccountModeState } from "../codex-multi-state";
+import { computeCodexUsageScore } from "../codex-quota-scoring";
 
 export function CodexAccountSwitchModal({
   confirm,
@@ -10,6 +11,8 @@ export function CodexAccountSwitchModal({
   accountModeState,
   switchingId,
   orderBusy = false,
+  threshold,
+  unpin = false,
   onCancel,
   onConfirm,
 }: {
@@ -17,12 +20,9 @@ export function CodexAccountSwitchModal({
   mainEmail?: string;
   accountModeState: CodexAccountModeState | null;
   switchingId: string | null;
-  /**
-   * An in-flight selection-order write. It clears the pin this switch would set, so the
-   * controller refuses to run the two together and drops the loser without a toast --
-   * the button has to be unavailable rather than silently ineffective.
-   */
   orderBusy?: boolean;
+  threshold?: number;
+  unpin?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -39,6 +39,9 @@ export function CodexAccountSwitchModal({
     onCancel();
   }, [onCancel]);
 
+  const usageScore = computeCodexUsageScore(confirm.quota, confirm.plan);
+  const exceedsThreshold = threshold !== undefined && threshold > 0 && usageScore !== null && usageScore >= threshold;
+
   return (
     <dialog
       ref={dialogRef}
@@ -49,11 +52,15 @@ export function CodexAccountSwitchModal({
     >
       <button type="button" className="modal-backdrop-dismiss" aria-label={t("common.close")} tabIndex={-1} onClick={onCancel} />
       <div className="modal-card" onClick={e => e.stopPropagation()} role="document">
-        <h3 id="codex-switch-title">{accountModeState === "direct"
+        <h3 id="codex-switch-title">{unpin
+          ? t("codexAuth.unpinTitle")
+          : accountModeState === "direct"
           ? t("codexAuth.preparePoolTitle")
           : confirm.id === "__main__" ? t("codexAuth.switchBack") : t("codexAuth.switchTitle")}</h3>
         <p className="modal-desc">
-          {accountModeState === "direct"
+          {unpin
+            ? t("codexAuth.unpinDesc")
+            : accountModeState === "direct"
             ? t("codexAuth.preparePoolDesc")
             : confirm.id === "__main__" ? t("codexAuth.switchBackDesc") : t("codexAuth.switchDesc")}
         </p>
@@ -61,13 +68,18 @@ export function CodexAccountSwitchModal({
           <strong>{confirm.id === "__main__" ? (mainEmail || t("codexAuth.codexApp")) : confirm.email}</strong>
           {confirm.plan && <span className="badge badge-green" style={{ marginLeft: 8 }}>{confirm.plan}</span>}
         </div>
-        {confirm.id !== "__main__" && (
+        {!unpin && confirm.id !== "__main__" && (
           <div className="notice-warn"><IconAlert width={14} /> {t("codexAuth.cacheWarning")}</div>
+        )}
+        {!unpin && exceedsThreshold && (
+          <div className="notice-warn" data-testid="codex-switch-threshold-warning">
+            <IconAlert width={14} /> {t("codexAuth.switchExceedsThresholdWarning", { threshold })}
+          </div>
         )}
         <div className="modal-actions">
           <button type="button" className="btn btn-ghost" onClick={onCancel}>{t("codexAuth.cancel")}</button>
           <button type="button" className="btn btn-primary" disabled={Boolean(switchingId) || orderBusy} onClick={onConfirm}>
-            {switchingId ? t("pws.accountSwitching") : t(accountModeState === "direct" ? "codexAuth.prepareForPool" : "codexAuth.setAsNext")}
+            {switchingId ? t("pws.accountSwitching") : unpin ? t("codexAuth.unpinAction") : t(accountModeState === "direct" ? "codexAuth.prepareForPool" : "codexAuth.setAsNext")}
           </button>
         </div>
       </div>

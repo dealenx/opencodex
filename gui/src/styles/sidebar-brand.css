@@ -1,0 +1,15 @@
+.drawer-head .brand {
+  padding-top: calc((44px - 26px) / 2);
+  flex-wrap: wrap;
+  column-gap: var(--space-1-5);
+  row-gap: var(--space-1);
+}
+
+.drawer-head .brand .ver {
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

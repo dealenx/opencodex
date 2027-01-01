@@ -1,11 +1,14 @@
 import { isCyberPolicyCode, isCyberPolicyMessage } from "../lib/errors";
+import { sseDataPayload } from "./sse-payload-rewrite";
 
 export const MAX_CLIENT_SSE_FRAME_BYTES = 4 * 1024 * 1024;
 
-const LF_LF = Uint8Array.of(10, 10);
-const LF_CR_LF = Uint8Array.of(10, 13, 10);
-const CR_LF_LF = Uint8Array.of(13, 10, 10);
-const CR_LF_CR_LF = Uint8Array.of(13, 10, 13, 10);
+export const EMPTY_BYTES = new Uint8Array(0);
+
+// Intern every legal pair; a split CRLF may leave a framing-only LF continuation.
+const DELIMITERS = new Map([
+  "\n", "\n\n", "\n\r", "\n\r\n", "\r\r", "\r\r\n", "\r\n\n", "\r\n\r", "\r\n\r\n",
+].map(text => [text, Uint8Array.from(text, char => char.charCodeAt(0))]));
 
 export class SseFrameTooLargeError extends Error {
   readonly maxBytes: number;
@@ -27,40 +30,37 @@ export class SseFrameCountLimitError extends Error {
   }
 }
 
-export type BoundedSseFrame = {
+/**
+ * Frames one upstream chunk may complete before framing fails closed. Delimiter-only input
+ * otherwise creates an object-amplification path that is independent of candidate bytes, so the
+ * count stays proportional to the configured byte budget while leaving ample room for real events.
+ */
+export function maxSseFramesPerFeed(maxFrameBytes: number): number {
+  return Math.max(1, Math.ceil(maxFrameBytes / 1024));
+}
+
+type BoundedSseFrame = {
   block: Uint8Array;
   delimiter: Uint8Array;
+  continuation?: true;
 };
 
-/**
- * Classify the bytes at `index` as an SSE block delimiter.
- *
- * Returns the delimiter length in bytes, `0` when `index` does not start a
- * delimiter, and `undefined` when more bytes are required to decide.
- */
-function delimiterLengthAt(
+export function sseDelimiterLengthAt(
   index: number,
   length: number,
   byteAt: (index: number) => number,
 ): number | undefined {
   const first = byteAt(index);
-  if (first === 10) {
-    if (index + 1 >= length) return undefined;
-    const second = byteAt(index + 1);
-    if (second === 10) return 2;
-    if (second !== 13) return 0;
-    if (index + 2 >= length) return undefined;
-    return byteAt(index + 2) === 10 ? 3 : 0;
-  }
-  if (first !== 13) return 0;
-  if (index + 1 >= length) return undefined;
-  if (byteAt(index + 1) !== 10) return 0;
-  if (index + 2 >= length) return undefined;
-  const third = byteAt(index + 2);
-  if (third === 10) return 3;
-  if (third !== 13) return 0;
-  if (index + 3 >= length) return undefined;
-  return byteAt(index + 3) === 10 ? 4 : 0;
+  if (first !== 10 && first !== 13) return 0;
+  let next = index + 1;
+  if (next >= length) return undefined;
+  if (first === 13 && byteAt(next) === 10) next += 1;
+  if (next >= length) return undefined;
+  const second = byteAt(next);
+  if (second !== 10 && second !== 13) return 0;
+  next += 1;
+  if (second === 13 && next < length && byteAt(next) === 10) next += 1;
+  return next - index;
 }
 
 function delimiterBytesAt(
@@ -68,9 +68,9 @@ function delimiterBytesAt(
   delimiterLength: number,
   byteAt: (index: number) => number,
 ): Uint8Array {
-  if (delimiterLength === 2) return LF_LF;
-  if (delimiterLength === 4) return CR_LF_CR_LF;
-  return byteAt(index) === 10 ? LF_CR_LF : CR_LF_LF;
+  let text = "";
+  for (let offset = 0; offset < delimiterLength; offset++) text += String.fromCharCode(byteAt(index + offset));
+  return DELIMITERS.get(text)!;
 }
 
 function copyRange(
@@ -89,23 +89,10 @@ function copyRange(
   return out;
 }
 
-/**
- * True when a complete SSE block already commits a Responses terminal event.
- *
- * Framing errors in bytes *after* such a block must not retroactively turn an
- * already-completed/failed/incomplete model turn into a transport failure. This
- * helper is used only on the exceptional path, so decoding/JSON parsing has no
- * cost on ordinary framing.
- */
+/** True when a complete SSE block already commits a Responses terminal event. */
 function isResponsesTerminalFrame(block: Uint8Array): boolean {
-  const data: string[] = [];
-  for (const line of new TextDecoder().decode(block).split(/\r?\n/)) {
-    if (!line.startsWith("data:")) continue;
-    const value = line.slice(5);
-    data.push(value.startsWith(" ") ? value.slice(1) : value);
-  }
-  if (data.length === 0) return false;
-  const payload = data.join("\n");
+  const payload = sseDataPayload(new TextDecoder().decode(block));
+  if (payload === null) return false;
   if (payload === "[DONE]") return false;
   try {
     const parsed = JSON.parse(payload) as {
@@ -155,26 +142,25 @@ function isResponsesTerminalFrame(block: Uint8Array): boolean {
 export class BoundedSseFrameBuffer {
   private readonly maxFrameBytes: number;
   private readonly maxFramesPerFeed: number;
-  private delimiterTail: Uint8Array = new Uint8Array(0);
-  private candidate: Uint8Array = new Uint8Array(0);
+  private delimiterTail: Uint8Array = EMPTY_BYTES;
+  private candidate: Uint8Array = EMPTY_BYTES;
   private candidateBytes = 0;
   private disposed = false;
+  private pendingLineFeed = false;
 
   constructor(maxFrameBytes = MAX_CLIENT_SSE_FRAME_BYTES) {
     if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0) {
       throw new RangeError("maxFrameBytes must be a positive safe integer");
     }
     this.maxFrameBytes = maxFrameBytes;
-    // Delimiter-only input otherwise creates an object-amplification path that
-    // is independent of candidate bytes. Keep frame count proportional to the
-    // configured byte budget while leaving ample room for real Responses events.
-    this.maxFramesPerFeed = Math.max(1, Math.ceil(maxFrameBytes / 1024));
+    this.maxFramesPerFeed = maxSseFramesPerFeed(maxFrameBytes);
   }
 
   private clear(): void {
-    this.delimiterTail = new Uint8Array(0);
-    this.candidate = new Uint8Array(0);
+    this.delimiterTail = EMPTY_BYTES;
+    this.candidate = EMPTY_BYTES;
     this.candidateBytes = 0;
+    this.pendingLineFeed = false;
   }
 
   private ensureCapacity(requiredBytes: number): void {
@@ -209,12 +195,12 @@ export class BoundedSseFrameBuffer {
   }
 
   private takeCandidate(): Uint8Array {
-    if (this.candidateBytes === 0) return new Uint8Array(0);
+    if (this.candidateBytes === 0) return EMPTY_BYTES;
     const block = this.candidate.slice(0, this.candidateBytes);
     // Release the working allocation after each complete frame. This avoids
     // retaining a rare multi-MiB frame allocation for the rest of a long-lived
     // stream; normal small-frame allocation remains bounded by feed's frame cap.
-    this.candidate = new Uint8Array(0);
+    this.candidate = EMPTY_BYTES;
     this.candidateBytes = 0;
     return block;
   }
@@ -224,8 +210,9 @@ export class BoundedSseFrameBuffer {
     if (chunk.byteLength === 0) return [];
 
     const frames: BoundedSseFrame[] = [];
+    let completedFrames = 0;
     const previousTail = this.delimiterTail;
-    this.delimiterTail = new Uint8Array(0);
+    this.delimiterTail = EMPTY_BYTES;
     const tailLength = previousTail.byteLength;
     const totalLength = tailLength + chunk.byteLength;
     const byteAt = (index: number): number => index < tailLength
@@ -243,12 +230,19 @@ export class BoundedSseFrameBuffer {
 
     try {
       let index = 0;
-      let retainedThrough = 0;
+      if (this.pendingLineFeed && byteAt(0) === 10) {
+        // The prior event was already dispatched on CR. Preserve its later LF without
+        // charging it to the next event or letting it pair with another line ending.
+        frames.push({ block: EMPTY_BYTES, delimiter: DELIMITERS.get("\n")!, continuation: true });
+        index = 1;
+      }
+      this.pendingLineFeed = false;
+      let retainedThrough = index;
       while (index < totalLength) {
-        const delimiterLength = delimiterLengthAt(index, totalLength, byteAt);
+        const delimiterLength = sseDelimiterLengthAt(index, totalLength, byteAt);
         if (delimiterLength === undefined) break;
         if (delimiterLength > 0) {
-          if (frames.length >= this.maxFramesPerFeed) {
+          if (completedFrames >= this.maxFramesPerFeed) {
             this.clear();
             this.disposed = true;
             throw new SseFrameCountLimitError(this.maxFramesPerFeed);
@@ -257,7 +251,9 @@ export class BoundedSseFrameBuffer {
           const block = this.takeCandidate();
           const delimiter = delimiterBytesAt(index, delimiterLength, byteAt);
           frames.push({ block, delimiter });
+          completedFrames += 1;
           index += delimiterLength;
+          this.pendingLineFeed = index === totalLength && byteAt(index - 1) === 13;
           retainedThrough = index;
           continue;
         }
@@ -284,12 +280,16 @@ export class BoundedSseFrameBuffer {
     }
   }
 
-  /** Return the final unterminated block bytes and release all retained state. */
+  /** Bytes retained for an unfinished frame, including a possible delimiter prefix. */
+  get pendingBytes(): number {
+    return this.candidateBytes + this.delimiterTail.byteLength;
+  }
+
   finish(): Uint8Array {
-    if (this.disposed) return new Uint8Array(0);
+    if (this.disposed) return EMPTY_BYTES;
     try {
       this.retain(this.delimiterTail);
-      this.delimiterTail = new Uint8Array(0);
+      this.delimiterTail = EMPTY_BYTES;
       return this.takeCandidate();
     } finally {
       this.clear();
@@ -307,7 +307,7 @@ export class BoundedSseFrameBuffer {
 export function joinSseFrameBytes(parts: readonly Uint8Array[]): Uint8Array {
   let byteLength = 0;
   for (const part of parts) byteLength += part.byteLength;
-  if (byteLength === 0) return new Uint8Array(0);
+  if (byteLength === 0) return EMPTY_BYTES;
   if (parts.length === 1 && parts[0]!.byteLength === byteLength) return parts[0]!;
   const joined = new Uint8Array(byteLength);
   let offset = 0;

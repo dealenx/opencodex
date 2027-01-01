@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createServer, type Server } from "node:net";
 import { pathToFileURL } from "node:url";
-import { findAvailablePort, isAddrInUse, isPortAvailable, PortUnavailableError, shouldPersistSelectedPort, waitForPortAvailable } from "../../src/server/ports";
+import { AuxiliaryListenerBindError, findAvailablePort, isAddrInUse, isPortAvailable, PortUnavailableError, shouldPersistSelectedPort, waitForPortAvailable } from "../../src/server/ports";
 import { repoPath, repoRoot } from "../helpers/repo-root";
 
 // Prototype overrides exist only inside the disposable child process.
@@ -166,7 +166,6 @@ describe("port selection", () => {
     // `ocx start --port 10198` beside a live proxy on 10100: the sibling gets its port,
     // but config.port stays 10100 so the next `ocx service` install is not re-pinned.
     expect(shouldPersistSelectedPort(10100, 10198, 10198, { sibling: true })).toBe(false);
-    // The same arguments without the sibling flag are the ordinary first-start persist.
     expect(shouldPersistSelectedPort(10100, 10198, 10198)).toBe(true);
     expect(shouldPersistSelectedPort(10100, 10198, 10198, { sibling: false })).toBe(true);
   });
@@ -229,7 +228,17 @@ describe("port selection", () => {
   });
 
   test("isPortAvailable is false for non-EADDRINUSE listen errors (fail closed)", async () => {
-    // 192.0.2.1 is TEST-NET-1 — typically EADDRNOTAVAIL / not assignable on desktop stacks.
     expect(await isPortAvailable(54321, "192.0.2.1")).toBe(false);
   });
+});
+
+
+test("auxiliary bind diagnostics preserve non-conflict causes without claiming a busy port", () => {
+  const cause = Object.assign(new Error("permission denied"), { code: "EACCES" });
+  const failure = new AuxiliaryListenerBindError("hub.managementIngress", 12345, "127.0.0.1", cause);
+  expect(failure.cause).toBe(cause);
+  expect(failure.message).toContain("hub.managementIngress at 127.0.0.1:12345");
+  expect(failure.message).not.toContain("busy");
+  expect(isAddrInUse(failure)).toBe(false);
+  expect(isAddrInUse({ code: "EADDRINUSE" })).toBe(true);
 });

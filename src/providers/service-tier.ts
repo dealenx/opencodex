@@ -1,6 +1,7 @@
 import type { OcxProviderConfig } from "../types";
-import { captureWireAdapterHardPins } from "../types";
+import { captureWireAdapterHardPinPrefixes, captureWireAdapterHardPins } from "../types";
 import { isCanonicalOpenAiForwardProvider } from "./openai-tiers";
+import { isOfficialOpenAiResponsesDestination } from "./openai-tiers-destination";
 import {
   getProviderRegistryEntry,
   providerMatchesRegistryTransport,
@@ -15,12 +16,10 @@ import {
   type FastPolicyAuthority,
   type ResolvedFastPolicy,
 } from "./fastwire";
+import { fastSwitchOff, providerFastOptInEntry } from "./fast-opt-in";
 
 /** OpenAI-compatible adapters that can carry the standard `service_tier` field. */
 export const SERVICE_TIER_ADAPTERS = new Set(["openai-chat", "openai-responses"]);
-
-/** @deprecated A1 evolves this snapshot into the complete FastPolicyAuthority. */
-export type CapturedServiceTierAdapterAuthority = FastPolicyAuthority;
 
 const capturedFastPolicyAuthorities = new WeakMap<object, FastPolicyAuthority>();
 
@@ -31,10 +30,13 @@ type ServiceTierCapabilityProvider = Pick<
   | "modelSupportsServiceTier"
   | "modelAdapters"
   | "baseUrl"
+  | "responsesPath"
   | "authMode"
+  | "googleMode"
   | "apiKeyTransport"
   | "chatServiceTier"
   | "fastWire"
+  | "fastEnabled"
 >;
 
 function cloneRegistryWireDefaults(
@@ -59,10 +61,7 @@ function cloneRegistryWireDefaults(
   return Object.freeze(clone);
 }
 
-/**
- * Capture every registry-owned input before an asynchronous catalog flight begins.
- * The resolver itself is pure and never reads the live provider registry.
- */
+/** Capture every registry-owned input before an asynchronous catalog flight begins. */
 function buildFastPolicyAuthority(
   providerName: string,
   provider: ServiceTierCapabilityProvider,
@@ -70,6 +69,8 @@ function buildFastPolicyAuthority(
   capabilityProvider: ServiceTierCapabilityProvider = provider,
 ): FastPolicyAuthority {
   const registry = registryTransportMatch ? getProviderRegistryEntry(providerName) : undefined;
+  const optIn = registry ?? (providerName ? providerFastOptInEntry(providerName, capabilityProvider) : undefined);
+  const fastRegistry = registry ?? (optIn && optIn.id !== providerName ? optIn : undefined);
   const authTransport = resolveProviderAuthTransport(
     provider.adapter,
     provider.authMode ?? registry?.authKind ?? "key",
@@ -79,22 +80,29 @@ function buildFastPolicyAuthority(
     && (authTransport === "authorization_bearer" || authTransport === "x_api_key")
     ? registry.keyAuthServiceTier
     : undefined;
-  const registryModelCapabilities = registry
-    && registryModelServiceTierCapabilityApplies(registry, capabilityProvider)
-    ? registry.modelSupportsServiceTier
+  const registryModelCapabilities = fastRegistry
+    && registryModelServiceTierCapabilityApplies(fastRegistry, capabilityProvider)
+    ? fastRegistry.modelSupportsServiceTier
     : undefined;
-  const providerCapability = capabilityProvider.supportsServiceTier
-    ?? keyAuthDefaults?.supportsServiceTier
-    ?? registry?.supportsServiceTier;
+  const fastDisabled = fastSwitchOff({
+    fastEnabled: capabilityProvider.fastEnabled ?? provider.fastEnabled,
+  }, optIn);
+  const providerCapability = fastDisabled
+    ? false
+    : capabilityProvider.supportsServiceTier
+      ?? keyAuthDefaults?.supportsServiceTier
+      ?? registry?.supportsServiceTier;
   const authority: FastPolicyAuthority = Object.freeze({
     providerAdapter: provider.adapter,
+    ...(authTransport === "authorization_bearer"
+      && isOfficialOpenAiResponsesDestination(provider) ? { officialOpenAiFlex: true as const } : {}),
     providerAuthMode: provider.authMode ?? registry?.authKind ?? "key",
     fastWireDeclaration: cloneFastWire(
-      provider.fastWire !== undefined ? provider.fastWire : registry?.fastWire,
+      provider.fastWire !== undefined ? provider.fastWire : fastRegistry?.fastWire,
       { freeze: true },
     ),
-    ...(registry?.fastTierDescription !== undefined
-      ? { fastTierDescription: registry.fastTierDescription }
+    ...(fastRegistry?.fastTierDescription !== undefined
+      ? { fastTierDescription: fastRegistry.fastTierDescription }
       : {}),
     modelWireOverrideAllowed: !isCanonicalOpenAiForwardProvider(provider as OcxProviderConfig),
     authTransport,
@@ -112,7 +120,8 @@ function buildFastPolicyAuthority(
           : {}),
     }),
     modelAdapters: Object.freeze({ ...(provider.modelAdapters ?? {}) }),
-    hardPins: captureWireAdapterHardPins(providerName),
+    hardPins: captureWireAdapterHardPins(providerName, provider),
+    hardPinPrefixes: captureWireAdapterHardPinPrefixes(providerName, provider),
     registryWireDefaults: cloneRegistryWireDefaults(registry?.modelWireDefaults),
   });
   return authority;
@@ -134,16 +143,6 @@ export function captureFastPolicyAuthority(
   return authority;
 }
 
-/** @deprecated Use captureFastPolicyAuthority. The legacy inbound argument is now snapshot data. */
-export function captureServiceTierAdapterAuthority(
-  providerName: string,
-  provider: ServiceTierCapabilityProvider,
-  registryTransportMatch: boolean,
-  _inbound: InboundWire = "responses",
-): FastPolicyAuthority {
-  return captureFastPolicyAuthority(providerName, provider, registryTransportMatch);
-}
-
 function authorityForProvider(
   provider: ServiceTierCapabilityProvider,
   providerName?: string,
@@ -158,6 +157,7 @@ function authorityForProvider(
       ...authority,
       modelAdapters: Object.freeze({}),
       hardPins: Object.freeze({}),
+      hardPinPrefixes: Object.freeze({}),
       registryWireDefaults: Object.freeze({}),
     });
   }
@@ -185,18 +185,17 @@ export function fastPolicyForModel(
   providerName?: string,
   inbound: InboundWire = "responses",
   capabilityProvider?: ServiceTierCapabilityProvider,
+  effectiveAdapter?: string,
 ): ResolvedFastPolicy {
   return resolveFastPolicy(
     authorityForProvider(provider, providerName, capabilityProvider),
     modelId,
     inbound,
+    effectiveAdapter,
   );
 }
 
-/**
- * Resolve the declared provider/model capability without applying wire availability.
- * Kept as a public compatibility helper for callers that need the pure tri-state.
- */
+/** Resolve the declared provider/model capability without applying wire availability. */
 export function supportsServiceTierForModel(
   provider: Pick<OcxProviderConfig, "supportsServiceTier" | "modelSupportsServiceTier">,
   modelId: string,
@@ -215,15 +214,6 @@ export function supportsServiceTierForModel(
     registryWireDefaults: {},
   };
   return resolveFastPolicy(authority, modelId).capability;
-}
-
-/** Whether a Chat route may forward an arbitrary caller tier rather than canonical Fast. */
-export function canForwardForeignServiceTierForChatModel(
-  provider: Pick<OcxProviderConfig, "supportsServiceTier" | "modelSupportsServiceTier" | "chatServiceTier">,
-  modelId: string,
-): boolean {
-  const capability = supportsServiceTierForModel(provider, modelId);
-  return capability !== false && provider.chatServiceTier === true;
 }
 
 /** Final adapter selected by the Fast policy's four-level wire resolver. */
@@ -246,10 +236,7 @@ export function canForwardServiceTierForModel(
   return serviceTierSupportForModel(provider, modelId, providerName, inbound) === true;
 }
 
-/**
- * Compatibility projection for catalog, routing, and fingerprint consumers. The new
- * resolver carries richer eligibility internally while preserving the old tri-state bytes.
- */
+/** Compatibility projection for catalog, routing, and fingerprint consumers. */
 export function serviceTierSupportForModel(
   provider: ServiceTierCapabilityProvider,
   modelId: string,
@@ -266,10 +253,8 @@ export function serviceTierSupportFromPolicy(
 ): boolean | undefined {
   if (policy.eligibility === "eligible") return true;
   if (policy.eligibility === "unclassified") {
-    // An unclassified route that cannot forward a caller tier has definitive negative
-    // evidence even when its adapter can normally serialize service_tier. This covers both
-    // Chat routes without chatServiceTier and a registry default that explicitly closes a
-    // subscription gateway. Generic unclassified Responses routes still project unknown.
+    // An unclassified route that cannot forward a caller tier has definitive negative evidence even when
+    // its adapter can normally serialize service_tier.
     if (!policy.forwardCallerTier) return false;
     return undefined;
   }

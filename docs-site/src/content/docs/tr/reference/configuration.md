@@ -32,6 +32,24 @@ Dosya ayrıştırılamazsa opencodex dosyayı `config.json.invalid-<zaman-damgas
 olarak yedekler, konsolda uyarır ve varsayılanlarla başlar. Eksik bir dosya da
 yeni yükleme varsayılanını kullanır: bir `openai` iletme sağlayıcısı.
 
+Daha yeni bir opencodex sürümünün yazdığı dosya farklı ele alınır. Bu sürümün tanımadığı ayarlar
+konsol uyarısında adlarıyla listelenir ve başka bir şeyi değiştirdiğinizde dosyada kalır. Bu kayıt,
+9007199254740991 değerinden büyük bilinmeyen bir tam sayıyı yuvarlayabilir. Bilinmeyen ayar içeren bazı
+bloklar, örneğin `metricsExport`, güncelleyene kadar ayarlanmamış olarak okunur ve değiştirilmeleri
+reddedilir. Aynısı, varsayılan değerlerine dönen `protocols` için de geçerlidir. Diğer bloklar kullanılmaya devam eder ve değiştirildiklerinde bilinmeyen ayar korunur. Bunun iki istisnası vardır. Sunucunun kendi tuttuğu kayıtlar değiştiğinde, içlerindeki bilinmeyen ayarlarla birlikte tümüyle yenilenir. Bunlar bir hesabın duraklatma durumu, kota bekletmeleri ve bir sağlayıcının ilk model seçimidir. `apiKeys` gibi bir nesne listesinde, bilinmeyen ayar içeren bir girdinin benzersiz bir `id` değeri yoksa listedeki değişiklikler reddedilir. Yalnızca adlardan oluşan listeler ve benzersiz id taşıyan girdiler bundan etkilenmez. `egress` alanında böyle bir ayar bulunan Codex hesabı, siz güncelleyene veya
+o alanı kaldırana kadar hiçbir şey göndermez. Telemetri seçimi istisnadır: bu sürüm onu okuyamazsa
+sonraki kayıt onu siler. Ayarlanmamış olarak okunan bir üst düzey bloğu
+değiştirmek için önce `ocx config unset <name>` ile kaldırın. `providers.<name>.requestPacing` gibi iç içe bir
+bloğu `config.json` dosyasından kendiniz kaldırın.
+Dosyanın tamamı daha yeni bir biçim kullanıyorsa (`openaiProviderTierVersion` 2'den büyükse) opencodex
+başlamaz, nedeni ve yolu gösterir ve dosyayı değiştirmez. Kullanmak için opencodex'i güncelleyin.
+
+Yerel `ocx config set`, `unset`, `import`, çevrimdışı `ocx effort`, özel modeller için add/remove
+ve sağlayıcılar için add/remove/set-default işlemleri, mevcut `config.json` geçersiz veya okunamaz
+olduğunda dosyanın baytlarını değiştirmeden işlemi reddeder. Yeniden denemeden önce
+`ocx config validate` komutunu çalıştırıp dosyayı onarın. Yapılandırma zaten varsa import işlemi de
+okunabilir ve geçerli bir hedef dosya gerektirir.
+
 ## Öncelik ve varsayılanlar
 
 `config.json` içindeki geçerli değerler yerleşik varsayılanları geçersiz kılar.
@@ -73,6 +91,9 @@ opencodex, yönetilen `config.toml` ve `opencodex-catalog.json` dosyalarını
 geçici bir dosya ve ardından yeniden adlandırma (`atomicWriteFile`) yoluyla
 yazar. Bu, `ocx stop` ve proxy kapatma işleyicisi gibi eşzamanlı yazıcılar
 Codex'i aynı anda geri yüklediğinde kısmi dosyaları önler.
+Windows'ta `opencodex-catalog.json` salt okunur özniteliği taşıdığı için yeniden adlandırma
+reddedilirse opencodex özniteliği kaldırıp bir kez daha dener; yine başarısız olursa ham `EPERM` yerine
+`Codex catalog is read-only: <path>` bildirir.
 :::
 
 

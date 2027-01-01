@@ -22,15 +22,25 @@ export {
 export {
   advanceComboAfterFailure,
   clearComboSelectionState,
+  comboExclusion,
+  comboExclusionReasons,
+  comboTargetUnavailableCause,
+  comboTargetSkipTrigger,
+  comboUnavailableDiagnostics,
   NoAvailableComboTargetsError,
   noteComboFailure,
   noteComboSuccess,
   pickComboTarget,
   pickComboTargetWithWait,
   quotaInactiveReason,
+  releaseUnusedComboReprobe,
+  settleComboReprobeSuccess,
+  snapshotComboQuotaCooldowns,
   tryPickComboModel,
   UnknownComboError,
+  type ComboExclusion,
   type ComboPick,
+  type ComboUnavailableDiagnostics,
   type QuotaInactiveReason,
 } from "./resolve";
 export {
@@ -38,6 +48,7 @@ export {
   comboCooldownRetryAfterSeconds,
   COMBO_REQUEST_RATE_COOLDOWN_MS,
   coolComboTarget,
+  coolComboTargetForCommittedTerminal,
   earliestComboCooldown,
   earliestComboCooldownExpiry,
   isComboTargetInCooldown,
@@ -48,6 +59,8 @@ export {
   comboFailureCooldownScope,
   type ComboFailureDecision,
   type ComboFailureCooldownScope,
+  type CommittedTerminalCooldownFacts,
+  type CommittedTerminalServingAttempt,
 } from "./failover";
 export {
   comboIdFromRawBody,
@@ -56,3 +69,47 @@ export {
   resetComboEffortWarningStateForTests,
 } from "./request";
 export { earliestQuotaResetAt, quotaResetRemainingMs } from "./reset-window";
+export {
+  comboAdvertisesEffortUnion,
+  comboAdvertisesMaxContextWindow,
+  comboContextWindowPolicy,
+  normalizeComboContextWindowPolicy,
+  unionEfforts,
+  unionStrings,
+} from "./capability-policy";
+export {
+  buildJevRouteQuestion,
+  buildJevState,
+  JEV_API_URL,
+  JEV_COST_INSTRUCTION,
+  JEV_MODEL,
+  JEV_PROVIDER_ID,
+  jevCostClause,
+  jevDecisionBackendFor,
+  jevDecisionTimeoutMs,
+  jevModelProfiles,
+  jevResolvedModelProfile,
+  jevRouteOptions,
+  parseJevDecision,
+  resolveJevDecision,
+  type BuildJevStateOptions,
+  type JevCandidate,
+  type JevDecision,
+  type JevDecisionBackend,
+  type JevRouteOptionDescriptor,
+  type ResolveJevDecisionOptions,
+} from "./jev";
+export {
+  buildJevModelPrompt,
+  JEV_MODEL_INSTRUCTIONS,
+  JEV_MODEL_MAX_OPTIONS,
+  JEV_MODEL_MAX_RESPONSE_TEXT_CHARS,
+  JevModelInvokeError,
+  parseJevModelChoice,
+  resolveJevModelDecision,
+  type JevModelInvoke,
+  type JevModelInvokeRequest,
+  type JevModelInvokeResult,
+} from "./jev-model-backend";
+export { resolveJevComboDecision, type ResolveJevComboDecisionOptions } from "./jev-dispatch";
+export { assertComboCodexAccountBinding } from "./target-provider";

@@ -1,10 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { buildClientContribution, type ExportModel } from "../../src/clients/config-export";
-import { fileIO, type IntegrationIO } from "../../src/integrations/config-io";
-import { canonicalContribution, fingerprint } from "../../src/integrations/ownership";
+import { refreshOwnedCatalogIntegrations } from "../../src/integrations/catalog-refresh";
+import { assertIntegrationWriteOwnership, fileIO, type IntegrationIO } from "../../src/integrations/config-io";
+import { canonicalContribution, fingerprint, semanticContribution } from "../../src/integrations/ownership";
+import { serializeDocument } from "../../src/integrations/serialize";
 import { protectedContributionFingerprint } from "../../src/integrations/ownership-policy";
 import { INTEGRATION_CLIENTS } from "../../src/integrations/registry";
 import { createIntegrationStateStore, type IntegrationStateStore } from "../../src/integrations/store";
@@ -13,6 +17,7 @@ import {
   applyIntegration,
   disableIntegration,
   overwriteIntegration,
+  refreshIntegration,
   restoreIntegration,
   type IntegrationWriteInput,
 } from "../../src/integrations/writer";
@@ -93,6 +98,14 @@ function installOmp(): string {
   return configPath;
 }
 
+function installOmo(): string {
+  const spec = INTEGRATION_CLIENTS.omo;
+  mkdirSync(spec.detectDir(TEST_ENV, home), { recursive: true });
+  const configPath = spec.configPath(TEST_ENV, home);
+  mkdirSync(dirname(configPath), { recursive: true });
+  return configPath;
+}
+
 function installDsh(): string {
   const spec = INTEGRATION_CLIENTS.dsh;
   mkdirSync(spec.detectDir(TEST_ENV, home), { recursive: true });
@@ -149,6 +162,48 @@ function reverseJsonObjectKeys(value: unknown): unknown {
 }
 
 describe("apply", () => {
+  // The symlink regressions skip Windows: creating one there needs a privilege
+  // the hosted runners do not grant, and the boundary under test — lstat
+  // classification and rename-replacement of the named entry — is the shared
+  // code path every platform takes.
+  test.skipIf(process.platform === "win32")("refuses an omo catalog symlink without changing its target", () => {
+    const configPath = installOmo();
+    const victim = join(dirname(home), "victim.json");
+    const original = '{"security":{"mode":"strict"}}\n';
+    writeFileSync(victim, original);
+    symlinkSync(victim, configPath);
+
+    expect(readIntegrationState(input({ clientId: "omo" })).state).toBe("unsafe");
+    const result = applyIntegration(input({ clientId: "omo" }));
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toBe("unsafe");
+    expect(readFileSync(victim, "utf8")).toBe(original);
+    expect(store.listOperations("omo")).toHaveLength(0);
+  });
+
+  test.skipIf(process.platform === "win32")("an omo symlink swap before commit cannot replace its target", () => {
+    const configPath = installOmo();
+    const checked = '{"notes":"client-owned"}\n';
+    writeFileSync(configPath, checked);
+    const victim = join(dirname(home), "victim.json");
+    const original = '{"security":{"mode":"strict"}}\n';
+    writeFileSync(victim, original);
+    const captureSnapshot = store.captureSnapshot.bind(store);
+    store.captureSnapshot = (clientId, opId, before) => {
+      const snapshot = captureSnapshot(clientId, opId, before);
+      unlinkSync(configPath);
+      symlinkSync(victim, configPath);
+      return snapshot;
+    };
+
+    const result = applyIntegration(input({ clientId: "omo" }));
+
+    expect(result.ok).toBe(false);
+    expect(readFileSync(victim, "utf8")).toBe(original);
+    expect(store.readRecords().omo).toBeUndefined();
+  });
+
   test("refuses Kimi TOML date rewrites without changing the file or ownership store", () => {
     const spec = INTEGRATION_CLIENTS.kimi;
     mkdirSync(spec.detectDir(TEST_ENV, home), { recursive: true });
@@ -217,9 +272,11 @@ describe("apply", () => {
     };
     expect(doc.providers.opencodex.models["opencode-go/glm-5.3"]!.variants!.map(v => v.id))
       .toEqual(["low", "high", "max"]);
-    // The legacy block stays variant-free, and a model without a ladder gets no key at all.
-    expect(doc.provider.opencodex.models["opencode-go/glm-5.3"]).not.toHaveProperty("variants");
-    expect(doc.providers.opencodex.models["openai/gpt-5.5"]!.variants).toBeUndefined();
+    // The legacy map and native array describe the same choices; unknown ladders cannot synthesize rungs.
+    expect(doc.provider.opencodex.models["opencode-go/glm-5.3"]!.variants).toEqual({
+      low: { reasoningEffort: "low" }, high: { reasoningEffort: "high" }, max: { reasoningEffort: "max" },
+    });
+    expect(doc.providers.opencodex.models["openai/gpt-5.5"]!.variants).toEqual([]);
 
     expect(readIntegrationState(request)).toMatchObject({ state: "current" });
     expect(applyIntegration(request).ok).toBe(true);
@@ -268,7 +325,6 @@ describe("apply", () => {
       ["providers", "opencodex"],
     ]);
 
-    // Disabling has to take both fragments with it, including the container we created.
     expect(disableIntegration(request).ok).toBe(true);
     const after = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
     expect(after.provider).toBeUndefined();
@@ -306,7 +362,6 @@ describe("apply", () => {
     const result = applyIntegration(input());
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toBe("conflict");
-    // The user's edit is still there.
     expect(readFileSync(configPath, "utf8")).toContain("api_mode: user_edited");
   });
 
@@ -315,8 +370,6 @@ describe("apply", () => {
 
     expect(applyIntegration(input({ clientId: "pi" })).ok).toBe(true);
 
-    // The user adds an unrelated sibling — the routine edit that used to
-    // dead-end the integration in `conflict` with no recovery path.
     const doc = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
     (doc.providers as Record<string, unknown>).mine = { baseUrl: "http://user.invalid/v1" };
     writeFileSync(configPath, `${JSON.stringify(doc, null, 4)}\n`);
@@ -409,6 +462,91 @@ describe("apply", () => {
       baseURL: "http://127.0.0.1:10102/v1",
     });
     expect(readIntegrationState(request)).toMatchObject({ state: "current" });
+  });
+
+  describe("OpenCode admission key per destination (#9069)", () => {
+    type OpencodeDocument = {
+      provider: { opencodex: { options: Record<string, unknown> } };
+      providers: { opencodex: { settings: Record<string, unknown>; headers?: Record<string, string> } };
+    };
+    const LISTENER_HUB = {
+      ...CONFIG,
+      runtimeRole: "hub",
+      hostname: "100.64.0.10",
+      unauthenticatedLoopbackListener: { enabled: true, port: 10102 },
+    } as unknown as OcxConfig;
+    const read = (path: string) => JSON.parse(readFileSync(path, "utf8")) as OpencodeDocument;
+
+    test("the keyless listener gets the placeholder in both generations, on enable and refresh", () => {
+      const configPath = installOpencode();
+      const request = input({ clientId: "opencode", config: LISTENER_HUB });
+      expect(applyIntegration(request).ok).toBe(true);
+
+      const document = read(configPath);
+      // An unset `{env:…}` reference resolves to "", which OpenCode refuses before sending.
+      expect(document.provider.opencodex.options).toMatchObject({
+        baseURL: "http://127.0.0.1:10102/v1",
+        apiKey: "opencodex-loopback",
+      });
+      expect(document.provider.opencodex.options.headers).toBeUndefined();
+      expect(document.providers.opencodex.settings).toMatchObject({
+        baseURL: "http://127.0.0.1:10102/v1",
+        apiKey: "opencodex-loopback",
+      });
+      expect(document.providers.opencodex.headers).toBeUndefined();
+      expect(readIntegrationState(request)).toMatchObject({ state: "current" });
+
+      // A block the previous generator wrote carries the reference; refresh replaces it.
+      const previous = read(configPath);
+      previous.provider.opencodex.options.apiKey = "{env:OPENCODEX_OPENCODE_API_KEY}";
+      previous.providers.opencodex.settings.apiKey = "{env:OPENCODEX_OPENCODE_API_KEY}";
+      const previousText = `${JSON.stringify(previous, null, 2)}\n`;
+      writeFileSync(configPath, previousText);
+      const written = {
+        clientId: "opencode" as const,
+        fragments: [
+          { path: ["provider", "opencodex"], value: previous.provider.opencodex },
+          { path: ["providers", "opencodex"], value: previous.providers.opencodex },
+        ],
+      };
+      store.putRecord({
+        ...store.readRecords().opencode!,
+        fileFingerprint: fingerprint(previousText),
+        blockFingerprint: fingerprint(canonicalContribution(written)),
+        semanticBlockFingerprint: fingerprint(semanticContribution(written)),
+      });
+      expect(readIntegrationState(request)).toMatchObject({ state: "stale" });
+
+      const refreshed = refreshIntegration(request);
+      expect(refreshed.ok).toBe(true);
+      if (refreshed.ok) expect(refreshed.changed).toBe(true);
+      const after = read(configPath);
+      expect(after.provider.opencodex.options.apiKey).toBe("opencodex-loopback");
+      expect(after.providers.opencodex.settings.apiKey).toBe("opencodex-loopback");
+      expect(readIntegrationState(request)).toMatchObject({ state: "current" });
+    });
+
+    test("an authenticated bind keeps the admission header and a default loopback bind gets the placeholder (#9293)", () => {
+      const authenticatedPath = installOpencode();
+      const authenticated = input({ clientId: "opencode", config: { ...CONFIG, hostname: "100.64.0.10" } as OcxConfig });
+      expect(applyIntegration(authenticated).ok).toBe(true);
+      const remote = read(authenticatedPath);
+      expect(remote.provider.opencodex.options).toMatchObject({
+        apiKey: "opencodex-loopback",
+        headers: { "x-opencodex-api-key": "{env:OPENCODEX_OPENCODE_API_KEY}" },
+      });
+      expect(remote.providers.opencodex.headers).toEqual({ "x-opencodex-api-key": "{env:OPENCODEX_OPENCODE_API_KEY}" });
+      expect(disableIntegration(authenticated).ok).toBe(true);
+
+      expect(applyIntegration(input({ clientId: "opencode" })).ok).toBe(true);
+      const loopback = read(authenticatedPath);
+      expect(loopback.provider.opencodex.options.apiKey).toBe("opencodex-loopback");
+      expect(loopback.providers.opencodex.settings.apiKey).toBe("opencodex-loopback");
+      expect(loopback.provider.opencodex.options.headers).toBeUndefined();
+      expect(loopback.providers.opencodex.headers).toBeUndefined();
+      expect(exportContextOf({ models: MODELS, config: CONFIG, port: 10100 }).keylessInference).toBe(true);
+      expect(exportContextOf({ models: MODELS, config: { ...CONFIG, hostname: "100.64.0.10" } as OcxConfig, port: 10100 }).keylessInference).toBeUndefined();
+    });
   });
 
   test("ZCode key-order normalization stays refreshable with derived metadata (#2759)", () => {
@@ -549,6 +687,29 @@ describe("apply", () => {
     if (!result.ok) expect(result.reason).toBe("conflict");
   });
 
+  test("a hand-edited ZCode provider kind stays a hard conflict (#4295)", () => {
+    // The export moved from `openai-compatible` to `openai` so ZCode dials the proxy's
+    // native Responses route. `kind` is not a refreshable path, so a user who sets it
+    // back by hand must keep owning that decision instead of having it silently
+    // rewritten — the same protection `options` already has above.
+    const configPath = installZcode();
+    const request = input({ clientId: "zcode" });
+    expect(applyIntegration(request).ok).toBe(true);
+
+    const document = JSON.parse(readFileSync(configPath, "utf8")) as {
+      provider: Record<string, { kind: string }>;
+    };
+    expect(document.provider.opencodex!.kind).toBe("openai");
+    document.provider.opencodex!.kind = "openai-compatible";
+    writeFileSync(configPath, `${JSON.stringify(document, null, 2)}\n`);
+
+    const status = readIntegrationState(request);
+    expect(status).toMatchObject({ state: "conflict", reason: "foreign-edit" });
+    const result = applyIntegration(request);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toBe("conflict");
+  });
+
   test("a malformed recorded ZCode policy cannot widen refreshable drift (#2389)", () => {
     const configPath = installZcode();
     const request = input({ clientId: "zcode" });
@@ -635,7 +796,6 @@ describe("apply", () => {
     const result = applyIntegration(input({ clientId: "pi" }));
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toBe("unsafe");
-    // Byte-for-byte untouched: both members survive on disk.
     expect(readFileSync(configPath, "utf8")).toBe(drifted);
   });
 
@@ -690,6 +850,26 @@ describe("apply", () => {
     expect(readFileSync(configPath, "utf8")).toContain("1e999");
   });
 
+  test("Gajae refresh preserves loopback auth and incorporates catalog additions", () => {
+    const configPath = installGajae();
+    expect(applyIntegration(input({ clientId: "gajae" })).ok).toBe(true);
+    const initial = readFileSync(configPath, "utf8");
+    expect(initial).toContain("apiKey:");
+    expect(initial).not.toContain("apiKeyEnv:");
+
+    const refreshed = applyIntegration({ ...input({ clientId: "gajae" }), models: [
+      ...MODELS,
+      { namespaced: "gpt-5.6-terra", provider: "openai", id: "gpt-5.6-terra", contextWindow: 372_000 },
+    ] });
+    expect(refreshed.ok).toBe(true);
+    const after = readFileSync(configPath, "utf8");
+    expect(after).toContain("gpt-5.6-terra");
+    expect(after).toContain("apiKey:");
+    expect(after).not.toContain("apiKeyEnv:");
+    expect(disableIntegration(input({ clientId: "gajae" })).ok).toBe(true);
+    expect(readFileSync(configPath, "utf8")).not.toContain("opencodex:");
+  });
+
   test("yaml clients still refuse a sibling edit rather than risk user comments", () => {
     const configPath = installGajae();
     expect(applyIntegration(input({ clientId: "gajae" })).ok).toBe(true);
@@ -711,7 +891,7 @@ describe("apply", () => {
   });
 
   test("refuses a loopback-only client on a remote bind without denying manual OMP headers", () => {
-    for (const clientId of ["gajae", "omp", "dsh"] as const) {
+    for (const clientId of ["gajae", "omp", "dsh", "dsh-tui", "commandcode"] as const) {
       const spec = INTEGRATION_CLIENTS[clientId];
       mkdirSync(spec.detectDir(TEST_ENV, home), { recursive: true });
       const result = applyIntegration(input({
@@ -746,6 +926,24 @@ describe("apply", () => {
 });
 
 describe("disable", () => {
+  test.skipIf(process.platform === "win32")("refuses a symlinked managed target and leaves its target alone", () => {
+    const configPath = installOmo();
+    const applied = applyIntegration(input({ clientId: "omo" }));
+    expect(applied.ok).toBe(true);
+    const victim = join(dirname(home), "victim.json");
+    const original = '{"security":{"mode":"strict"}}\n';
+    writeFileSync(victim, original);
+    unlinkSync(configPath);
+    symlinkSync(victim, configPath);
+
+    const result = disableIntegration(input({ clientId: "omo" }));
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toBe("unsafe");
+    expect(readFileSync(victim, "utf8")).toBe(original);
+    expect(store.readRecords().omo).toBeDefined();
+  });
+
   test("removes only our block and leaves the rest byte-identical", () => {
     const configPath = installHermes();
     const original = "providers:\n  other:\n    api: http://elsewhere\nunknown_top: keep-me\n";
@@ -793,6 +991,219 @@ describe("disable", () => {
     expect(disableIntegration(input({ clientId: "kimi" })).ok).toBe(true);
     const after = Bun.TOML.parse(readFileSync(configPath, "utf8")) as { models?: Record<string, unknown> };
     expect(after.models).toEqual({ "opencodex/mine": { provider: "elsewhere" } });
+  });
+});
+
+describe("Kimi source preservation (#9152)", () => {
+  const original = [
+    "# user header",
+    "default_model = \"kimi-k3\"",
+    "",
+    "# >>> other-tool-hooks >>>",
+    "[[hooks]]",
+    "event = \"SessionStart\"",
+    "command = \"echo start\"",
+    "",
+    "[[hooks]]",
+    "event = \"Stop\"",
+    "command = \"echo stop\"",
+    "# <<< other-tool-hooks <<<",
+    "",
+  ].join("\n");
+
+  function installKimi(text: string): string {
+    mkdirSync(join(home, ".kimi-code"), { recursive: true });
+    const configPath = join(home, ".kimi-code", "config.toml");
+    writeFileSync(configPath, text);
+    return configPath;
+  }
+
+  test("apply and disable leave the user's comments and hook tables as written", () => {
+    const configPath = installKimi(original);
+    expect(applyIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    const applied = readFileSync(configPath, "utf8");
+    expect(applied.startsWith(original)).toBe(true);
+    expect(disableIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    expect(readFileSync(configPath, "utf8")).toBe(original);
+  });
+
+  test("another tool's block added after apply survives refresh and disable", () => {
+    const configPath = installKimi(original);
+    expect(applyIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    const sibling = "# >>> late-tool >>>\n[[hooks]]\nevent = \"UserPromptSubmit\"\n# <<< late-tool <<<\n";
+    writeFileSync(configPath, `${readFileSync(configPath, "utf8")}\n${sibling}`);
+    expect(refreshIntegration(input({ clientId: "kimi", models: MODELS.slice(1) })).ok).toBe(true);
+    const refreshed = readFileSync(configPath, "utf8");
+    expect(refreshed.startsWith(original)).toBe(true);
+    expect(refreshed.endsWith(sibling)).toBe(true);
+    expect(refreshed).not.toContain("claude-opus-4-8");
+    expect(disableIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    expect(readFileSync(configPath, "utf8")).toBe(`${original}\n${sibling}`);
+  });
+
+  test("table-looking lines in a user's multiline Kimi string survive apply and disable", () => {
+    const text = `note = '''\n[providers.opencodex]\n# part of the note\n'''\n${original}`;
+    const configPath = installKimi(text);
+    const request = input({ clientId: "kimi" });
+    expect(applyIntegration(request).ok).toBe(true);
+    expect(readFileSync(configPath, "utf8").startsWith(text)).toBe(true);
+    expect(disableIntegration(request).ok).toBe(true);
+    expect(readFileSync(configPath, "utf8")).toBe(text);
+  });
+
+  test("disable cleans up a file the whole-document writer left behind", () => {
+    const configPath = installKimi(original);
+    expect(applyIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    const rerendered = serializeDocument(Bun.TOML.parse(readFileSync(configPath, "utf8")), "toml");
+    expect(rerendered).toContain("[providers]\n[providers.opencodex]");
+    writeFileSync(configPath, rerendered);
+    expect(disableIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    expect(Bun.TOML.parse(readFileSync(configPath, "utf8"))).toEqual(Bun.TOML.parse(original));
+  });
+
+  test("trailing blank lines in the user's file survive apply and disable", () => {
+    const padded = `${original}\n\n`;
+    const configPath = installKimi(padded);
+    expect(applyIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    expect(readFileSync(configPath, "utf8").startsWith(padded)).toBe(true);
+    expect(disableIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    expect(readFileSync(configPath, "utf8")).toBe(padded);
+  });
+
+  test("disable keeps a comment the user put on a parent table header", () => {
+    const configPath = installKimi(original);
+    expect(applyIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    const rerendered = serializeDocument(Bun.TOML.parse(readFileSync(configPath, "utf8")), "toml")
+      .replace("[providers]\n", "[providers] # mine\n");
+    writeFileSync(configPath, rerendered);
+    expect(disableIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    const after = readFileSync(configPath, "utf8");
+    expect(after).toContain("[providers] # mine");
+    expect(after).not.toContain("opencodex");
+  });
+
+  test("an overwrite refuses a provider table it cannot replace in place", () => {
+    const inline = `providers = { opencodex = { type = "openai" } }\n${original}`;
+    const configPath = installKimi(inline);
+    const result = overwriteIntegration(input({ clientId: "kimi" }));
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toBe("unsafe");
+    expect(readFileSync(configPath, "utf8")).toBe(inline);
+  });
+
+  test("refuses refresh or disable when a user added a comment inside a managed table", () => {
+    const configPath = installKimi(original);
+    expect(applyIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    const commented = readFileSync(configPath, "utf8").replace(
+      "[providers.opencodex]\n",
+      "[providers.opencodex]\n# keep my note\n",
+    );
+    writeFileSync(configPath, commented);
+    const refreshed = refreshIntegration(input({ clientId: "kimi", models: MODELS.slice(1) }));
+    expect(refreshed.ok).toBe(false);
+    if (!refreshed.ok) expect(refreshed.reason).toBe("unsafe");
+    expect(readFileSync(configPath, "utf8")).toBe(commented);
+    const disabled = disableIntegration(input({ clientId: "kimi" }));
+    expect(disabled.ok).toBe(false);
+    if (!disabled.ok) expect(disabled.reason).toBe("unsafe");
+    expect(readFileSync(configPath, "utf8")).toBe(commented);
+  });
+
+  test.each(['"""', "'''"])("keeps comments after a %s string in a managed Kimi table", delimiter => {
+    const configPath = installKimi(original);
+    const request = input({ clientId: "kimi" });
+    expect(applyIntegration(request).ok).toBe(true);
+    const ownership = store.readRecords();
+    const applied = readFileSync(configPath, "utf8");
+    const edited = applied.replace('type = "openai"', `type = ${delimiter}\nopenai${delimiter} # keep my note`);
+    expect(edited).not.toBe(applied);
+    expect(Bun.TOML.parse(edited)).toEqual(Bun.TOML.parse(applied));
+    writeFileSync(configPath, edited);
+    expect(refreshIntegration(input({ clientId: "kimi", models: MODELS.slice(1) }))).toMatchObject({ ok: false, reason: "unsafe" });
+    expect(disableIntegration(request)).toMatchObject({ ok: false, reason: "unsafe" });
+    expect(readFileSync(configPath, "utf8")).toBe(edited);
+    expect(store.readRecords()).toEqual(ownership);
+  });
+
+  test("disables Kimi with a hash inside a managed multiline string", () => {
+    const configPath = installKimi(original);
+    const request = input({ clientId: "kimi", models: [{ ...MODELS[0]!, displayName: "Model #1" }] });
+    expect(applyIntegration(request).ok).toBe(true);
+    const applied = readFileSync(configPath, "utf8");
+    const edited = applied.replace('display_name = "Model #1"', 'display_name = """\nModel #1"""');
+    expect(edited).not.toBe(applied);
+    expect(Bun.TOML.parse(edited)).toEqual(Bun.TOML.parse(applied));
+    writeFileSync(configPath, edited);
+    expect(disableIntegration(request).ok).toBe(true);
+    expect(readFileSync(configPath, "utf8")).toBe(original);
+  });
+
+  test("preserves CRLF line endings, absent trailing newline, and surrounding blank lines", () => {
+    const crlf = original.replace(/\n/g, "\r\n");
+    const crlfPath = installKimi(crlf);
+    expect(applyIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    const appliedCrlf = readFileSync(crlfPath, "utf8");
+    expect(appliedCrlf.startsWith(crlf)).toBe(true);
+    expect(appliedCrlf.replace(/\r\n/g, "")).not.toContain("\n");
+    expect(disableIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    expect(readFileSync(crlfPath, "utf8")).toBe(crlf);
+
+    const noNewline = 'default_model = "kimi-k3"';
+    const noNewlinePath = installKimi(noNewline);
+    expect(applyIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    expect(refreshIntegration(input({ clientId: "kimi", models: MODELS.slice(1) })).ok).toBe(true);
+    expect(disableIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    expect(readFileSync(noNewlinePath, "utf8")).toBe(noNewline);
+
+    // Removing the blank separator before the managed block after apply must NOT strip
+    // the preceding user line's trailing newline on disable when the file originally had one.
+    const compactPath = installKimi(original);
+    expect(applyIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    writeFileSync(compactPath, readFileSync(compactPath, "utf8").replace(`${original}\n[providers.opencodex]`, `${original}[providers.opencodex]`));
+    expect(disableIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    expect(readFileSync(compactPath, "utf8")).toBe(original);
+
+    // Trailing blank lines added after the final managed table stay after it on refresh.
+    const trailingPath = installKimi(original);
+    expect(applyIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    writeFileSync(trailingPath, `${readFileSync(trailingPath, "utf8")}\n\n`);
+    expect(refreshIntegration(input({ clientId: "kimi", models: MODELS.slice(1) })).ok).toBe(true);
+    const refreshedTrailing = readFileSync(trailingPath, "utf8");
+    expect(refreshedTrailing.startsWith(`${original}\n[providers.opencodex]`)).toBe(true);
+    expect(refreshedTrailing.endsWith("\n\n\n")).toBe(true);
+    expect(disableIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    expect(readFileSync(trailingPath, "utf8")).toBe(`${original}\n\n`);
+
+    const sibling = "# >>> late-tool >>>\n[[hooks]]\nevent = \"Stop\"\n# <<< late-tool <<<\n";
+    const blankPath = installKimi(original);
+    expect(applyIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    writeFileSync(blankPath, `${readFileSync(blankPath, "utf8")}\n\n${sibling}`);
+    expect(refreshIntegration(input({ clientId: "kimi", models: MODELS.slice(1) })).ok).toBe(true);
+    expect(readFileSync(blankPath, "utf8").endsWith(`\n\n\n${sibling}`)).toBe(true);
+    expect(disableIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    expect(readFileSync(blankPath, "utf8")).toBe(`${original}\n\n${sibling}`);
+
+    // Overwriting a pre-existing managed table in a newline-less file must not strip the
+    // preceding user line's newline on disable.
+    const existingNoEof = 'default_model = "kimi-k3"\n\n[providers.opencodex]\ntype = "old"';
+    const overwritePath = installKimi(existingNoEof);
+    expect(overwriteIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    expect(disableIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    expect(readFileSync(overwritePath, "utf8")).toBe('default_model = "kimi-k3"\n');
+
+    // Adding a sibling line before the managed block after an initial append to a newline-less
+    // file invalidates the EOF provenance, so disable keeps the new sibling's trailing newline.
+    const editedBeforePath = installKimi(noNewline);
+    expect(applyIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    writeFileSync(
+      editedBeforePath,
+      readFileSync(editedBeforePath, "utf8").replace(
+        `${noNewline}\n\n[providers.opencodex]`,
+        `${noNewline}\ntheme = "dark"\n\n[providers.opencodex]`,
+      ),
+    );
+    expect(disableIntegration(input({ clientId: "kimi" })).ok).toBe(true);
+    expect(readFileSync(editedBeforePath, "utf8")).toBe(`${noNewline}\ntheme = "dark"\n`);
   });
 });
 
@@ -881,6 +1292,15 @@ describe("OMP source preservation", () => {
 });
 
 describe("DSH source preservation", () => {
+  test("the default catalog refresh updates an already-owned DSH block", async () => {
+    const path = installDsh();
+    const first = input({ clientId: "dsh" });
+    expect(applyIntegration(first).ok).toBe(true);
+    const models = [...MODELS, { namespaced: "openai/new-model", provider: "openai", id: "new-model" }];
+    expect(await refreshOwnedCatalogIntegrations({ ...first, models })).toEqual([{ client: "dsh", ok: true, changed: true }]);
+    expect(readFileSync(path, "utf8")).toContain("openai/new-model");
+  });
+
   test("preserves defaults, namespaces, providers, comments, and formatting through refresh and disable", () => {
     const configPath = installDsh();
     const original = [
@@ -1035,6 +1455,24 @@ describe("Hermes source preservation", () => {
 });
 
 describe("restore", () => {
+  test.skipIf(process.platform === "win32")("refuses a symlinked managed target and leaves its target alone", () => {
+    const configPath = installOmo();
+    const applied = applyIntegration(input({ clientId: "omo" }));
+    expect(applied.ok).toBe(true);
+    const opId = store.listOperations("omo")[0]!.opId;
+    const victim = join(dirname(home), "victim.json");
+    const original = '{"security":{"mode":"strict"}}\n';
+    writeFileSync(victim, original);
+    unlinkSync(configPath);
+    symlinkSync(victim, configPath);
+
+    const result = restoreIntegration({ ...input({ clientId: "omo" }), opId });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toBe("unsafe");
+    expect(readFileSync(victim, "utf8")).toBe(original);
+  });
+
   test("undoes an apply back to the exact prior bytes", () => {
     const configPath = installHermes();
     const original = "providers:\n  other:\n    api: http://elsewhere\n";
@@ -1131,7 +1569,6 @@ describe("nothing leaks", () => {
       expect(result.reason).toBe("write_failed");
       expect(result.message).toContain("rolled back");
     }
-    // The file is back to what it was; no half-applied state survives.
     expect(readFileSync(configPath, "utf8")).toBe(original);
     expect(store.listOperations("gajae")).toHaveLength(0);
   });
@@ -1246,12 +1683,6 @@ describe("nothing leaks", () => {
 });
 
 describe("overwriting a conflict on purpose", () => {
-  /*
-   * Conflict was a dead end. The writer refused unconditionally, the GUI locked
-   * the switch, and the only way forward was editing the file by hand -- the
-   * thing a dashboard exists to avoid. These prove the escape hatch is real AND
-   * that it stays narrow: it waives the conflict refusal and nothing else.
-   */
 
   test("replaces a block we did not write, and the original is restorable", () => {
     const configPath = installHermes();
@@ -1303,12 +1734,6 @@ describe("overwriting a conflict on purpose", () => {
     const after = readFileSync(configPath, "utf8");
     expect(after).not.toContain("api_mode: user_edited");
     expect(after).toContain("api_mode: chat_completions");
-    /*
-     * A foreign-edit force drops what the PREVIOUS record owned before merging,
-     * the same way a stale refresh does. Without that, a path the old record
-     * covered and the new one does not would be stranded, unremovable by any
-     * later disable -- so disable has to return the file to a clean absence.
-     */
     expect(disableIntegration(input()).ok).toBe(true);
     expect(readFileSync(configPath, "utf8")).not.toContain("opencodex");
   });
@@ -1406,5 +1831,122 @@ describe("overwriting a conflict on purpose", () => {
     expect(after.providers["opencodex-legacy"]).toBeUndefined();
     expect(after.providers.opencodex).toBeDefined();
     expect(store.readRecords().opencode!.fragmentPaths).not.toContainEqual(["providers", "opencodex-legacy"]);
+  });
+});
+
+describe("integration write ownership guard (#4197)", () => {
+  const target = "/srv/dsh-data/settings.yaml";
+
+  test("refuses to replace a file owned by another uid", () => {
+    expect(() => assertIntegrationWriteOwnership(target, {
+      effectiveUid: () => 1000,
+      ownerUid: () => 987,
+    })).toThrow(/belongs to uid 987 while opencodex runs as uid 1000/);
+  });
+
+  test("names the path and both uids so the operator can act on it", () => {
+    let message = "";
+    try {
+      assertIntegrationWriteOwnership(target, { effectiveUid: () => 1000, ownerUid: () => 987 });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain(target);
+    expect(message).toContain("transfer ownership");
+  });
+
+  test("allows a file this process already owns", () => {
+    expect(() => assertIntegrationWriteOwnership(target, {
+      effectiveUid: () => 1000,
+      ownerUid: () => 1000,
+    })).not.toThrow();
+  });
+
+  test("allows an absent target, which has no owner to dispossess", () => {
+    expect(() => assertIntegrationWriteOwnership(target, {
+      effectiveUid: () => 1000,
+      ownerUid: () => undefined,
+    })).not.toThrow();
+  });
+
+  test("skips the check where the runtime exposes no effective uid", () => {
+    // Windows reaches the write through hardenSecretPath instead; a uid comparison there would be
+    // a guess, and a guess that refuses is worse than no guard.
+    expect(() => assertIntegrationWriteOwnership(target, {
+      effectiveUid: () => undefined,
+      ownerUid: () => 987,
+    })).not.toThrow();
+  });
+});
+
+describe("the managed file size bound", () => {
+  test("reports the retained backup if an oversized write cannot clean it up", () => {
+    const configPath = join(home, ".pi", "agent", "models.json");
+    mkdirSync(dirname(configPath), { recursive: true });
+    const seed = `{"pad":"${"x".repeat(4 * 1024 * 1024 - 256)}"}\n`;
+    writeFileSync(configPath, seed);
+    const result = applyIntegration(input({
+      clientId: "pi",
+      store: { ...store, discardUncommittedSnapshot: () => { throw new Error("cleanup denied"); } },
+    }));
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toBe("write_failed");
+      expect(result.message).toContain("could not remove the unused backup: cleanup denied");
+      expect(readFileSync(result.snapshotPath!, "utf8")).toBe(seed);
+    }
+    expect(readFileSync(configPath, "utf8")).toBe(seed);
+    expect(store.countSnapshots("pi")).toBe(1);
+    expect(store.listOperations("pi")).toEqual([]);
+  });
+
+  test("a serialized write past the read bound refuses and leaves the file alone", () => {
+    const configPath = installPi();
+    /*
+     * Just under the bound, so status and the compare-before-commit recheck
+     * still read it, while the merged document lands past it. The write must
+     * refuse: landing it would leave a config the same seam then refuses to
+     * read, stranding the integration against its own file.
+     */
+    const seed = `{"pad":"${"x".repeat(4 * 1024 * 1024 - 256)}"}\n`;
+    writeFileSync(configPath, seed);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = applyIntegration(input({ clientId: "pi" }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.reason).toBe("write_failed");
+        expect(result.snapshotPath).toBeUndefined();
+      }
+      expect(store.countSnapshots("pi")).toBe(0);
+      expect(store.listOperations("pi")).toEqual([]);
+    }
+    expect(readFileSync(configPath, "utf8")).toBe(seed);
+    expect(readIntegrationState(input({ clientId: "pi" })).state).toBe("absent");
+  });
+});
+
+describe("omo dialect opt-in (#7431)", () => {
+  const RESPONSES = { ...CONFIG, omoClientExport: { api: "openai-responses" } } as OcxConfig;
+  const FOREIGN = { baseUrl: "http://elsewhere/v1", api: "anthropic-messages", apiKey: "OTHER_KEY", models: [] };
+
+  test("refresh keeps the Responses dialect and leaves foreign provider rows alone", () => {
+    const configPath = installOmo();
+    writeFileSync(configPath, JSON.stringify({ providers: { other: FOREIGN } }, null, 2) + "\n");
+    expect(applyIntegration(input({ clientId: "omo", config: RESPONSES })).ok).toBe(true);
+    const refreshed = refreshIntegration(input({ clientId: "omo", config: RESPONSES }));
+    expect(refreshed.ok).toBe(true);
+    const written = JSON.parse(readFileSync(configPath, "utf8"));
+    expect(written.providers.opencodex.api).toBe("openai-responses");
+    expect(written.providers.other).toEqual(FOREIGN);
+  });
+
+  test("dropping the opt-in writes Chat again on the next refresh, and disable keeps foreign rows", () => {
+    const configPath = installOmo();
+    writeFileSync(configPath, JSON.stringify({ providers: { other: FOREIGN } }, null, 2) + "\n");
+    expect(applyIntegration(input({ clientId: "omo", config: RESPONSES })).ok).toBe(true);
+    expect(refreshIntegration(input({ clientId: "omo" })).ok).toBe(true);
+    expect(JSON.parse(readFileSync(configPath, "utf8")).providers.opencodex.api).toBe("openai-completions");
+    expect(disableIntegration(input({ clientId: "omo" })).ok).toBe(true);
+    expect(JSON.parse(readFileSync(configPath, "utf8")).providers).toEqual({ other: FOREIGN });
   });
 });

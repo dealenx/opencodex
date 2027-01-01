@@ -1,22 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { CURSOR_SEEN_WINDOW_MS } from "../../../../src/integrations/client-contract";
 import { useDataSurface } from "../../data-surface";
 import { DataSurfaceSkeleton } from "../../components/data-surface";
+import { StatusPill } from "../../components/shared/StatusPill";
 import { formatTokens } from "../../format-tokens";
 import { navigateHash } from "../../hash-routing";
-import { useI18n, useT, type TKey } from "../../i18n/shared";
+import { useI18n, useT, type TKey } from "../../i18n/translation-context";
 import { Notice } from "../../ui";
 import { formatRelativeTime, relativeTimeLabelsFromT } from "../../provider-workspace/usage";
-import { CURSOR_SEEN_WINDOW_MS, loadCursorIntegrationStatus, type CursorIntegrationStatus } from "./cursor-api";
-
-/**
- * The Cursor tab is a read-only companion, not a switch.
- *
- * Cursor Private Inference keeps its gateway settings in a SQLite database the running app
- * rewrites and its API key in the OS keychain, both out of bounds for this proxy. So the page
- * does the three things it can do honestly: say which Cursor builds are installed, hand the
- * user the two values Cursor's own form wants, and report whether a Cursor client has called
- * us since the proxy started. Everything shown is a GET of one status route.
- */
+import { loadCursorIntegrationStatus, loadCursorLocalInstaller, type CursorIntegrationStatus, type CursorLocalInstaller } from "./cursor-api";
 
 function CopyValue({ value, label }: { value: string; label: string }) {
   const t = useT();
@@ -40,6 +32,9 @@ function CopyValue({ value, label }: { value: string; label: string }) {
       <button type="button" className="btn btn-ghost btn-sm" onClick={() => void copy()} aria-label={`${t("integrations.cursor.copy")} ${label}`}>
         {t(copied ? "integrations.cursor.copied" : "integrations.cursor.copy")}
       </button>
+      <span className="sr-only" role="status" aria-live="polite">
+        {copied ? t("integrations.cursor.copied") : ""}
+      </span>
     </div>
   );
 }
@@ -49,13 +44,49 @@ function DetectionRow({ labelKey, installed, path, version }: { labelKey: TKey; 
   return (
     <div className="cursor-detect-row" data-installed={installed ? "true" : "false"}>
       <span className="cursor-detect-name">{t(labelKey)}</span>
-      <span className={`badge ${installed ? "badge-green" : "badge-muted"}`}>
+      <StatusPill surface="legacy" tone={installed ? "ok" : "muted"}>
         {t(installed ? "integrations.cursor.detected" : "integrations.cursor.notFound")}
-      </span>
+      </StatusPill>
       {installed && path && (
         <span className="cursor-detect-path muted">{version ? `${version} · ` : ""}{path}</span>
       )}
     </div>
+  );
+}
+
+function CursorInstallerLookup({ apiBase }: { apiBase: string }) {
+  const t = useT();
+  const [state, setState] = useState<"idle" | "checking" | "done">("idle");
+  const [hint, setHint] = useState<CursorLocalInstaller | null>(null);
+  const controller = useRef<AbortController | null>(null);
+  useEffect(() => () => controller.current?.abort(), []);
+  const check = async () => {
+    controller.current?.abort();
+    const current = new AbortController();
+    controller.current = current;
+    setState("checking");
+    const result = await loadCursorLocalInstaller(apiBase, current.signal);
+    if (current.signal.aborted) return;
+    setHint(result);
+    setState("done");
+  };
+  if (state === "done" && hint?.available && hint.url !== null) {
+    return (
+      <span data-cursor-installer-hint>
+        {t("integrations.cursor.installerIntro", { version: hint.version ?? t("integrations.cursor.unknownVersion") })}
+        {" "}
+        <a href={hint.url} target="_blank" rel="noreferrer" data-cursor-installer-url>{t("integrations.cursor.installerOpen")}</a>
+        .
+      </span>
+    );
+  }
+  return (
+    <>
+      {state === "done" && <span data-cursor-installer-unavailable>{t("integrations.cursor.installerUnavailable")} </span>}
+      <button type="button" className="btn btn-ghost btn-sm" onClick={() => void check()} disabled={state === "checking"} data-cursor-installer-check>
+        {t(state === "checking" ? "integrations.cursor.installerChecking" : "integrations.cursor.installerCheck")}
+      </button>
+    </>
   );
 }
 
@@ -103,6 +134,14 @@ export default function CursorIntegrationPage({ apiBase, active }: { apiBase: st
                 {t(status.regularCursor.installed ? "integrations.cursor.regularOnly" : "integrations.cursor.nothingFound")}
                 {" "}
                 <a href={status.guideUrl} target="_blank" rel="noreferrer" data-cursor-guide="notice">{t("integrations.cursor.guide")}</a>
+                {status.regularCursor.installed && (
+                  <>
+                    {" "}
+                    <span data-cursor-installer>
+                      <CursorInstallerLookup apiBase={apiBase} />
+                    </span>
+                  </>
+                )}
               </Notice>
             )}
           </div>
@@ -129,9 +168,9 @@ export default function CursorIntegrationPage({ apiBase, active }: { apiBase: st
             {status.lastSeen
               ? (
                 <p>
-                  <span className={`badge ${sampledAt - status.lastSeen.at < CURSOR_SEEN_WINDOW_MS ? "badge-green" : "badge-muted"}`}>
+                  <StatusPill surface="legacy" tone={sampledAt - status.lastSeen.at < CURSOR_SEEN_WINDOW_MS ? "ok" : "muted"}>
                     {t("integrations.cursor.seen", { time: formatRelativeTime(status.lastSeen.at, labels, sampledAt), ua: status.lastSeen.userAgent })}
-                  </span>
+                  </StatusPill>
                 </p>
               )
               : <p className="muted">{t("integrations.cursor.neverSeen")}</p>}
@@ -146,50 +185,53 @@ export default function CursorIntegrationPage({ apiBase, active }: { apiBase: st
                   })
                 : t("integrations.cursor.ladderFromStatic")}
             </p>
-            <table className="cursor-model-table">
-              <thead>
-                <tr>
-                  <th>{t("integrations.cursor.colModel")}</th>
-                  <th>{t("integrations.cursor.colReasoning")}</th>
-                  <th>{t("integrations.cursor.colContext")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {status.models.map(model => (
-                  <tr key={model.id}>
-                    <td><code>{model.id}</code></td>
-                    <td>
-                      {model.reasoning
-                        ? model.reasoning.join(" · ")
-                        : (
-                          <>
-                            <span
-                              className="cursor-no-control"
-                              title={t("integrations.cursor.noControlTitle")}
-                              aria-label={t("integrations.cursor.noControlTitle")}
-                            >
-                              {t("integrations.cursor.noControl")}
-                            </span>
-                            {model.effortRows.length > 0
-                              ? (
-                                <span className="cursor-effort-rows">
-                                  {t(
-                                    model.effortRows.length === 1
-                                      ? "integrations.cursor.effortRowsOne"
-                                      : "integrations.cursor.effortRowsMany",
-                                    { n: model.effortRows.length },
-                                  )}
-                                </span>
-                              )
-                              : <span className="cursor-effort-rows muted">{t("integrations.cursor.effortRowsOff")}</span>}
-                          </>
-                        )}
-                    </td>
-                    <td>{model.context ? `${formatTokens(model.context.defaultWindow, locale)} · ${formatTokens(model.context.longWindow, locale)}` : t("integrations.cursor.singleWindow")}</td>
+            <div className="tbl-wrap">
+              <table className="cursor-model-table">
+                <thead>
+                  <tr>
+                    <th>{t("integrations.cursor.colModel")}</th>
+                    <th>{t("integrations.cursor.colReasoning")}</th>
+                    <th>{t("integrations.cursor.colContext")}</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {status.models.map(model => (
+                    <tr key={model.id}>
+                      <td><code>{model.id}</code></td>
+                      <td>
+                        {model.reasoning
+                          ? model.reasoning.join(" · ")
+                          : (
+                            <>
+                              <span
+                                role="note"
+                                className="cursor-no-control"
+                                title={t("integrations.cursor.noControlTitle")}
+                                aria-label={t("integrations.cursor.noControlTitle")}
+                              >
+                                {t("integrations.cursor.noControl")}
+                              </span>
+                              {model.effortRows.length > 0
+                                ? (
+                                  <span className="cursor-effort-rows">
+                                    {t(
+                                      model.effortRows.length === 1
+                                        ? "integrations.cursor.effortRowsOne"
+                                        : "integrations.cursor.effortRowsMany",
+                                      { n: model.effortRows.length },
+                                    )}
+                                  </span>
+                                )
+                                : <span className="cursor-effort-rows muted">{t("integrations.cursor.effortRowsOff")}</span>}
+                            </>
+                          )}
+                      </td>
+                      <td>{model.context ? `${formatTokens(model.context.defaultWindow, locale)} · ${formatTokens(model.context.longWindow, locale)}` : t("integrations.cursor.singleWindow")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
             {status.models.some(model => model.tableLess) && (
               <p className="muted" data-cursor-tableless-hint>{t("integrations.cursor.tableLessHint")}</p>
             )}

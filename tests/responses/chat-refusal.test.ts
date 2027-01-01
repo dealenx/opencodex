@@ -9,6 +9,7 @@ import { jsonCompletionSse, nativeChatSse } from "../../src/server/chat-native-s
 import type { OcxConfig } from "../../src/types";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { resetProviderRequestPacingForTest } from "../../src/providers/request-pacing";
 
 type Rec = Record<string, unknown>;
@@ -79,9 +80,6 @@ function expectFailure(wire: string, code: string) {
   expect(wire).not.toContain("data: [DONE]");
 }
 
-// Independent oracle: OpenAI SDK ChatCompletionMessage.refusal: string | null,
-// Choice.Delta.refusal?: string | null; Responses refusal.delta.delta and
-// refusal.done.refusal, keyed by raw output_index/content_index. All text is inert.
 describe("Chat refusal projection", () => {
   test("JSON keeps ordered refusal separate from answer, reasoning and tools", () => {
     const completion = responsesJsonToChatCompletion({ output: [
@@ -394,19 +392,23 @@ describe("Chat refusal collection and native serialization", () => {
   });
 });
 
-// Handler coverage uses only an external fetch stub, never a mocked converter/handler.
-// It also exercises #3770's shared JSON fallback after the parent commit is applied.
 describe("refusal handler delivery matrix", () => {
   const originalFetch = globalThis.fetch;
   let isolatedHome: IsolatedCodexHome | undefined;
   let previousOcxHome: string | undefined;
+  let releaseSpendHome: (() => void) | undefined;
   beforeEach(() => {
     previousOcxHome = process.env.OPENCODEX_HOME;
     isolatedHome = installIsolatedCodexHome("ocx-refusal-fixture-");
     process.env.OPENCODEX_HOME = isolatedHome.path;
+    // Taken after this matrix installs its home so direct Chat dispatch owns that journal.
+    releaseSpendHome = acquireOwnedSpendHome();
     globalThis.fetch = (async () => { throw new Error("unstubbed external transport"); }) as typeof fetch;
   });
   afterEach(() => {
+    // Released before the matrix restores its home so no live database survives teardown.
+    releaseSpendHome?.();
+    releaseSpendHome = undefined;
     globalThis.fetch = originalFetch;
     resetProviderRequestPacingForTest();
     if (previousOcxHome === undefined) delete process.env.OPENCODEX_HOME;

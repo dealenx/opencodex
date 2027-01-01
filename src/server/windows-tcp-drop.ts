@@ -5,7 +5,7 @@
 import { dlopen, ptr, type Pointer } from "bun:ffi";
 import { execFileSync } from "node:child_process";
 
-export type TcpQuad = {
+type TcpQuad = {
   localAddr: string;
   localPort: number;
   remoteAddr: string;
@@ -13,8 +13,7 @@ export type TcpQuad = {
   state: string;
 };
 
-/** Parse netstat -ano rows whose local address uses `port`. Exported for tests. */
-export function parseTcpQuadsForLocalPort(output: string, port: number): TcpQuad[] {
+export function parseTcpQuadsForLocalPort(output: string, port: number, ownerPids?: readonly number[]): TcpQuad[] {
   const rows: TcpQuad[] = [];
   const portSuffix = `:${port}`;
   for (const rawLine of output.split(/\r?\n/)) {
@@ -26,6 +25,10 @@ export function parseTcpQuadsForLocalPort(output: string, port: number): TcpQuad
     const remote = parts[2]!;
     const state = parts[3]!;
     if (!local.endsWith(portSuffix) && !local.endsWith(`]:${port}`)) continue;
+    if (ownerPids !== undefined) {
+      const rowPid = Number(parts[4]);
+      if (!Number.isSafeInteger(rowPid) || !ownerPids.includes(rowPid)) continue;
+    }
     const localAddr = stripPort(local, port);
     const remoteParsed = splitHostPort(remote);
     if (!localAddr || !remoteParsed) continue;
@@ -74,7 +77,7 @@ export function isBareIpv6Address(addr: string): boolean {
   return host.includes(":");
 }
 
-export type WindowsTcpDropResult = {
+type WindowsTcpDropResult = {
   /** Successful SetTcpEntry(DELETE_TCB) calls for IPv4 rows. */
   dropped: number;
   /** IPv6 (or unparseable) rows skipped — never coerced into IPv4 wildcards. */
@@ -131,13 +134,12 @@ function readNetstatAno(): string {
   }
 }
 
-/**
- * Force-delete IPv4 TCP rows bound to `localPort` via SetTcpEntry(DELETE_TCB).
- * Does not kill foreign processes — only resets sockets so the listen port can bind again.
- * Bare IPv6 rows (`::1`, `::`, etc.) are skipped (not coerced into IPv4 wildcards);
- * IPv6 TCB reclamation is unsupported on this path.
- */
-export function dropWindowsTcpRowsForLocalPort(port: number): WindowsTcpDropResult {
+/** Force-delete IPv4 TCP rows bound to `localPort` via SetTcpEntry(DELETE_TCB). */
+export function dropWindowsTcpRowsForLocalPort(
+  port: number,
+  mayMutate?: () => boolean,
+  ownerPids?: readonly number[],
+): WindowsTcpDropResult {
   if (process.platform !== "win32" || !Number.isFinite(port) || port <= 0) {
     return { dropped: 0, skippedIpv6: 0, accessDenied: 0 };
   }
@@ -151,7 +153,7 @@ export function dropWindowsTcpRowsForLocalPort(port: number): WindowsTcpDropResu
     return { dropped: 0, skippedIpv6: 0, accessDenied: 0 };
   }
 
-  const rows = parseTcpQuadsForLocalPort(output, Math.trunc(port));
+  const rows = parseTcpQuadsForLocalPort(output, Math.trunc(port), ownerPids);
   let dropped = 0;
   let skippedIpv6 = 0;
   let accessDenied = 0;
@@ -171,8 +173,10 @@ export function dropWindowsTcpRowsForLocalPort(port: number): WindowsTcpDropResu
     view.setUint32(8, htons(row.localPort), true);
     view.setUint32(12, remoteDw, true);
     view.setUint32(16, htons(row.remotePort), true);
+    const pointer = ptr(buf);
+    if (mayMutate && mayMutate() !== true) throw Object.assign(new Error("TCP deletion refused"), { code: "EUPDATEAUTHORITY" });
     try {
-      const rc = setTcpEntry(ptr(buf));
+      const rc = setTcpEntry(pointer);
       if (rc === 0) dropped += 1;
       // 5 = ERROR_ACCESS_DENIED, 317 = non-elevated SetTcpEntry (MSDN).
       else if (rc === 5 || rc === 317) accessDenied += 1;

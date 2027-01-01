@@ -16,6 +16,10 @@ import {
   CURSOR_TOOL_BYTES_LIMIT,
   CURSOR_TOOL_COUNT_LIMIT,
 } from "../../../src/adapters/cursor/request-builder";
+import {
+  clearCursorThreadContinuityForTests,
+  rememberCursorThreadConversation,
+} from "../../../src/adapters/cursor/thread-continuity";
 import { cursorCheckpointModelAffinityId } from "../../../src/adapters/cursor/discovery";
 import { cursorMcpToolsEncodedSize } from "../../../src/adapters/cursor/tool-definitions";
 import { encodeCursorCallId, resetCursorCallIdProvenanceForTests } from "../../../src/adapters/cursor/call-id";
@@ -77,6 +81,66 @@ describe("Cursor request builder", () => {
     });
 
     expect(continuation.conversationId).toBe(initial.conversationId);
+  });
+
+  test("thread remint override wins over a stale stored Cursor conversation id", () => {
+    // Only the remint path writes the thread store, so a stored id that disagrees with it is
+    // the pre-remint value. Preferring the stored id let a second Responses chain in the same
+    // Codex thread keep resuming the conversation the previous turn rotated away from.
+    clearCursorThreadContinuityForTests();
+    rememberCursorThreadConversation("thread-poisoned", "cursor_fresh", "acct-sticky");
+    try {
+      const request = createCursorRequest({
+        ...base,
+        modelId: "cursor/grok-4.6",
+        _clientThreadId: "thread-poisoned",
+        _cursorConversationId: "cursor_stale",
+        _cursorIdentityScope: "acct-sticky",
+      });
+      expect(request.conversationId).toBe("cursor_fresh");
+    } finally {
+      clearCursorThreadContinuityForTests();
+    }
+  });
+
+  test("isolated helpers ignore the parent thread remint override", () => {
+    clearCursorThreadContinuityForTests();
+    rememberCursorThreadConversation("thread-poisoned", "cursor_fresh", "acct-sticky");
+    try {
+      const request = createCursorRequest({
+        ...base,
+        modelId: "cursor/grok-4.6",
+        _clientThreadId: "thread-poisoned",
+        _cursorConversationId: "cursor_parent",
+        _cursorIdentityScope: "acct-sticky",
+        _cursorIsolateConversation: true,
+      });
+      expect(request.conversationId).not.toBe("cursor_fresh");
+      expect(request.conversationId).not.toBe("cursor_parent");
+    } finally {
+      clearCursorThreadContinuityForTests();
+    }
+  });
+
+  test("a compaction turn keeps its own conversation id over the parent thread override", () => {
+    // Compaction never sets the isolate flag, so preferring the thread override unconditionally
+    // pulled the compaction turn onto the parent conversation. It carries its own id and is
+    // isolated in effect; the override exists to beat a STALE stored id, not this one.
+    clearCursorThreadContinuityForTests();
+    rememberCursorThreadConversation("thread-compaction", "cursor_parent_stable", "acct-compaction");
+    try {
+      const request = createCursorRequest({
+        ...base,
+        modelId: "cursor/grok-4.6",
+        _clientThreadId: "thread-compaction",
+        _cursorConversationId: "cursor_compaction_turn",
+        _cursorIdentityScope: "acct-compaction",
+        _compactionRequest: true,
+      });
+      expect(request.conversationId).toBe("cursor_compaction_turn");
+    } finally {
+      clearCursorThreadContinuityForTests();
+    }
   });
 
   test("uses a Cursor-only Desktop owner without widening Responses replay scope", () => {
@@ -660,7 +724,6 @@ describe("Cursor request builder", () => {
       mode: "required" as const,
       allowedTools: ["huge_tool", "shell_command", "apply_patch"],
     };
-    // Combined catalog exceeds the byte budget; shell+patch alone must still fit.
     expect(cursorMcpToolsEncodedSize([huge, shell, patch], choice)).toBeGreaterThan(CURSOR_TOOL_BYTES_LIMIT);
     expect(cursorMcpToolsEncodedSize([shell, patch], choice)).toBeLessThanOrEqual(CURSOR_TOOL_BYTES_LIMIT);
 
@@ -707,10 +770,6 @@ describe("Cursor request builder", () => {
 
 
   test("a deferred Cursor catalog stays inside the wire budget while a nested one does not (#1830)", () => {
-    // Why #1832 flips supports_search_tool for Cursor: with deferred discovery OFF, Codex
-    // inlines the whole MCP catalog into `exec.description` instead of leaving it callable
-    // through tool_search. This asserts the consequence in bytes, on the real serializer,
-    // rather than trusting the flag alone.
     const nestedCatalogText = Array.from({ length: 120 }, (_, index) =>
       `mcp__server_${index}__tool: ${"d".repeat(1_200)}`).join("\n");
 
@@ -729,7 +788,6 @@ describe("Cursor request builder", () => {
       parameters: { type: "object", properties: { id: { type: "string" } } },
     };
 
-    // Deferred: the advertised catalog serializes well inside the cap and keeps both tools.
     expect(cursorMcpToolsEncodedSize([execDeferred, wait], "auto")).toBeLessThanOrEqual(CURSOR_TOOL_BYTES_LIMIT);
     const deferred = applyCursorToolBudget([execDeferred, wait], "auto");
     expect(deferred.tools).toContain(execDeferred);
@@ -741,8 +799,6 @@ describe("Cursor request builder", () => {
   });
 
   test("the Responses execution bridge survives the budget even when it must be trimmed (#1830)", () => {
-    // #1830's symptom is a child whose advertised catalog has no Responses execution tool at
-    // all. Whatever else the budget drops, exec and wait have to be what is left.
     const filler = Array.from({ length: 60 }, (_, index) => ({
       name: `mcp_tool_${index}`,
       namespace: `mcp__server_${index}`,
@@ -1226,6 +1282,34 @@ describe("Cursor request builder", () => {
     expect(followUp.continuationMode).toBe("full-replay");
     expect(followUp.checkpointInvalidationReason).toBe("missing_ref");
     clearCursorCheckpointsForTests();
+  });
+
+  test("a changed final-output schema cannot reuse a prior Cursor checkpoint", () => {
+    clearCursorCheckpointsForTests();
+    try {
+      const parsed = { ...base, _cursorIdentityScope: "format-account", context: {
+        messages: [{ role: "user" as const, content: "assess", timestamp: 1 }],
+      }, options: { textFormat: { type: "json_object" as const } } };
+      const ref = commitCursorCheckpoint({
+        conversationId: "format-conversation", identityScope: "format-account", modelId: "default",
+        checkpointBytes: toBinary(ConversationStateStructureSchema, create(ConversationStateStructureSchema, { pendingToolCalls: ["format-fixture"] })),
+        coveredMessageCount: 1, prefixDigest: cursorCoveredPrefixDigest(parsed, 1),
+        systemDigest: cursorInstructionDigest(parsed),
+      });
+      const continuation = { ...parsed, _cursorConversationId: "format-conversation",
+        _providerContinuation: { cursor: { conversationId: "format-conversation", checkpointUsable: true, checkpointRef: ref } },
+      };
+      expect(createCursorRequest(continuation).continuationMode).toBe("checkpoint");
+      const changed = createCursorRequest({ ...continuation, options: { textFormat: {
+        type: "json_schema", schema: { type: "object", required: ["outcome"] },
+      } } });
+      expect(changed.continuationMode).toBe("full-replay");
+      expect(changed.checkpointInvalidationReason).toBe("lineage_mismatch");
+      const formatAsSystemText = createCursorRequest({ ...continuation, options: {},
+        context: { ...parsed.context, systemPrompt: [JSON.stringify(parsed.options.textFormat)] },
+      });
+      expect(formatAsSystemText.continuationMode).toBe("full-replay");
+    } finally { clearCursorCheckpointsForTests(); }
   });
 
   test("rejects a divergent branch and a changed system prompt", () => {

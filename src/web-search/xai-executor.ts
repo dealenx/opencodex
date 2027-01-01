@@ -1,3 +1,4 @@
+import { runOutsideTurnReplay } from "../lib/turn-replay-gate";
 /**
  * Execute ONE web search via a Grok sidecar through the STORED xai OAuth credential (#2188 L7).
  *
@@ -14,6 +15,7 @@ import type { OcxProviderConfig } from "../types";
 import { getValidAccessToken, publicOAuthAuthenticationErrorMessage } from "../oauth";
 import { applyUpstreamRecoveryInit, fetchWithResetRetry } from "../lib/upstream-retry";
 import { cancelBodyOnAbort, signalWithTimeout } from "../lib/abort";
+import { readBoundedResponseBytes } from "../lib/bounded-body";
 import { sidecarEnter } from "../lib/sidecar-tracker";
 import { redactSecretString } from "../lib/redact";
 import { MAX_SIDECAR_RESPONSE_BYTES, type WebSearchSource } from "./parse";
@@ -60,7 +62,7 @@ function isRec(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
-export async function runXaiWebSearch(
+async function runXaiWebSearchInHelperScope(
   query: string,
   providerName: string,
   provider: OcxProviderConfig,
@@ -110,14 +112,23 @@ export async function runXaiWebSearch(
         // Credential-bearing: never follow a redirect off the pinned origin.
         redirect: "manual",
       }, recovery)),
-      { abortSignal: linkedSignal.signal, label: "xai-web-search-sidecar" },
+      { replaySafe: true, abortSignal: linkedSignal.signal, label: "xai-web-search-sidecar" },
     );
     const detachBodyGuard = cancelBodyOnAbort(res.body, linkedSignal.signal);
     if (!res.ok) {
-      const t = await res.text().catch(() => "");
-      detachBodyGuard();
-      const entitlement = res.status === 401 || res.status === 403 ? " (Grok OAuth entitlement — re-run ocx login xai?)" : "";
-      return { text: "", sources: [], error: `xai sidecar HTTP ${res.status}${entitlement}: ${redactSecretString(t.slice(0, 200))}` };
+      try {
+        const bounded = await readBoundedResponseBytes(res, {
+          maxBytes: MAX_SIDECAR_RESPONSE_BYTES,
+          signal: linkedSignal.signal,
+        });
+        const detail = bounded.oversized
+          ? "response body exceeded byte bound"
+          : redactSecretString(new TextDecoder().decode(bounded.bytes).slice(0, 200));
+        const entitlement = res.status === 401 || res.status === 403 ? " (Grok OAuth entitlement — re-run ocx login xai?)" : "";
+        return { text: "", sources: [], error: `xai sidecar HTTP ${res.status}${entitlement}: ${detail}` };
+      } finally {
+        detachBodyGuard();
+      }
     }
     try {
       return await parseXaiResponsesSSE(res);
@@ -216,4 +227,9 @@ export async function parseXaiResponsesSSE(response: Response): Promise<SidecarO
   const outcome: SidecarOutcome = { text: finalText, sources: [...sourceUrls.values()] };
   if (error && finalText.length === 0) outcome.error = error;
   return outcome;
+}
+
+/** A search sidecar is a separate request: its refusals never seal the caller's turn (src/lib/turn-replay-gate.ts). */
+export function runXaiWebSearch(...args: Parameters<typeof runXaiWebSearchInHelperScope>): ReturnType<typeof runXaiWebSearchInHelperScope> {
+  return runOutsideTurnReplay(() => runXaiWebSearchInHelperScope(...args));
 }

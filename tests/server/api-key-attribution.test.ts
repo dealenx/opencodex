@@ -1,3 +1,5 @@
+import { runPassiveRead } from "../../src/lib/passive-read";
+import * as usageFilterIndexModule from "../../src/usage/filter-index";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,7 +10,7 @@ import { AUTH_MATRIX } from "../../src/server/auth-cors";
 import { clearApiKeyUsageCacheForTests, readApiKeyUsageRollup, rollupApiKeyUsage } from "../../src/server/management/api-key-usage";
 import { resetUsageAggregateCacheForTests } from "../../src/server/management/usage-aggregate-cache";
 import * as usageLedgerScannerModule from "../../src/usage/ledger-scanner";
-import { normalizeUsageEntryForTest, usageLogPath, type PersistedUsageEntry } from "../../src/usage/log";
+import { appendUsageEntry, normalizeUsageEntryForTest, usageLogPath, type PersistedUsageEntry } from "../../src/usage/log";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -70,6 +72,100 @@ afterEach(() => {
 });
 
 describe("attribution reaches usage.jsonl", () => {
+  test("data and raw admin keys cannot read dashboard-only device inventory", async () => {
+    saveConfig(remoteConfig());
+    const server = startServer(0);
+    try {
+      for (const [token, status] of [["ocx_data_attributionone", 401], [ADMIN_TOKEN, 403]] as const) {
+        const response = await fetch(new URL("/api/usage/devices", server.url), {
+          headers: { "x-opencodex-api-key": token },
+        });
+        expect(response.status).toBe(status);
+      }
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("unconfigured-key reports require a dashboard session", async () => {
+    saveConfig(remoteConfig());
+    const server = startServer(0);
+    try {
+      for (const [token, status] of [["ocx_data_attributionone", 401], [ADMIN_TOKEN, 403]] as const) {
+        const response = await fetch(new URL("/api/usage?client=all&device=unconfigured", server.url), {
+          headers: { "x-opencodex-api-key": token },
+        });
+        expect(response.status).toBe(status);
+      }
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("usage source filters reject ambiguous requests and echo the selected scope", async () => {
+    saveConfig(remoteConfig());
+    const now = Date.now();
+    const base = { timestamp: now, provider: "openai", model: "gpt-test", status: 200,
+      durationMs: 1, usageStatus: "unreported" as const };
+    appendUsageEntry({ ...base, requestId: "old" });
+    appendUsageEntry({ ...base, requestId: "keyed", client: "codex_cli", apiKeyId: "key-one" });
+    appendUsageEntry({ ...base, requestId: "unknown", client: "unknown" });
+    const server = startServer(0);
+    const get = (query: string) => fetch(new URL(`/api/usage?${query}`, server.url), {
+      headers: { "x-opencodex-api-key": ADMIN_TOKEN },
+    });
+    try {
+      const response = await get("range=7d&surface=all&client=codex&device=no-key");
+      expect(response.status).toBe(200);
+      const body = await response.json() as { summary: { requests: number }; sourceFilter: unknown; legacyUnclassifiedRequests: number };
+      expect(body.summary.requests).toBe(1);
+      expect(body.legacyUnclassifiedRequests).toBe(1);
+      expect(body.sourceFilter).toEqual({ client: "codex", device: { kind: "no-key" } });
+      for (const query of ["client=codex", "client=codex&device=no-key&apiKeyId=key-one",
+        "client=codex&device=all&surface=claude", "client=codex&device=all&jev=1",
+        "client=codex&device=all&failures=1", "client=codex&client=all&device=all"]) {
+        expect((await get(query)).status).toBe(400);
+      }
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("records only the classified inbound client on the request row", async () => {
+    saveConfig(remoteConfig());
+    const server = startServer(0);
+    try {
+      await fetch(new URL("/v1/chat/completions", server.url), {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-opencodex-api-key": "ocx_data_attributionone",
+          originator: "codex_cli_rs", "user-agent": "private-client-marker" },
+        body: JSON.stringify({ model: "test/gpt-test", messages: [{ role: "user", content: "hello" }] }),
+      });
+      expect(usageRows().at(-1)?.client).toBe("codex_cli");
+      expect(readFileSync(usageLogPath(), "utf8")).not.toContain("private-client-marker");
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("records established Claude and OpenCode user agents as app enums", async () => {
+    saveConfig(remoteConfig());
+    const server = startServer(0);
+    try {
+      for (const userAgent of ["claude-cli/2.1.282 (external, cli)",
+        "claude-cli/2.1.282 (external, claude-desktop)", "opencode/1.2.3 runtime/bun"]) {
+        await fetch(new URL("/v1/chat/completions", server.url), {
+          method: "POST", headers: { "content-type": "application/json", "x-opencodex-api-key": "ocx_data_attributionone", "user-agent": userAgent },
+          body: JSON.stringify({ model: "test/gpt-test", messages: [{ role: "user", content: "hello" }] }),
+        });
+      }
+      expect(usageRows().slice(-3).map(row => row.client)).toEqual(["claude_code", "claude_desktop", "opencode"]);
+      expect(readFileSync(usageLogPath(), "utf8")).not.toContain("runtime/bun");
+    } finally {
+      await server.stop(true);
+    }
+  });
+
   test("traffic before, during, and after rotation stays in one apiKeyId bucket", async () => {
     saveConfig(remoteConfig());
     const server = startServer(0);
@@ -184,8 +280,6 @@ describe("attribution reaches usage.jsonl", () => {
       const attributed = usageRows().filter(r => r.apiKeyId === "key-one");
       expect(attributed.length).toBeGreaterThanOrEqual(2);
       expect(attributed.every(r => r.admissionKind === "configured")).toBe(true);
-      // Images carry no protocol from the closed set, and inventing one would
-      // repeat the mistake `surface` already made.
       expect(attributed.some(r => r.inboundProtocol === undefined)).toBe(true);
     } finally {
       await server.stop(true);
@@ -268,7 +362,7 @@ describe("attribution reaches usage.jsonl", () => {
       const before = usageRows().length;
       const settled = await new Promise<boolean>(resolve => {
         const socket = new WebSocket(target, {
-          headers: { "X-OpenCodex-API-Key": "ocx_data_attributiontwo" },
+          headers: { "X-OpenCodex-API-Key": "ocx_data_attributiontwo", originator: "Codex Desktop" },
         } as unknown as string[]);
         const done = (v: boolean) => { clearTimeout(timer); try { socket.close(); } catch { /* gone */ } resolve(v); };
         socket.addEventListener("open", () => {
@@ -286,6 +380,7 @@ describe("attribution reaches usage.jsonl", () => {
       const added = rows.at(-1)!;
       expect(added.apiKeyId).toBe("key-two");
       expect(added.inboundProtocol).toBe("responses");
+      expect(added.client).toBe("codex_desktop");
     } finally {
       await server.stop(true);
     }
@@ -303,8 +398,6 @@ describe("attribution reaches usage.jsonl", () => {
       const before = await keysGet(server);
       expect(((before.keys as Array<Record<string, unknown>>)[0]!.usage as Record<string, number>).totalRequests).toBeGreaterThan(0);
 
-      // Deleting a key changes the configured-id set. A cache keyed only on the
-      // usage-log revision would hand back the previous shape.
       const created = (before.keys as Array<Record<string, unknown>>)[1]!;
       await fetch(new URL("/api/keys", server.url), {
         method: "DELETE",
@@ -399,7 +492,7 @@ describe("attribution reaches usage.jsonl", () => {
     }
   });
 
-  test("an oversized usage row cannot seed a partial key rollup", async () => {
+  test.each(["keys-first", "usage-first"])("an oversized usage row preserves an explicitly incomplete key rollup: %s", async order => {
     saveConfig(remoteConfig());
     const now = Date.now();
     const oversized = {
@@ -428,11 +521,21 @@ describe("attribution reaches usage.jsonl", () => {
     writeFileSync(usageLogPath(), `${JSON.stringify(oversized)}\n${JSON.stringify(valid)}\n`);
     const server = startServer(0);
     try {
+      if (order === "usage-first") {
+        const usage = await fetch(new URL("/api/usage?range=all", server.url), {
+          headers: { "x-opencodex-api-key": ADMIN_TOKEN },
+        }).then(res => res.json());
+        expect(usage).toMatchObject({ usageIncomplete: true });
+      }
       const payload = await keysGet(server);
       const keys = payload.keys as Array<Record<string, unknown>>;
       expect((keys.find(key => key.id === "key-one")!.usage as Record<string, number>).totalRequests).toBe(0);
-      expect((keys.find(key => key.id === "key-two")!.usage as Record<string, number>).totalRequests).toBe(0);
-      expect(payload.attributionSince).toBeUndefined();
+      expect((keys.find(key => key.id === "key-two")!.usage as Record<string, number>).totalRequests).toBe(1);
+      expect(payload.attributionSince).toBe(new Date(now).toISOString());
+      expect(payload).toMatchObject({ usageIncomplete: true, usageIncompleteReason: "oversized_rows" });
+      expect(await keysGet(server)).toMatchObject({
+        usageIncomplete: true, usageIncompleteReason: "oversized_rows", attributionSince: payload.attributionSince,
+      });
     } finally {
       await server.stop(true);
     }
@@ -522,7 +625,6 @@ describe("rollupApiKeyUsage", () => {
       row({ timestamp: now - 1000, admissionKind: "configured", apiKeyId: "k" }),
     ], ["k"], now);
     const usage = rollup.get("k") as { requests7d: number; totalRequests: number; lastUsedAt: string };
-    // The request still happened; only its time-based fields are unusable.
     expect(usage.totalRequests).toBe(2);
     expect(usage.requests7d).toBe(1);
     expect(usage.lastUsedAt).toBe(new Date(now - 1000).toISOString());
@@ -560,7 +662,23 @@ describe("rollupApiKeyUsage", () => {
     expect(attributionSince).toBeUndefined();
   });
 
-  test("concurrent cache misses singleflight only within the same configured-id key", async () => {
+  test("active cache misses singleflight by configured-id set", async () => {
+    const persisted = row({ admissionKind: "configured", apiKeyId: "key-one" });
+    writeFileSync(usageLogPath(), `${JSON.stringify(persisted)}\n`);
+    const spy = spyOn(usageFilterIndexModule, "readUsageApiKeyRollupGroups");
+    try {
+      const same = await Promise.all([readApiKeyUsageRollup(["key-one"], 256), readApiKeyUsageRollup(["key-one"], 256)]);
+      expect(spy).toHaveBeenCalledTimes(1);
+      for (const result of same) expect(result).toEqual(rollupApiKeyUsage([persisted], ["key-one"]));
+      clearApiKeyUsageCacheForTests(); spy.mockClear();
+      const distinct = await Promise.all([readApiKeyUsageRollup(["key-one"], 256), readApiKeyUsageRollup(["key-two"], 256)]);
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(distinct[0]).toEqual(rollupApiKeyUsage([persisted], ["key-one"]));
+      expect(distinct[1]).toEqual(rollupApiKeyUsage([persisted], ["key-two"]));
+    } finally { spy.mockRestore(); }
+  });
+
+  test("passive concurrent cache misses singleflight only within the same configured-id key", async () => runPassiveRead(async () => {
     const persisted = row({ admissionKind: "configured", apiKeyId: "key-one" });
     writeFileSync(usageLogPath(), `${JSON.stringify(persisted)}\n`);
     const originalScan = usageLedgerScannerModule.scanUsageLedgerCooperatively;
@@ -586,7 +704,7 @@ describe("rollupApiKeyUsage", () => {
     } finally {
       scanSpy.mockRestore();
     }
-  });
+  }));
 });
 
 describe("durable compatibility", () => {
@@ -618,7 +736,9 @@ describe("durable compatibility", () => {
 
 describe("AUTH_MATRIX is true of the running server", () => {
   test("every cell matches a real request", async () => {
-    saveConfig(remoteConfig());
+    const config = remoteConfig();
+    config.apiKeys![0]!.allowedProviders = ["test"];
+    saveConfig(config);
     const server = startServer(0);
     const key = "ocx_data_attributionone";
     try {
@@ -632,11 +752,22 @@ describe("AUTH_MATRIX is true of the running server", () => {
           // Read-only endpoints must be exercised with GET: sending POST would draw a 405
           // from routing and the assertions below would be testing the method guard rather
           // than admission. /v1/catalog joined this set in #809.
-          const isGet = row.endpoint === "/v1/models" || row.endpoint === "/v1/catalog";
+          const isGet = row.endpoint === "/v1/models" || row.endpoint === "/v1/catalog"
+            || row.endpoint === "/v1/hub-state" || row.endpoint === "/v1/usage" || row.endpoint === "/v1/usage/windows"
+            || row.endpoint === "/v1/key/info" || row.endpoint === "/v1/upstream-account";
+          const live = row.endpoint === "/v1/live" || row.endpoint === "/v1/realtime/calls";
+          const audio = row.endpoint === "/v1/audio/transcriptions" || live ? new FormData() : null;
+          if (audio) {
+            if (live) audio.append("sdp", "v=0\r\n");
+            else {
+              audio.append("model", "gpt-4o-transcribe");
+              audio.append("file", new File([new Uint8Array([0, 0])], "sample.wav", { type: "audio/wav" }));
+            }
+          }
           const res = await fetch(new URL(row.endpoint, server.url), {
             method: isGet ? "GET" : "POST",
-            headers: { "content-type": "application/json", ...headers },
-            ...(isGet ? {} : { body: JSON.stringify({ model: "test/gpt-test", input: "hi", messages: [{ role: "user", content: "hi" }] }) }),
+            headers: { ...(audio ? {} : { "content-type": "application/json" }), ...headers },
+            ...(isGet ? {} : { body: audio ?? JSON.stringify({ model: "test/gpt-test", input: "hi", messages: [{ role: "user", content: "hi" }] }) }),
           });
           // A 401 means the header was refused; anything else means it got past
           // admission (the upstream is disabled, so later failures are expected).
@@ -649,6 +780,8 @@ describe("AUTH_MATRIX is true of the running server", () => {
           // "no such model", which is proof admission let it through.)
           expect(res.status).not.toBe(405);
           if (disposition === "rejected") expect(res.status).toBe(401);
+          // The role gate runs after admission and returns a specific 404 on this non-hub.
+          if (row.endpoint === "/v1/usage/windows" && disposition === "accepted") expect(res.status).toBe(404);
           if (res.status === 404) {
             // The fixture provider is disabled, so an ADMITTED request can still
             // 404 downstream on "no such model" — that is proof admission let it
@@ -660,6 +793,13 @@ describe("AUTH_MATRIX is true of the running server", () => {
             // which is admission proof rather than a missing route. Pin the distinguishing
             // code so a deleted route still cannot pass here.
             if (row.endpoint === "/v1/catalog") expect(body.error?.code).toBe("catalog_not_found");
+            // /v1/hub-state 404s for the same kind of reason (#4236): this fixture is not a
+            // hub, and the role gate runs AFTER admission, so reaching the gate is itself the
+            // admission proof. Pin its distinguishing code too.
+            if (row.endpoint === "/v1/hub-state") expect(body.error?.code).toBe("hub_state_not_a_hub");
+            if (row.endpoint === "/v1/usage") expect(body.error?.code).toBe("hub_usage_not_a_hub");
+            if (row.endpoint === "/v1/upstream-account") expect(body.error?.code).toBe("upstream_account_not_a_hub");
+            if (row.endpoint === "/v1/usage/windows") expect(body.error?.code).toBe("usage_windows_not_a_hub");
           }
           const admitted = res.status !== 401;
           expect({ endpoint: row.endpoint, headers: Object.keys(headers)[0], admitted })

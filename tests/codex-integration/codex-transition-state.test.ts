@@ -1,4 +1,6 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { samePath } from "../helpers/same-path";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -58,6 +60,25 @@ function transition(txId: string) {
     nextRetryAt: "2026-08-04T12:00:00.000Z",
   };
 }
+
+test("coordinator detects adjacent large file identities", () => {
+  const realLstat = fs.lstatSync;
+  const id = 2n ** 53n;
+  let replaced = false;
+  const spy = spyOn(fs, "lstatSync").mockImplementation(((target, options) => {
+    const value = options?.bigint ? realLstat(target, { bigint: true }) : realLstat(target);
+    const ino = replaced ? id + 1n : id;
+    return samePath(target, coordinatorPath) ? Object.assign(Object.create(Object.getPrototypeOf(value)), value, { ino: options?.bigint ? ino : Number(ino) }) : value;
+  }) as typeof fs.lstatSync);
+  try {
+    const controller = openCodexCoordinatorTransaction(coordinatorPath);
+    try {
+      replaced = true;
+      expect(Number(id)).toBe(Number(id + 1n));
+      expect(() => controller.assertStablePath()).toThrow("substituted");
+    } finally { controller.close(); }
+  } finally { spy.mockRestore(); }
+});
 
 test("resolve persists zero counts only for a verified-noop proof", () => {
   const started = beginCodexTransition(
@@ -154,11 +175,6 @@ test("a missing database with legacy JSON transition fields is legacy-ambiguous"
   });
 });
 
-/**
- * Absence of the coordinator file also said nothing about native bytes. The
- * exact marker-owned routing grammar is authoritative residue and must prevent
- * a fresh zero row from claiming no transition ever happened.
- */
 test("a missing database with native routed residue is legacy-ambiguous", () => {
   writeFileSync(join(codexHome, "config.toml"), [
     "# Auto-injected by opencodex",
@@ -206,12 +222,6 @@ test("a zero-row conditional update reports conflict and preserves the winner", 
   });
 });
 
-/**
- * The C-phase review found the conflict tests PARTIAL: every stale caller they
- * exercised disagreed on BOTH halves of the expected pair, so dropping either
- * `native_generation = ?` or `current_tx_id IS ?` from the CAS predicate left
- * them green. A CAS on a two-part version has to be proven one part at a time.
- */
 test("a native CAS with a matching generation but the wrong txId still conflicts", () => {
   expect(beginCodexTransition(
     { nativeGeneration: 0, currentTxId: null },
@@ -333,7 +343,6 @@ test("the row validator refuses a malformed row the CHECK constraints never saw"
     database.close();
   }
 
-  // The CHECK did not stop it; the validator must.
   expect(readCodexTransitionState()).toEqual({ kind: "unavailable", reason: "database" });
 });
 
@@ -534,7 +543,6 @@ test("a history transition update reaches its conditional UPDATE and records ter
     },
   );
 
-  // Before the fix this was `unavailable` with reason `database`, every time.
   expect(updated.kind).toBe("updated");
 
   const after = readCodexTransitionState();
@@ -582,11 +590,6 @@ test("a stale history update conflicts and leaves the newer transition's schedul
   }
 });
 
-/**
- * Reviewer finding: the happy-path update test still passed with the
- * conditional WHERE removed, so it did not prove the update is conditional.
- * This one fails the moment the guard stops matching on BOTH columns.
- */
 test("a begin whose txId matches but whose generation does not is rejected", () => {
   beginCodexTransition({ nativeGeneration: 0, currentTxId: null }, transition("tx-one"));
 

@@ -1,23 +1,3 @@
-/**
- * `application/vnd.amazon.eventstream` decoder.
- *
- * Ported from jawcode `packages/ai/src/providers/aws-eventstream.ts` (verbatim logic).
- * Foundational dependency for AWS-eventstream providers: kiro (CodeWhisperer
- * GenerateAssistantResponse) and amazon-bedrock (Converse). Self-contained — only
- * uses Buffer / DataView / TextDecoder (Bun + Node compatible).
- *
- * Wire format (all integers big-endian):
- *
- *   [total length     u32]
- *   [headers length   u32]
- *   [prelude CRC32    u32]   <- CRC over the first 8 bytes
- *   [headers          headers_length]
- *   [payload          total_length - headers_length - 16]
- *   [message CRC32    u32]   <- CRC over the entire message minus the trailing 4 bytes
- *
- * Headers: a sequence of `[name_len u8][name utf8][value_type u8][value …]`.
- */
-
 const PRELUDE_LEN = 8;
 const PRELUDE_CRC_LEN = 4;
 const MESSAGE_CRC_LEN = 4;
@@ -26,33 +6,17 @@ const MIN_MESSAGE_LEN = HEADER_BLOCK_OFFSET + MESSAGE_CRC_LEN;
 const MAX_MESSAGE_LEN = 16 * 1024 * 1024;
 const MAX_HEADERS_LEN = 128 * 1024;
 
-export interface EventStreamMessage {
+interface EventStreamMessage {
 	/** Header casing is preserved verbatim (e.g. `:event-type`, `:message-type`). */
 	headers: Record<string, string>;
 	payload: Uint8Array;
 }
 
-/** CRC32 (IEEE / zlib polynomial 0xEDB88320), matches `@aws-crypto/crc32`. */
-const CRC_TABLE = (() => {
-	const t = new Uint32Array(256);
-	for (let i = 0; i < 256; i++) {
-		let c = i;
-		for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-		t[i] = c >>> 0;
-	}
-	return t;
-})();
-
+/** Unsigned IEEE CRC32 over this byte view; the seed may continue a previous checksum. */
 export function crc32(bytes: Uint8Array, seed = 0): number {
-	let c = (seed ^ 0xffffffff) >>> 0;
-	for (let i = 0; i < bytes.length; i++) c = (CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8)) >>> 0;
-	return (c ^ 0xffffffff) >>> 0;
+	return Bun.hash.crc32(bytes, seed >>> 0);
 }
 
-/**
- * Decode a single, fully buffered eventstream message. Throws if the framing is
- * malformed or either CRC mismatches.
- */
 export function decodeMessage(frame: Uint8Array): EventStreamMessage {
 	if (frame.length < MIN_MESSAGE_LEN) throw new Error("eventstream: frame too short");
 	const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
@@ -170,49 +134,102 @@ function bigIntFromBytes(b: Uint8Array): bigint {
 	return v;
 }
 
-/**
- * Async generator that consumes a `ReadableStream<Uint8Array>` (a fetch response
- * body) and yields fully-framed messages, handling arbitrary chunk boundaries.
- */
+function frameLength(bytes: Uint8Array): number {
+	const total = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, false);
+	if (total < MIN_MESSAGE_LEN) throw new Error(`eventstream: total length ${total} below minimum`);
+	if (total > MAX_MESSAGE_LEN) throw new Error(`eventstream: total length ${total} exceeds maximum`);
+	return total;
+}
+
+function validatePrelude(bytes: Uint8Array, total: number): void {
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	const headersLen = view.getUint32(4, false);
+	if (crc32(bytes.subarray(0, PRELUDE_LEN)) !== view.getUint32(8, false)) {
+		throw new Error("eventstream: prelude CRC mismatch");
+	}
+	if (headersLen > MAX_HEADERS_LEN) throw new Error(`eventstream: headers length ${headersLen} exceeds maximum`);
+	if (headersLen > total - MIN_MESSAGE_LEN) throw new Error("eventstream: headers length exceeds frame payload");
+}
+
 export async function* decodeEventStream(source: ReadableStream<Uint8Array>): AsyncGenerator<EventStreamMessage> {
 	const reader = source.getReader();
-	let buf: Uint8Array = new Uint8Array(0);
+	const empty = new Uint8Array(0);
+	let carry: Uint8Array = empty;
+	let used = 0;
+	let total = 0;
+	const append = (bytes: Uint8Array): void => {
+		if (bytes.length === 0) return;
+		const required = used + bytes.length;
+		if (required > carry.length) {
+			// The prelude is tiny; grow payload storage only as bytes actually arrive.
+			const capacity = Math.min(total || HEADER_BLOCK_OFFSET,
+				Math.max(required, carry.length < HEADER_BLOCK_OFFSET ? HEADER_BLOCK_OFFSET : Math.max(4096, carry.length * 2)));
+			const grown = new Uint8Array(capacity);
+			grown.set(carry.subarray(0, used));
+			carry = grown;
+		}
+		carry.set(bytes, used);
+		used = required;
+	};
 	try {
 		while (true) {
 			const { value, done } = await reader.read();
-			if (value && value.length > 0) buf = buf.length === 0 ? value : Buffer.concat([buf, value]);
 			let offset = 0;
-			while (buf.length - offset >= 4) {
-				const dv = new DataView(buf.buffer, buf.byteOffset + offset, buf.length - offset);
-				const total = dv.getUint32(0, false);
-				if (total < MIN_MESSAGE_LEN) throw new Error(`eventstream: total length ${total} below minimum`);
-				if (total > MAX_MESSAGE_LEN) throw new Error(`eventstream: total length ${total} exceeds maximum`);
-				if (buf.length - offset >= HEADER_BLOCK_OFFSET) {
-					const headersLen = dv.getUint32(4, false);
-					const preludeCrc = dv.getUint32(8, false);
-					const computedPreludeCrc = crc32(buf.subarray(offset, offset + PRELUDE_LEN));
-					if (computedPreludeCrc !== preludeCrc) throw new Error("eventstream: prelude CRC mismatch");
-					if (headersLen > MAX_HEADERS_LEN) throw new Error(`eventstream: headers length ${headersLen} exceeds maximum`);
+			while (value && offset < value.length) {
+				if (used === 0 && value.length - offset >= HEADER_BLOCK_OFFSET) {
+					const remaining = value.subarray(offset);
+					total = frameLength(remaining);
+					validatePrelude(remaining, total);
+					if (remaining.length >= total) {
+						// Complete frames borrow the source chunk without a working copy.
+						yield decodeMessage(remaining.subarray(0, total));
+						offset += total;
+						total = 0;
+						continue;
+					}
+					append(remaining);
+					offset = value.length;
+					continue;
 				}
-				if (buf.length - offset < total) break;
-				const frame = buf.subarray(offset, offset + total);
-				yield decodeMessage(frame);
-				offset += total;
+				if (used < 4) {
+					const end = Math.min(value.length, offset + 4 - used);
+					append(value.subarray(offset, end));
+					offset = end;
+					if (used < 4) continue;
+					total = frameLength(carry);
+				}
+				if (used < HEADER_BLOCK_OFFSET) {
+					const end = Math.min(value.length, offset + HEADER_BLOCK_OFFSET - used);
+					append(value.subarray(offset, end));
+					offset = end;
+					if (used < HEADER_BLOCK_OFFSET) continue;
+					validatePrelude(carry, total);
+				}
+				const end = Math.min(value.length, offset + total - used);
+				append(value.subarray(offset, end));
+				offset = end;
+				if (used === total) {
+					const frame = carry.subarray(0, used);
+					// A yielded payload owns this allocation; never overwrite it for a later frame.
+					carry = empty;
+					used = 0;
+					total = 0;
+					yield decodeMessage(frame);
+				}
 			}
-			if (offset > 0) buf = buf.slice(offset);
-			if (buf.length > MAX_MESSAGE_LEN) throw new Error(`eventstream: buffered frame exceeds maximum ${MAX_MESSAGE_LEN}`);
 			if (done) break;
 		}
-		if (buf.length > 0) throw new Error("eventstream: truncated message at end of stream");
+		if (used > 0) throw new Error("eventstream: truncated message at end of stream");
 	} finally {
 		// Early termination (consumer break/return, turn abort, or an HTTP/2 mid-body reset) can leave
 		// an in-flight `reader.read()` pending when this generator's `finally` runs. Releasing the lock
 		// does NOT settle that orphaned read — Bun then surfaces it as an off-path
 		// `unhandledRejection: TypeError: null is not an object` that no caller try/catch can intercept.
-		// Cancel first (settles the pending read + closes the body), then release. On a clean `done`
+		// Initiate cancellation before releasing; a hung transport cancellation must not block return.
+		// Observe its rejection without waiting for physical cleanup. On a clean `done`
 		// finish the read is already settled, so cancel() is a harmless no-op.
 		try {
-			await reader.cancel();
+			void reader.cancel().catch(() => { /* best-effort transport cleanup */ });
 		} catch {
 			/* body already errored/closed — nothing to cancel */
 		}
@@ -224,7 +241,6 @@ export async function* decodeEventStream(source: ReadableStream<Uint8Array>): As
 	}
 }
 
-/** Build a single eventstream frame (string headers only) — used by tests and fixtures. */
 export function encodeMessage(headers: Record<string, string>, payload: Uint8Array): Uint8Array {
 	const enc = new TextEncoder();
 	const headerParts: Uint8Array[] = [];

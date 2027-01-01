@@ -1,21 +1,3 @@
-/**
- * The parent half of the history unit: derive the operation, dispatch the
- * Worker, and never let its failure become the caller's stall.
- *
- * The operation is DERIVED here from what the caller already decided — its
- * config and the direction its native mutation just took — and then handed down
- * as a fixed value. It is not a request field the Worker trusts, because the
- * distinctions are real: `syncResumeHistory: false` means leave history alone,
- * apply targets opencodex only in legacy mode, and legacy recovery must not
- * touch the manifest that generic restore consumes.
- *
- * Every exit is typed. A Worker that errors, dies, or overruns its watchdog
- * produces an outcome the caller can record, because the alternative — an
- * exception crossing back into a route that already persisted its mutation — is
- * how a successful change gets reported as a 500.
- *
- * Design record: devlog/_fin/260804_codex_write_substrate/020_history_isolation.md.
- */
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 
@@ -23,18 +5,14 @@ import type {
   CodexHistoryWorkerOperation,
   HistoryWorkerResult,
 } from "./history-worker";
-import { historyBackupPathFor } from "./history-provider";
+import { currentHistoryDbBusyTimeoutMs, resolveExistingHistoryBackupPath } from "./history-provider";
+import { spawnWorker } from "../lib/worker-embed";
 import type { CodexHistoryFailureReason, CodexHistoryVerifiedNoopProof } from "./history-provider";
 import { getCodexHome, resolveCodexStateDbPath } from "./paths";
+import type { RestoreOwnershipRefusal } from "../client/restore-ownership";
 
-/**
- * Resolve the paths a history job needs, at CALL time.
- *
- * The SQLite root can differ from CODEX_HOME and both environment/config inputs
- * can change between invocations. The parent resolves one exact target and hands
- * those canonical paths to the Worker rather than asking the Worker to infer a
- * possibly different environment.
- */
+// The parent resolves one exact target and hands those resolved paths to the Worker rather than
+// asking the Worker to infer a possibly different environment.
 export function resolveCodexHistoryJobTarget(): {
   readonly canonicalCodexHome: string;
   readonly canonicalStateDbPath: string;
@@ -45,10 +23,10 @@ export function resolveCodexHistoryJobTarget(): {
   return {
     canonicalCodexHome: home,
     canonicalStateDbPath: stateDb,
-    // Derived by the provider's own rule rather than guessed: the manifest lives
-    // in the config directory under a hash of the state database, so a
-    // hand-built path would address a different file entirely.
-    canonicalBackupPath: historyBackupPathFor(stateDb),
+    // Resolve through the provider's canonical-first compatibility rule. Passing
+    // only the newly normalized name would hide a pre-#4442 Windows manifest from
+    // the Worker and make an upgrade look like an empty backup.
+    canonicalBackupPath: resolveExistingHistoryBackupPath(stateDb),
   };
 }
 
@@ -102,6 +80,7 @@ export interface CodexHistoryJobRequest {
   readonly canonicalBackupPath: string;
   readonly operation: CodexHistoryWorkerOperation;
   readonly expectedDesiredEnabled?: boolean;
+  readonly guardStopOwnership?: boolean;
 }
 
 export type CodexHistoryJobOutcome =
@@ -110,19 +89,12 @@ export type CodexHistoryJobOutcome =
   | { readonly kind: "blocked"; readonly reason: "busy" | "database" | "unsafe-path" | "desired_disabled" | "desired_enabled" }
   | { readonly kind: "failed"; readonly reason: "worker-error" | "worker-died" | "timeout";
       readonly message: string; readonly historyFailureReason?: CodexHistoryFailureReason;
+      readonly restoreBoundary?: RestoreOwnershipRefusal;
       /** Specific integrity condition when `historyFailureReason` is `"integrity"`. */
       readonly historyIntegrityCode?: string;
       readonly rows?: number; readonly files?: number };
 
-/**
- * Derive the durable history operation from admitted intent.
- *
- * `resumeHistory === false` is the user's explicit opt-out and outranks the
- * direction entirely — an apply that quietly migrated history anyway would be
- * the setting failing silently. `legacyMode` is the only case that routes
- * history TO opencodex; the ordinary apply migrates to native so a later restore
- * has nothing to undo.
- */
+/** Derive the durable history operation from admitted intent. */
 /**
  * Test seam: the boundary suite exercises the validator without standing up a
  * Worker whose malformed message it cannot easily emit from inside a test.
@@ -136,14 +108,6 @@ export function isPlausibleWorkerResultForTests(
   return isPlausibleWorkerResult(message, requestId, jobId, target);
 }
 
-/**
- * Reject a message that names a recognized type but lacks its payload.
- *
- * Without this, `{requestId, type:"done"}` reached an unchecked cast and read
- * as `converged` with undefined fields — a success report for work that may not
- * have happened. Each type is checked for the fields it actually carries, and
- * the ids are matched against the request in flight, not merely present.
- */
 function isPlausibleWorkerResult(
   message: Record<string, unknown>,
   requestId: string,
@@ -177,6 +141,8 @@ function isPlausibleWorkerResult(
         || message.reason === "desired_disabled" || message.reason === "desired_enabled";
     case "error":
       return typeof message.message === "string"
+        && (message.restoreBoundary === undefined || (target?.operation === "restore-openai"
+          && (message.restoreBoundary === "hub-owned" || message.restoreBoundary === "unproven")))
         && (message.rows === undefined || (Number.isSafeInteger(message.rows) && Number(message.rows) >= 0))
         && (message.files === undefined || (Number.isSafeInteger(message.files) && Number(message.files) >= 0))
         && ((message.rows === undefined && message.files === undefined)
@@ -200,15 +166,6 @@ export function deriveCodexHistoryOperation(intent: {
   return intent.legacyMode ? "apply-opencodex" : "migrate-openai";
 }
 
-/**
- * The honest failure clause for one history job outcome.
- *
- * The caller adds its own framing ("sync SKIPPED", "could NOT be restored").
- * The point of the surface argument is that a genuine lock keeps today's
- * actionable wording, while every other reason stops blaming the Codex app:
- * an unsafe-path refusal, an unavailable coordinator database, a permission
- * denial, or a dead worker is a different problem with a different remedy.
- */
 export function describeHistoryJobFailure(
   outcome: CodexHistoryJobOutcome,
   surface: "apply" | "restore" | "recover-legacy",
@@ -223,10 +180,6 @@ export function describeHistoryJobFailure(
   if (outcome.kind === "converged") {
     return "the history job reported no failure; run 'ocx doctor' if this is unexpected.";
   }
-  // A busy database reaches here two ways: the lock itself was contended
-  // (blocked/busy), or the lock was acquired and the worker then found SQLite
-  // busy (failed with historyFailureReason "busy"). Both are the same user
-  // situation and deserve the same surface-specific guidance.
   const busyText = surface === "apply"
     ? legacyMode
       ? "the history DB is locked (Codex app/IDE open?). Close it and rerun 'ocx start'."
@@ -260,10 +213,6 @@ export function describeHistoryJobFailure(
     return "permission was denied while writing Codex history; this is not a Codex app lock. Run 'ocx doctor'.";
   }
   if (outcome.historyFailureReason === "integrity") {
-    // Not every integrity stop is a retry. An ambiguous reroute means two histories
-    // produced the same row and no durable fact separates them, so retrying reaches the
-    // same refusal - the manifest needs a person, and saying "run doctor" sends them the
-    // wrong way.
     if (outcome.historyIntegrityCode === "history_apply_ambiguous_reroute") {
       return "a Codex history entry could not be re-routed because its manifest cannot prove whether an earlier relabel was undone; nothing was changed and the manifest was kept. Resolve it manually rather than retrying.";
     }
@@ -306,6 +255,7 @@ function classifyWorkerResult(result: HistoryWorkerResult): CodexHistoryJobOutco
       kind: "failed",
       reason: "worker-error",
       message: redactWorkerMessage(result.message),
+      ...(result.restoreBoundary ? { restoreBoundary: result.restoreBoundary } : {}),
       ...(result.reason ? { historyFailureReason: result.reason } : {}),
       ...(result.integrityCode ? { historyIntegrityCode: result.integrityCode } : {}),
       ...(result.rows !== undefined && result.files !== undefined
@@ -323,14 +273,6 @@ export function classifyWorkerResultForTests(result: HistoryWorkerResult): Codex
   return classifyWorkerResult(result);
 }
 
-/**
- * Run one history unit in a Worker and join it before returning.
- *
- * The join is not optional politeness: returning while the thread may still be
- * mutating CODEX_HOME would let a caller's next step observe a half-applied
- * transition, and would let a test suite reach its next file with a worker still
- * exiting behind it.
- */
 export async function runCodexHistoryJob(
   request: CodexHistoryJobRequest,
   options: { readonly timeoutMs?: number } = {},
@@ -345,7 +287,7 @@ export async function runCodexHistoryJob(
 
   let worker: Worker;
   try {
-    worker = new Worker(new URL("./history-worker.ts", import.meta.url).href);
+    worker = spawnWorker(new URL("./history-worker.ts", import.meta.url).href, "history-worker");
   } catch (error) {
     return {
       kind: "failed",
@@ -437,6 +379,11 @@ export async function runCodexHistoryJob(
       canonicalStateDbPath: request.canonicalStateDbPath,
       canonicalBackupPath: request.canonicalBackupPath,
       ...(request.expectedDesiredEnabled === undefined ? {} : { expectedDesiredEnabled: request.expectedDesiredEnabled }),
+      ...(request.guardStopOwnership ? { guardStopOwnership: true } : {}),
+      // A Worker is a fresh module realm: it would otherwise open state_5.sqlite with this
+      // module's default rather than the timeout this process resolved. Production sends the
+      // same codex-rs-matching 5s the Worker would have used on its own.
+      busyTimeoutMs: currentHistoryDbBusyTimeoutMs(),
       env: {
         ...(process.env.CODEX_HOME ? { CODEX_HOME: process.env.CODEX_HOME } : {}),
         ...(process.env.OPENCODEX_HOME ? { OPENCODEX_HOME: process.env.OPENCODEX_HOME } : {}),

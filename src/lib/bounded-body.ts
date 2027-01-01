@@ -3,7 +3,6 @@ import { idleDeadline } from "./abort";
 /** Maximum number of response-body bytes that may be retained for an error. */
 export const BOUNDED_BODY_MAX_BYTES = 65_536;
 
-/** Default wall-clock and continuous-silence deadlines. */
 export const BOUNDED_BODY_TIMEOUT_MS = 5_000;
 
 export interface BoundedBodyOptions {
@@ -15,6 +14,7 @@ export interface BoundedBodyOptions {
 	 * Reader cancellation and lock release still run. Defaults to false.
 	 */
 	fatalUtf8?: boolean;
+	reportUtf8Validity?: boolean;
 	/**
 	 * Byte ceiling for retained body data. Defaults to BOUNDED_BODY_MAX_BYTES (64 KiB),
 	 * which suits error bodies; callers materializing whole success payloads (e.g. a
@@ -44,6 +44,8 @@ export interface BoundedBodyResult {
 	oversized: boolean;
 	/** False means callers should use a status-only fallback, not `text`. */
 	displaySafe: boolean;
+	/** Present when reportUtf8Validity was requested and the retained body reached EOF. */
+	utf8Valid?: boolean;
 }
 
 export interface BoundedBytesOptions {
@@ -71,28 +73,57 @@ export interface BoundedBytesResult {
 const TOTAL_TIMEOUT = Symbol("bounded body total timeout");
 const INACTIVITY_TIMEOUT = Symbol("bounded body inactivity timeout");
 
-/**
- * Test-only instrumentation: how many times the retained buffer was reallocated
- * during the most recent read. The accumulator grows geometrically, so this is
- * logarithmic in the body size and independent of how many chunks the peer sends.
- * The per-chunk array it replaced retained one object per chunk instead, which a
- * fragmenting peer can inflate far past the payload ceiling — a property no
- * correctness assertion can see, which is why it is observable here.
- */
 let bufferGrowthsForTests = 0;
 export function boundedBodyBufferGrowthsForTests(): number {
 	return bufferGrowthsForTests;
 }
 
-function timeoutPromise(ms: number, value: symbol): { promise: Promise<symbol>; clear: () => void } {
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	const promise = new Promise<symbol>((resolve) => {
-		timer = setTimeout(() => resolve(value), Math.max(0, ms));
-	});
+function bodyDeadline(ms: number, onTimeout: () => void): { clear: () => void } {
+	// A non-positive budget is the "disabled" sentinel (same rule as fetchWithHeaderTimeout and
+	// clearableDeadline): arm no timer so a slow-but-alive body — e.g. a local model streaming a
+	// buffered JSON response over many seconds — is bounded only by the caller's abort signal.
+	if (!(ms > 0)) {
+		return { clear: () => {} };
+	}
+	const timer = setTimeout(onTimeout, ms);
 	return {
-		promise,
-		clear: () => {
-			if (timer !== undefined) clearTimeout(timer);
+		clear: () => clearTimeout(timer),
+	};
+}
+
+/**
+ * A reader is consumed serially. Deadlines and abort own only its current wait,
+ * never a promise raced against every read: those reactions retain completed
+ * read results (including empty chunks) until the long-lived promise settles.
+ */
+function interruptibleRead<T = never>(reader: ReadableStreamDefaultReader<Uint8Array>) {
+	type Outcome = Awaited<ReturnType<typeof reader.read>> | T;
+	type Interruption = { value: T } | { error: unknown };
+	let interruption: Interruption | undefined;
+	let pending: { resolve: (value: Outcome) => void; reject: (error: unknown) => void } | undefined;
+	const interrupt = (outcome: Interruption) => {
+		// Latch an interruption even between reads or before the first wait.
+		interruption ??= outcome;
+		if ("error" in interruption) pending?.reject(interruption.error);
+		else pending?.resolve(interruption.value);
+	};
+	return {
+		interrupt,
+		async read(): Promise<Outcome> {
+			try {
+				return await new Promise<Outcome>((resolve, reject) => {
+					pending = { resolve, reject };
+					if (interruption) {
+						interrupt(interruption);
+						return;
+					}
+					// Both reactions belong to this read only. A late rejection stays
+					// observed after interruption, even if cancel throws or never settles.
+					void reader.read().then(resolve, reject);
+				});
+			} finally {
+				pending = undefined;
+			}
 		},
 	};
 }
@@ -129,9 +160,11 @@ export async function readBoundedResponseBytes(
 	options: BoundedBytesOptions,
 ): Promise<BoundedBytesResult> {
 	const signal = options.signal;
-	if (signal?.aborted) throw signal.reason;
-
 	const body = response.body;
+	if (signal?.aborted) {
+		if (body) cancelBodyWithoutWaiting(body, signal.reason);
+		throw signal.reason;
+	}
 	if (!body) return { bytes: new Uint8Array(0), oversized: false };
 
 	const reader = body.getReader();
@@ -141,30 +174,19 @@ export async function readBoundedResponseBytes(
 	let mustCancel = false;
 	let cancelReason: unknown;
 	const inactivityReason = new DOMException("Response body stalled", "TimeoutError");
-	let rejectForInactivity: ((reason: unknown) => void) | undefined;
-	const inactive = new Promise<never>((_resolve, reject) => {
-		rejectForInactivity = reject;
-	});
+	const waiting = interruptibleRead(reader);
 	const inactivity = options.inactivityTimeoutMs === undefined
 		? null
-		: idleDeadline(options.inactivityTimeoutMs, () => rejectForInactivity?.(inactivityReason));
+		: idleDeadline(options.inactivityTimeoutMs, () => waiting.interrupt({ error: inactivityReason }));
 	inactivity?.reset();
 
-	let rejectForAbort: ((reason: unknown) => void) | undefined;
-	const aborted = new Promise<never>((_resolve, reject) => {
-		rejectForAbort = reject;
-	});
-	const onAbort = () => rejectForAbort?.(signal?.reason);
+	const onAbort = () => waiting.interrupt({ error: signal?.reason });
 	signal?.addEventListener("abort", onAbort, { once: true });
-	// Close the narrow race between the preflight check and listener install.
 	if (signal?.aborted) onAbort();
 
 	try {
 		while (true) {
-			const read = reader.read();
-			// Observe a late read rejection when abort/cancellation wins the race.
-			void read.catch(() => undefined);
-			const outcome = await Promise.race([read, aborted, inactive]);
+			const outcome = await waiting.read();
 			if (signal?.aborted) {
 				mustCancel = true;
 				cancelReason = signal.reason;
@@ -236,6 +258,14 @@ function decodeUtf8(chunks: readonly Uint8Array[], fatal: boolean, timedOut = fa
 	}
 }
 
+function decodeUtf8WithValidity(bytes: Uint8Array): { text: string; utf8Valid: boolean } {
+	try {
+		return { text: decodeUtf8([bytes], true), utf8Valid: true };
+	} catch {
+		return { text: decodeUtf8([bytes], false), utf8Valid: false };
+	}
+}
+
 /**
  * Consume the original response body under strict memory and time bounds.
  *
@@ -275,30 +305,25 @@ export async function readBoundedResponseBody(
 	bufferGrowthsForTests = 0;
 	let mustCancel = false;
 	let cancelReason: unknown;
-	const total = timeoutPromise(options.totalTimeoutMs ?? BOUNDED_BODY_TIMEOUT_MS, TOTAL_TIMEOUT);
-	let inactivity = timeoutPromise(
+	const waiting = interruptibleRead<symbol>(reader);
+	const total = bodyDeadline(
+		options.totalTimeoutMs ?? BOUNDED_BODY_TIMEOUT_MS,
+		() => waiting.interrupt({ value: TOTAL_TIMEOUT }),
+	);
+	let inactivity = bodyDeadline(
 		options.firstByteTimeoutMs ?? options.inactivityTimeoutMs ?? BOUNDED_BODY_TIMEOUT_MS,
-		INACTIVITY_TIMEOUT,
+		() => waiting.interrupt({ value: INACTIVITY_TIMEOUT }),
 	);
 
-	let rejectForAbort: ((reason: unknown) => void) | undefined;
-	const aborted = new Promise<never>((_resolve, reject) => {
-		rejectForAbort = reject;
-	});
-	const onAbort = () => rejectForAbort?.(signal?.reason);
+	const onAbort = () => waiting.interrupt({ error: signal?.reason });
 	signal?.addEventListener("abort", onAbort, { once: true });
-	// Close the narrow race between the preflight check and listener install.
 	if (signal?.aborted) onAbort();
 
 	try {
 		while (true) {
-			// Attach a rejection handler before racing. If a deadline wins and
-			// cancellation later rejects this read, it remains observed.
-			const read = reader.read();
-			void read.catch(() => undefined);
-			const outcome = await Promise.race([read, total.promise, inactivity.promise, aborted]);
+			const outcome = await waiting.read();
 			// Cancellation owns the body lifetime even when EOF/readability settles in
-			// the same turn. Promise.race otherwise lets array order hide the abort.
+			// the same turn, even if the read settled before the abort callback.
 			if (signal?.aborted) {
 				mustCancel = true;
 				cancelReason = signal.reason;
@@ -324,6 +349,24 @@ export async function readBoundedResponseBody(
 
 			const { value, done } = outcome as ReadableStreamReadResult<Uint8Array>;
 			if (done) {
+				if (options.reportUtf8Validity) {
+					const bytes = retained.subarray(0, retainedBytes);
+					// A fatal decode that returned already proved the bytes valid; still
+					// honour the reporting contract instead of dropping utf8Valid.
+					const decoded = options.fatalUtf8 === true
+						? { text: decodeUtf8([bytes], true), utf8Valid: true }
+						: decodeUtf8WithValidity(bytes);
+					return {
+						text: decoded.text,
+						truncated: false,
+						timedOut: false,
+						totalTimedOut: false,
+						inactivityTimedOut: false,
+						oversized: false,
+						displaySafe: true,
+						utf8Valid: decoded.utf8Valid,
+					};
+				}
 				return {
 					text: decodeUtf8([retained.subarray(0, retainedBytes)], options.fatalUtf8 === true),
 					truncated: false,
@@ -338,9 +381,9 @@ export async function readBoundedResponseBody(
 			if (!value || value.byteLength === 0) continue;
 
 			inactivity.clear();
-			inactivity = timeoutPromise(
+			inactivity = bodyDeadline(
 				options.inactivityTimeoutMs ?? BOUNDED_BODY_TIMEOUT_MS,
-				INACTIVITY_TIMEOUT,
+				() => waiting.interrupt({ value: INACTIVITY_TIMEOUT }),
 			);
 
 			if (value.byteLength > maxBytes - retainedBytes) {

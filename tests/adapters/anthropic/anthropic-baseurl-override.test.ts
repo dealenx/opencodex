@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { resolveAnthropicMessagesUrl } from "../../../src/adapters/anthropic";
 import { routeModel } from "../../../src/router";
 import { providerDestinationConfigError } from "../../../src/lib/destination-policy";
 import type { OcxConfig, OcxProviderConfig } from "../../../src/types";
@@ -77,14 +78,6 @@ test("anthropic rejects an unresolved template baseUrl override", () => {
   } as OcxProviderConfig), MODEL)).toThrow(/Invalid baseUrl/);
 });
 
-/**
- * Security regression (CodeRabbit, PR #2109): anthropic is an OAuth provider, so an
- * allowBaseUrlOverride endpoint receives bearer credentials. A cleartext http override to a
- * non-local destination must be rejected on BOTH enforcement paths: routing (normal requests,
- * via assertProviderDestinationAllowed) and providerDestinationConfigError, the shared gate
- * that config validation and the model-discovery outbound layer (providerGet/providerPost in
- * src/lib/provider-outbound.ts) consult before any fetch.
- */
 test("anthropic rejects a cleartext http override on the routing path", () => {
   expect(() => routeModel(configFor({
     adapter: "anthropic",
@@ -141,4 +134,41 @@ test("the seeded https endpoint is still reachable with the opt-in set", () => {
 
   expect(baseUrl).toBe("https://gateway.example/v1");
   expect(warnings).toHaveLength(0);
+});
+
+test("the placeholder probe reports the first closed brace span", () => {
+  expect(() => resolveAnthropicMessagesUrl({
+    baseUrl: "https://gateway.example/{region}/v1",
+  })).toThrow("anthropic baseUrl contains unresolved {region}");
+
+  // A second placeholder is not the one reported, and `[^}]*` admitted a nested
+  // `{`, so `{a{b}` reports the whole outer span.
+  expect(() => resolveAnthropicMessagesUrl({
+    baseUrl: "https://gateway.example/a{x}b{y}/v1",
+  })).toThrow("unresolved {x}");
+  expect(() => resolveAnthropicMessagesUrl({
+    baseUrl: "https://gateway.example/{a{b}/v1",
+  })).toThrow("unresolved {a{b}");
+});
+
+test("the placeholder probe accepts braces that never form a placeholder", () => {
+  // An unclosed `{` and a `}` before any `{` matched nothing under the regex
+  // and still resolve under the indexOf probe.
+  expect(resolveAnthropicMessagesUrl({
+    baseUrl: "https://gateway.example/{tenant",
+  })).toBe("https://gateway.example/{tenant/v1/messages");
+  expect(resolveAnthropicMessagesUrl({
+    baseUrl: "https://gateway.example/}tenant{",
+  })).toBe("https://gateway.example/}tenant{/v1/messages");
+});
+
+test("the placeholder probe stays linear on brace-only input", () => {
+  // `\{[^}]*\}` rescans the tail from every `{` start position on input with no
+  // closing brace, so the old regex is quadratic: 100k braces took ~1.2s, 300k take
+  // ~10s. The indexOf probe scans once, so it must finish far inside the deadline.
+  const started = performance.now();
+  expect(resolveAnthropicMessagesUrl({
+    baseUrl: "https://gateway.example/" + "{".repeat(300_000),
+  })).toContain("/v1/messages");
+  expect(performance.now() - started).toBeLessThan(1_000);
 });

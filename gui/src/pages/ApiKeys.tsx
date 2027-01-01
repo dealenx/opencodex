@@ -1,6 +1,7 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Notice } from "../ui";
-import { useI18n, LOCALES } from "../i18n/shared";
+import { readUsageMetadata, type UsageReadMetadata } from "../usage-summary-resource";
+import { useI18n, LOCALES } from "../i18n/translation-context";
 import { formatProviderDisplayName } from "../provider-icons";
 import { readJsonIfOk, readJsonOrThrow } from "../fetch-json";
 import { isConnectedRuntime } from "../api-targets";
@@ -12,29 +13,34 @@ import {
 } from "../api-access-models";
 import { readSessionListCacheEntry, writeSessionListCacheEntry } from "../session-list-cache";
 import { createBoundedFetch } from "../bounded-fetch";
+import { invalidateClientResource, setClientResourceData, useClientResource } from "../client-resource";
 import { useDataSurface } from "../data-surface";
 import { DataSurfaceSkeleton } from "../components/data-surface";
+import { useKeyDisclosure } from "../use-key-disclosure";
 import ApiKeysWorkspace from "../components/apikeys-workspace/ApiKeysWorkspace";
 import {
   DEFAULT_ENDPOINTS,
   deriveApiEndpoints,
   isApiAuthMatrix,
   isApiKeyUsage,
+  isAudioApiInfo,
+  parseApiSurfaces,
   type ApiEndpointInfo,
+  type ApiSurfacesInfo,
   type ApiAuthMatrixRow,
   type ApiKeyEntry,
+  type ApiKeyPolicyPatch,
+  type ApiKeyPolicySaveResult,
   type ModelTestResult,
   type ModelTests,
-} from "./api-keys-utils";
+  type RevealKeyResult,
+} from "./api-key-policy";
 
-interface KeysResponse {
-  // `usage` is optional on the wire only so a malformed payload lands in
-  // fetchKeys' validator rather than at the type boundary. A row without it is
-  // rejected, not defaulted: zeroes would assert "never used" about data we
-  // could not read.
+interface KeysResponse extends UsageReadMetadata {
   keys?: Array<Omit<ApiKeyEntry, "usage"> & { usage?: ApiKeyEntry["usage"] }>;
   attributionSince?: string;
   historyTruncated?: boolean;
+  budgetHistory?: unknown;
   authMatrix?: unknown;
   endpoint?: string;
   baseUrl?: string;
@@ -42,7 +48,10 @@ interface KeysResponse {
   chatCompletionsEndpoint?: string;
   messagesEndpoint?: string;
   modelsEndpoint?: string;
+  geminiModelsEndpoint?: string;
   claudeCodeEnabled?: boolean;
+  surfaces?: unknown;
+  audio?: unknown;
 }
 
 interface CreateKeyResponse {
@@ -53,23 +62,27 @@ interface StartRotationResponse extends CreateKeyResponse {
   rotationId?: unknown;
 }
 
-type CachedKeysShape = {
+type CachedKeysShape = UsageReadMetadata & {
   keys: ApiKeyEntry[];
   endpoints: ApiEndpointInfo;
   claudeCodeEnabled: boolean;
+  /** Absent when the server predates API surface settings. */
+  surfaces?: ApiSurfacesInfo;
   /** Dataset-level: absent means nothing is attributable yet, which is a
    *  different statement from a key whose counters are zero. */
   attributionSince?: string;
   historyTruncated?: boolean;
+  /** Whether budget consumption covers the whole history; absent until a budget exists. */
+  budgetHistory?: "complete" | "importing" | "incomplete";
   authMatrix: ApiAuthMatrixRow[];
 };
 
 const EMPTY_MODELS: ExternalModelRow[] = [];
 
-/** Delete and rename hold the detail pane's navigation lock while in flight,
- *  so they cannot be allowed to hang forever. Generous enough that a slow but
- *  live proxy still lands, short enough that a dead socket gives the UI back. */
 const MUTATION_TIMEOUT_MS = 15_000;
+
+/** How often the key list is read again while the server counts earlier usage into new budgets. */
+const BUDGET_HISTORY_POLL_MS = 2_000;
 
 /** Seed copyable endpoints only when apiBase has a usable origin/host. */
 function seedEndpointsFromApiBase(apiBase: string): ApiEndpointInfo {
@@ -88,6 +101,16 @@ function seedEndpointsFromApiBase(apiBase: string): ApiEndpointInfo {
 function validCachedKeys(cached: CachedKeysShape | null): CachedKeysShape | null {
   if (!cached || !isApiAuthMatrix(cached.authMatrix)) return null;
   if (!Array.isArray(cached.keys) || cached.keys.some(key => !key || !isApiKeyUsage(key.usage) || !validPendingRotation(key.pendingRotation))) return null;
+  if (cached.surfaces !== undefined && !parseApiSurfaces(cached.surfaces)) {
+    // Drop an unusable surface record rather than the whole entry: the page falls back to
+    // the flat endpoint list until the network answer arrives.
+    const { surfaces: _surfaces, ...rest } = cached;
+    cached = rest;
+  }
+  if (cached.endpoints?.audio !== undefined && !isAudioApiInfo(cached.endpoints.audio, cached.endpoints.baseUrl)) {
+    const { audio: _audio, ...endpoints } = cached.endpoints;
+    return { ...cached, endpoints };
+  }
   return cached;
 }
 
@@ -100,12 +123,20 @@ function validPendingRotation(value: ApiKeyEntry["pendingRotation"] | unknown): 
     && typeof pending.expiresAt === "string" && !Number.isNaN(Date.parse(pending.expiresAt));
 }
 
-/**
- * `active` gates both resources. As one panel of the Integrations tab strip
- * this stays mounted while hidden — which is what preserves in-progress key
- * drafts — so without the gate a hidden panel would keep polling the catalog
- * behind whatever tab the user is actually looking at.
- */
+function withSavedPolicy(entry: ApiKeyEntry, saved: Partial<ApiKeyEntry>, sent: { id: string; name?: string } & ApiKeyPolicyPatch): ApiKeyEntry {
+  const fields = Object.keys(sent).filter(field => field !== "id");
+  const next = { ...entry } as unknown as Record<string, unknown>;
+  const answer = saved as Record<string, unknown>;
+  for (const field of fields) {
+    if (answer[field] === undefined) delete next[field];
+    else next[field] = answer[field];
+  }
+  const merged = next as unknown as ApiKeyEntry;
+  if (!("disabled" in sent) && !("expiresAt" in sent)) return merged;
+  const expired = merged.expiresAt !== undefined && !(Date.parse(merged.expiresAt) > Date.now());
+  return { ...merged, status: merged.disabled === true ? "disabled" : expired ? "expired" : "active" };
+}
+
 export default function ApiKeys({ apiBase, active = true }: { apiBase: string; active?: boolean }) {
   const { t, locale } = useI18n();
   const localeTag = LOCALES.find(l => l.code === locale)?.htmlLang;
@@ -122,6 +153,9 @@ export default function ApiKeys({ apiBase, active = true }: { apiBase: string; a
   const cachedModelsEntry = readSessionListCacheEntry<ExternalModelRow[]>(modelsCacheKey);
   const cachedKeys = validCachedKeys(cachedKeysEntry?.data ?? null);
   const cachedModels = cachedModelsEntry?.data ?? null;
+  const currentApiBase = useRef(apiBase);
+  useLayoutEffect(() => { currentApiBase.current = apiBase; }, [apiBase]);
+  const [hiddenMutationBase, setHiddenMutationBase] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [modelQuery, setModelQuery] = useState("");
   const [copiedModelId, setCopiedModelId] = useState<string | null>(null);
@@ -133,6 +167,13 @@ export default function ApiKeys({ apiBase, active = true }: { apiBase: string; a
   const [rotationSecret, setRotationSecret] = useState<{ id: string; key: string; rotationId: string } | null>(null);
   const [rotationCopied, setRotationCopied] = useState(false);
   const creatingRef = useRef(false);
+  const clearDisclosure = useCallback(() => {
+    setNewKey(null);
+    setCopied(false);
+    setRotationSecret(null);
+    setRotationCopied(false);
+  }, []);
+  const disclosure = useKeyDisclosure(apiBase, active, clearDisclosure);
 
   const fetchKeys = useCallback(async (signal: AbortSignal): Promise<CachedKeysShape> => {
     const res = await fetch(`${apiBase}/api/keys`, { signal });
@@ -144,6 +185,8 @@ export default function ApiKeys({ apiBase, active = true }: { apiBase: string; a
     if (rows.some(key => !isApiKeyUsage(key.usage) || !validPendingRotation(key.pendingRotation))) throw new Error(t("api.keysLoadFailed"));
     const validatedKeys = rows as ApiKeyEntry[];
     const derived = deriveApiEndpoints(data.endpoint ?? "");
+    // An older server sends no surfaces; the endpoints panel then keeps its flat list.
+    const surfaces = parseApiSurfaces(data.surfaces);
     const next: CachedKeysShape = {
       // Validate rather than coerce. A missing or malformed `usage` used to
       // become zeroes, which says "used zero times" about data we could not
@@ -155,14 +198,21 @@ export default function ApiKeys({ apiBase, active = true }: { apiBase: string; a
         chatCompletions: data.chatCompletionsEndpoint ?? derived.chatCompletions,
         messages: data.messagesEndpoint ?? derived.messages,
         models: data.modelsEndpoint ?? derived.models,
+        ...(typeof data.geminiModelsEndpoint === "string" && data.geminiModelsEndpoint
+          ? { geminiModels: data.geminiModelsEndpoint } : {}),
+        ...(isAudioApiInfo(data.audio, data.baseUrl ?? derived.baseUrl) ? { audio: data.audio } : {}),
       },
       claudeCodeEnabled: data.claudeCodeEnabled !== false,
+      ...(surfaces ? { surfaces } : {}),
       ...(data.attributionSince ? { attributionSince: data.attributionSince } : {}),
       ...(data.historyTruncated === true ? { historyTruncated: true } : {}),
+      ...(data.budgetHistory === "complete" || data.budgetHistory === "importing" || data.budgetHistory === "incomplete"
+        ? { budgetHistory: data.budgetHistory } : {}),
+      ...readUsageMetadata(data),
       authMatrix: data.authMatrix,
     };
     // Prefixes only — never the secret key material.
-    writeSessionListCacheEntry(keysCacheKey, next);
+    if (!signal.aborted) writeSessionListCacheEntry(keysCacheKey, next);
     return next;
   }, [apiBase, keysCacheKey, t]);
 
@@ -177,7 +227,7 @@ export default function ApiKeys({ apiBase, active = true }: { apiBase: string; a
         : null);
     if (!rawRows) throw new Error(t("api.modelsLoadFailed"));
     const rows = rawRows
-      .filter((row): row is { id: string; owned_by?: string; is_combo?: boolean } => (
+      .filter((row): row is { id: string; owned_by?: string; is_combo?: boolean; native_id?: unknown; policy_id?: unknown } => (
         typeof row === "object"
         && row !== null
         && typeof (row as { id?: unknown }).id === "string"
@@ -217,10 +267,21 @@ export default function ApiKeys({ apiBase, active = true }: { apiBase: string; a
   const keysState = keysResource.state;
   const modelsState = modelsResource.state;
   const keysData = keysState.data ?? cachedKeys;
+  // The server counts a key's earlier usage into its first budget in the background. A second
+  // subscription re-reads the list until it reports that count complete or incomplete, so the
+  // importing notice and the figures it qualifies do not stay as first read.
+  useClientResource(keysResourceKey, fetchKeys, {
+    enabled: active && keysData?.budgetHistory === "importing",
+    pollMs: BUDGET_HISTORY_POLL_MS,
+  });
+  /** The key list as last rendered, read after an await, when the closure's copy may be stale. */
+  const latestKeysData = useRef(keysData);
+  useLayoutEffect(() => { latestKeysData.current = keysData; }, [keysData]);
   const models = modelsState.data ?? cachedModels ?? EMPTY_MODELS;
   const keys = keysData?.keys ?? [];
   const endpoints = keysData?.endpoints ?? seedEndpointsFromApiBase(apiBase);
   const claudeCodeEnabled = keysData?.claudeCodeEnabled ?? true;
+  const surfaces = keysData?.surfaces;
   const attributionSince = keysData?.attributionSince;
   const historyTruncated = keysData?.historyTruncated === true;
   // `?? []` only ever fires while there is no key data at all — both the network
@@ -242,10 +303,12 @@ export default function ApiKeys({ apiBase, active = true }: { apiBase: string; a
   }, [modelQuery, models]);
 
   const handleCreate = async (name?: string): Promise<boolean> => {
+    const generation = disclosure.generation.current;
     if (creatingRef.current) return false;
     creatingRef.current = true;
     setCreating(true);
     setActionError(null);
+    setHiddenMutationBase(null);
     try {
       const effectiveName = name ?? newName;
       const res = await fetch(`${apiBase}/api/keys`, {
@@ -253,14 +316,21 @@ export default function ApiKeys({ apiBase, active = true }: { apiBase: string; a
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: effectiveName || "default" }),
       });
+      if (res.ok) {
+        if (currentApiBase.current === apiBase) refreshKeys();
+        else invalidateClientResource(keysResourceKey);
+      }
       const data = await readJsonOrThrow<CreateKeyResponse>(res, t("api.createFailed"));
+      if (!disclosure.current(generation)) {
+        setHiddenMutationBase(apiBase);
+        return true;
+      }
       if (typeof data?.key !== "string" || data.key.length === 0) {
         setActionError(t("api.createFailed"));
         return false;
       }
       setNewKey(data.key);
       setNewName("");
-      refreshKeys();
       return true;
     } catch {
       setActionError(t("api.createFailed"));
@@ -271,10 +341,6 @@ export default function ApiKeys({ apiBase, active = true }: { apiBase: string; a
     }
   };
 
-  /** Resolves true only when the key is really gone, so the pane can stay put
-   *  until then instead of navigating away from a failure. Bounded: this call
-   *  holds the detail pane's navigation lock, so a connection that never
-   *  answers would otherwise strand the rail, Back, and Overview for good. */
   const handleDelete = async (id: string): Promise<boolean> => {
     setActionError(null);
     const bounded = createBoundedFetch(MUTATION_TIMEOUT_MS);
@@ -297,33 +363,91 @@ export default function ApiKeys({ apiBase, active = true }: { apiBase: string; a
     }
   };
 
-  /** Pessimistic: the name changes on screen only after the server accepts it,
-   *  and a failure keeps the draft rather than discarding what was typed.
-   *  Bounded for the same reason as delete — it holds the same lock. */
-  const handleRename = async (id: string, name: string): Promise<boolean> => {
+  const handleReveal = async (id: string): Promise<RevealKeyResult> => {
+    const bounded = createBoundedFetch(MUTATION_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${apiBase}/api/keys/reveal`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+        signal: bounded.signal,
+        cache: "no-store",
+      });
+      if (res.status === 401 || res.status === 403) return { ok: false, kind: "denied" };
+      if (!res.ok) return { ok: false, kind: "failed" };
+      const body = await res.json() as { key?: unknown };
+      return typeof body.key === "string" && body.key
+        ? { ok: true, key: body.key }
+        : { ok: false, kind: "failed" };
+    } catch {
+      return { ok: false, kind: "failed" };
+    } finally {
+      bounded.clear();
+    }
+  };
+
+  const handleRename = async (id: string, name: string): Promise<ApiKeyPolicySaveResult> => {
+    return handlePatch({ id, name });
+  };
+
+  /** One policy edit from a detail section: scope, lifecycle or budgets. Same contract as rename. */
+  const handleUpdatePolicy = async (id: string, patch: ApiKeyPolicyPatch): Promise<ApiKeyPolicySaveResult> => {
+    return handlePatch({ id, ...patch });
+  };
+
+  const handlePatch = async (body: { id: string; name?: string } & ApiKeyPolicyPatch): Promise<ApiKeyPolicySaveResult> => {
     setActionError(null);
     const bounded = createBoundedFetch(MUTATION_TIMEOUT_MS);
     try {
       const res = await fetch(`${apiBase}/api/keys`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id, name }),
+        body: JSON.stringify(body),
         signal: bounded.signal,
       });
       // The detail pane renders this failure next to the draft it concerns; a
       // page-level banner would say it twice and outlive the key.
-      if (!res.ok) return false;
+      if (res.status === 400) {
+        // The server refused the edit itself, so the pane says why instead of offering a retry.
+        const refusal = await res.json().catch(() => null) as { error?: unknown } | null;
+        return { ok: false, kind: "rejected", ...(typeof refusal?.error === "string" && refusal.error ? { reason: refusal.error } : {}) };
+      }
+      if (!res.ok) return { ok: false, kind: "failed" };
+      const answer = await readJsonIfOk<Partial<ApiKeyEntry>>(res).catch(() => null);
+      const answered = answer?.id === body.id && typeof answer.name === "string" ? answer : null;
+      const reread = answered ? null : await fetchKeys(bounded.signal).catch(() => null);
+      // Checked after the body is read: the user may have switched targets while it arrived.
+      if (currentApiBase.current !== apiBase) {
+        invalidateClientResource(keysResourceKey);
+        return { ok: true };
+      }
+      if (!answered && !reread) return { ok: false, kind: "failed" };
+      const current = latestKeysData.current;
+      const saved = answered ?? reread?.keys.find(key => key.id === body.id);
+      const next = current && saved
+        ? {
+          ...current,
+          ...(reread?.budgetHistory === "importing" ? { budgetHistory: "importing" as const } : {}),
+          keys: current.keys.map(key => key.id === body.id ? withSavedPolicy(key, saved, body) : key),
+        }
+        : reread;
+      if (next) {
+        writeSessionListCacheEntry(keysCacheKey, next);
+        setClientResourceData(keysResourceKey, next);
+      }
       refreshKeys();
-      return true;
+      return { ok: true };
     } catch {
-      return false;
+      return { ok: false, kind: "failed" };
     } finally {
       bounded.clear();
     }
   };
 
   const handleRotationStart = async (id: string): Promise<boolean> => {
+    const generation = disclosure.generation.current;
     setActionError(null);
+    setHiddenMutationBase(null);
     const bounded = createBoundedFetch(MUTATION_TIMEOUT_MS);
     try {
       const res = await fetch(`${apiBase}/api/keys/rotate`, {
@@ -332,10 +456,17 @@ export default function ApiKeys({ apiBase, active = true }: { apiBase: string; a
         body: JSON.stringify({ id }),
         signal: bounded.signal,
       });
+      if (res.ok) {
+        if (currentApiBase.current === apiBase) refreshKeys();
+        else invalidateClientResource(keysResourceKey);
+      }
       const data = await readJsonOrThrow<StartRotationResponse>(res, t("api.rotation.startFailed"));
+      if (!disclosure.current(generation)) {
+        setHiddenMutationBase(apiBase);
+        return true;
+      }
       if (!data || typeof data.key !== "string" || !data.key || typeof data.rotationId !== "string" || !data.rotationId) return false;
       setRotationSecret({ id, key: data.key, rotationId: data.rotationId });
-      refreshKeys();
       return true;
     } catch {
       return false;
@@ -367,23 +498,28 @@ export default function ApiKeys({ apiBase, active = true }: { apiBase: string; a
 
   const copyRotationSecret = async () => {
     if (!rotationSecret) return;
+    const generation = disclosure.generation.current;
     try {
       await navigator.clipboard.writeText(rotationSecret.key);
+      if (!disclosure.current(generation)) return;
       setRotationCopied(true);
-      window.setTimeout(() => setRotationCopied(false), 2000);
+      window.setTimeout(() => { if (disclosure.current(generation)) setRotationCopied(false); }, 2000);
     } catch {
-      setActionError(t("api.key.copyFailed"));
+      if (disclosure.current(generation)) setActionError(t("api.key.copyFailed"));
     }
   };
 
   const copyKey = async () => {
     if (!newKey) return;
+    const generation = disclosure.generation.current;
     setActionError(null);
     try {
       await navigator.clipboard.writeText(newKey);
+      if (!disclosure.current(generation)) return;
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
+      window.setTimeout(() => { if (disclosure.current(generation)) setCopied(false); }, 2000);
     } catch {
+      if (!disclosure.current(generation)) return;
       // The one-time key is the only string in the product with no second
       // chance, so a silent failure here is the worst kind. Keep it on screen.
       setCopied(false);
@@ -480,6 +616,7 @@ export default function ApiKeys({ apiBase, active = true }: { apiBase: string; a
         {subtitleParts[1]}
       </p>
 
+      {hiddenMutationBase === apiBase && <Notice tone="warn">{t("api.key.mutationHidden")}</Notice>}
       {actionError && <Notice tone="err">{actionError}</Notice>}
       {keysState.showError && keysData && <Notice tone="err">{t("api.keysLoadFailed")}</Notice>}
       {/* The model failure is reported inside the models panel, beside the
@@ -496,15 +633,21 @@ export default function ApiKeys({ apiBase, active = true }: { apiBase: string; a
       ) : (
         <>
           <ApiKeysWorkspace
+        key={apiBase}
+        active={active}
+        onPairingStart={() => disclosure.invalidate()}
         keys={keys}
         apiBase={apiBase}
         attributionSince={attributionSince}
         historyTruncated={historyTruncated}
+        usageMetadata={readUsageMetadata(keysData)}
         authMatrix={authMatrix}
         keysLoading={false}
         keysLoadFailed={keysState.showError}
         endpoints={endpoints}
         claudeCodeEnabled={claudeCodeEnabled}
+        surfaces={surfaces}
+        onSurfacesChanged={() => { refreshKeys(); }}
         localeTag={localeTag}
         newName={newName}
         creating={creating}
@@ -513,6 +656,7 @@ export default function ApiKeys({ apiBase, active = true }: { apiBase: string; a
         rotationSecret={rotationSecret}
         rotationCopied={rotationCopied}
         filteredModels={filteredModels}
+        planModels={models}
         modelsLoading={modelsState.showSkeleton && !modelsState.data && !cachedModels}
         // Only announce progress on a retry after failure — quiet warm revisits stay silent.
         modelsRefreshing={modelsState.refreshing && modelsState.showError && (modelsState.data !== undefined || cachedModels !== null)}
@@ -530,13 +674,11 @@ export default function ApiKeys({ apiBase, active = true }: { apiBase: string; a
         onDismissNewKey={() => setNewKey(null)}
         onCopyKey={() => { void copyKey(); }}
         onDelete={handleDelete}
+        onRevealKey={handleReveal}
         onRename={handleRename}
+        onUpdatePolicy={handleUpdatePolicy}
+        budgetHistory={keysData?.budgetHistory}
         {...(isConnectedRuntime() ? {
-          // Key rotation is a connected-client operation: it swaps the data key this
-          // machine uses against its hub, with a commit/abort handshake the hub arbitrates.
-          // A standalone install has no hub to rotate against, so offering the control
-          // there advertises remote hub to someone who never enabled it — and the buttons
-          // would drive a handshake with nothing on the other end.
           onRotationStart: handleRotationStart,
           onRotationCommit: (id: string, rotationId: string) => finishRotation(id, rotationId, "commit"),
           onRotationAbort: (id: string, rotationId: string) => finishRotation(id, rotationId, "abort"),

@@ -1,20 +1,7 @@
-/**
- * The one place that decides which models the management API offers as the
- * web-search sidecar, and which it refuses to persist (#2188).
- *
- * Two routes write `webSearchSidecar.model` — `PUT /api/sidecar-settings`
- * and the `webSearchSidecar` override in `PUT /api/claude-code`. They share
- * this module for the same reason the vision routes share
- * vision-sidecar-options.ts: a gate on one route and a stale copy on the
- * other is the same as no gate at all. `ocx config set` raw JSON writes
- * bypass management gates by design (operator escape hatch, same as vision).
- *
- * Unlike vision's provably-blind gate (reject only on positive proof), the
- * web-search gate is MEMBERSHIP: the executor set is closed and known, so an
- * id outside (candidates ∪ auth slots) can never run and is refused.
- */
 import type { OcxConfig } from "../../types";
-import { AUTH_SLOT_MODELS, resolveSidecarAuth } from "../../sidecar/auth";
+import { AUTH_SLOT_MODELS, isCodexAuthSlotModel, resolveSidecarAuth, resolveAnthropicSidecarAuth, resolveAnthropicHelperInstance, AnthropicHelperUnavailableError, type SidecarAuthState } from "../../sidecar/auth";
+import { ANTHROPIC_INSTANCE_IDS, isAnthropicInstanceId, type AnthropicInstanceId } from "../../providers/anthropic-instance-id";
+import { configuredAnthropicInstance } from "../../providers/anthropic-instance";
 import { pickerVisibleSidecarCandidates, type SidecarCandidate } from "../../sidecar/candidates";
 import { WEB_SEARCH_BACKENDS, webSearchSidecarCandidates } from "../../web-search/backends";
 import type { WebSearchBackendId } from "../../web-search/index";
@@ -24,12 +11,59 @@ import type { WebSearchBackendId } from "../../web-search/index";
 // simply never produce rows.
 export type WebSearchBackend = WebSearchBackendId;
 
-export interface WebSearchCandidateRow extends SidecarCandidate {
+export function sidecarAnthropicPoolOptions(config: OcxConfig,
+  settings: { backend?: string; anthropicInstance?: AnthropicInstanceId }, parentProviderName?: string): {
+    backend?: string; parent?: AnthropicInstanceId; selected?: AnthropicInstanceId;
+    resolved?: AnthropicInstanceId; mixed: boolean; available: AnthropicInstanceId[];
+    code?: "anthropic_helper_unavailable";
+  } {
+  const parent = configuredAnthropicInstance(config, parentProviderName);
+  const available = ANTHROPIC_INSTANCE_IDS.filter(instance => resolveAnthropicSidecarAuth(config, instance) !== undefined);
+  const base = { ...(settings.backend ? { backend: settings.backend } : {}), ...(parent ? { parent } : {}), ...(settings.anthropicInstance ? { selected: settings.anthropicInstance } : {}),
+    mixed: !!parent && !!settings.anthropicInstance && parent !== settings.anthropicInstance, available };
+  if (settings.backend !== "anthropic") return base;
+  try {
+    const resolved = resolveAnthropicHelperInstance(config, { backendFamily: "anthropic",
+      anthropicInstance: settings.anthropicInstance, parentProviderName });
+    const legacy = resolved === undefined ? resolveSidecarAuth(config).anthropicProviderName : resolved;
+    return { ...base, ...(isAnthropicInstanceId(legacy) ? { resolved: legacy } : {}) };
+  } catch (error) {
+    if (!(error instanceof AnthropicHelperUnavailableError)) throw error;
+    return { ...base, code: error.code };
+  }
+}
+
+/** An unavailable explicit pool removes its executor; it never resumes legacy discovery. */
+export function sidecarOptionsAuth(config: OcxConfig, instance?: AnthropicInstanceId): SidecarAuthState {
+  try { return resolveSidecarAuth(config, instance); }
+  catch (error) {
+    if (!(error instanceof AnthropicHelperUnavailableError)) throw error;
+    // Preserve other backend defaults while removing all Anthropic executor authority.
+    const otherBackends = { ...config, providers: Object.fromEntries(Object.entries(config.providers)
+      .filter(([, provider]) => provider.adapter !== "anthropic")) };
+    return { isCodexAuth: resolveSidecarAuth(otherBackends).isCodexAuth, isAnthropicAuth: false };
+  }
+}
+
+/** Apply only the helper identity fields to a typed, isolated validation snapshot. */
+export function sidecarSettingsAfterPatch<T extends { backend?: string; model?: string; anthropicInstance?: AnthropicInstanceId }>(
+  stored: T | undefined, patch: Record<string, unknown>,
+): T {
+  const next = { ...stored } as T;
+  for (const key of ["backend", "model", "anthropicInstance"] as const) {
+    const value = patch[key];
+    if (value === null || (key === "model" && value === "")) delete next[key];
+    else if (value !== undefined) Object.assign(next, { [key]: value });
+  }
+  return next;
+}
+
+interface WebSearchCandidateRow extends SidecarCandidate {
   /** Executor backend that admitted this exact candidate row. */
   backend: WebSearchBackend;
 }
 
-export interface WebSearchModelOption {
+interface WebSearchModelOption {
   value: string;
   label: string;
   /** Exact runnable pair represented by this picker row. */
@@ -41,7 +75,7 @@ export interface WebSearchModelOption {
 
 /** The candidate rows the web-search executors can actually run right now. */
 export async function webSearchCandidateRows(config: OcxConfig): Promise<WebSearchCandidateRow[]> {
-  const auth = resolveSidecarAuth(config);
+  const auth = sidecarOptionsAuth(config, config.webSearchSidecar?.anthropicInstance);
   const all = await pickerVisibleSidecarCandidates(config, auth);
   return webSearchSidecarCandidates(config, auth, all).flatMap(candidate => {
    const descriptor = WEB_SEARCH_BACKENDS.find(entry =>
@@ -50,11 +84,6 @@ export async function webSearchCandidateRows(config: OcxConfig): Promise<WebSear
   });
 }
 
-/**
- * The GUI/CLI option list. The persisted model is display-grandfathered so an
- * operator can SEE a now-illegal setting in the picker (parity with the vision
- * GET); new writes of such an id are still rejected by the gate below.
- */
 export function webSearchModelOptionsFrom(
   config: Pick<OcxConfig, "webSearchSidecar">,
   candidates: readonly WebSearchCandidateRow[],
@@ -82,18 +111,12 @@ export function webSearchModelOptionsFrom(
   return [...byValue.values()].sort((a, b) => a.value.localeCompare(b.value));
 }
 
-/**
- * Membership gate: reject when the id is neither a runnable candidate nor an
- * auth-slot model. Auth slots pass even when the matching login is currently
- * absent — the slot is a legal setting whose executor simply is not live yet,
- * and refusing it would make settings order-dependent on login state.
- */
 export function webSearchModelIsRejected(
   backend: WebSearchBackend,
   requested: string,
   candidates: readonly WebSearchCandidateRow[],
 ): boolean {
-  if (requested === AUTH_SLOT_MODELS.codex) return backend !== "openai";
+  if (isCodexAuthSlotModel(requested)) return backend !== "openai";
   if (requested === AUTH_SLOT_MODELS.anthropic) return backend !== "anthropic";
   return !candidates.some(candidate => candidate.backend === backend && candidate.id === requested);
 }

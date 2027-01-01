@@ -22,12 +22,15 @@ import {
   takeOption,
   type RuntimeApiDeps,
 } from "./runtime-api";
+import { sendClientRequest } from "./integration-input";
+import { NATIVE_CLIENT_IDS, nativeClientsRequest, nativeSwitchRequest, type NativeClientId } from "../integrations/client-contract";
 
 const USAGE = `Usage:
   ocx inspect config [--json]
   ocx inspect catalog [--json]
   ocx inspect routing-analytics [--json]
   ocx inspect pacing [--name <provider>] [--json]
+  ocx inspect accounts --provider <id> [--json]
   ocx inspect key-providers [--json]
   ocx inspect codex-prompt [--text] [--json]
   ocx inspect client-config --client <id> [--json]
@@ -35,6 +38,7 @@ const USAGE = `Usage:
   ocx inspect windows-tray [--json]
   ocx integration native [list] [--json]
   ocx integration native <claude|claude-desktop|codex|grok> <on|off> [--json]
+  ocx integration native cursor [status|local-installer] [--json]
   ocx agent request-user-input [on|off] [--json]`;
 
 /** A read that takes no arguments beyond `--json`. */
@@ -46,11 +50,10 @@ async function read(path: string, argv: string[], deps: RuntimeApiDeps): Promise
   printData(result, wantsJson, summaryLines(result));
 }
 
-const NATIVE_CLIENTS = ["claude", "claude-desktop", "codex", "grok"] as const;
-
 interface NativeClientRow {
   clientId?: string;
   state?: string;
+  unifiedState?: string;
   installed?: boolean;
   desiredEnabled?: boolean;
   configPath?: string;
@@ -70,7 +73,7 @@ function nativeLines(payload: unknown): string[] {
   for (const row of clients) {
     lines.push([
       (row.clientId ?? "?").padEnd(16),
-      (row.state ?? "?").padEnd(10),
+      (row.unifiedState ?? row.state ?? "?").padEnd(10),
       (row.installed === true ? "yes" : row.installed === false ? "no" : "?").padEnd(10),
       (row.desiredEnabled === true ? "on" : row.desiredEnabled === false ? "off" : "?").padEnd(8),
       row.configPath ?? "",
@@ -91,13 +94,13 @@ async function nativeIntegration(argv: string[], deps: RuntimeApiDeps): Promise<
     const args = [...rest];
     const wantsJson = takeFlag(args, "--json");
     rejectArgs(args, USAGE);
-    const result = await runtimeRequest("/api/native-integrations", {}, deps);
+    const result = await sendClientRequest(nativeClientsRequest(), deps);
     printData(result, wantsJson, nativeLines(result));
     return;
   }
 
-  if (!(NATIVE_CLIENTS as readonly string[]).includes(action)) {
-    throw new CliUsageError(`unknown native client ${action}; expected one of ${NATIVE_CLIENTS.join(", ")}`, USAGE);
+  if (!(NATIVE_CLIENT_IDS as readonly string[]).includes(action)) {
+    throw new CliUsageError(`unknown native client ${action}; expected one of ${NATIVE_CLIENT_IDS.join(", ")}`, USAGE);
   }
 
   const args = [...rest];
@@ -108,13 +111,19 @@ async function nativeIntegration(argv: string[], deps: RuntimeApiDeps): Promise<
     throw new CliUsageError(`expected on or off after ${action}`, USAGE);
   }
 
-  // Toggling rewrites the client's own config file, which is why each client has its own route
-  // rather than one route with a client parameter.
-  const result = await runtimeRequest(`/api/native-integrations/${action}`, {
-    method: "PUT",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ enabled: state === "on" }),
-  }, deps);
+  // A native switch is a Home-only decision. The native route (/api/native-integrations/<client>)
+  // writes the Home's switch, records no Home route intent, and runs the client's own transition
+  // (Claude Desktop first-party included); Children keep inheriting their saved default. A Child
+  // refuses here with the Home command for its own device.
+  const { readLinkChildContext } = await import("./link-child");
+  const routeDeps = deps as import("./route-to").RouteToDeps;
+  if ((routeDeps.readChildContext ?? readLinkChildContext)()) {
+    const { routeToAction } = await import("./route-to");
+    await routeToAction([action, state, ...(wantsJson ? ["--json"] : [])], routeDeps);
+    return;
+  }
+  const result = await sendClientRequest(nativeSwitchRequest(action as NativeClientId, state === "on"), deps,
+    { headers: { "content-type": "application/json" } });
   printData(result, wantsJson, summaryLines(result));
 }
 
@@ -212,6 +221,7 @@ export async function handleInspectCommand(argv: string[], deps: RuntimeApiDeps 
     else if (sub === "key-providers") await read("/api/key-providers", rest, deps);
     else if (sub === "windows-tray") await read("/api/windows-tray", rest, deps);
     else if (sub === "pacing") await pacing(rest, deps);
+    else if (sub === "accounts") await (await import("./inspect-accounts")).inspectAccounts(rest, deps);
     else if (sub === "client-config") await clientConfig(rest, deps);
     else if (sub === "codex-prompt") await codexPrompt(rest, deps);
     else if (sub === "star") await star(rest, deps);
@@ -220,11 +230,13 @@ export async function handleInspectCommand(argv: string[], deps: RuntimeApiDeps 
 }
 
 export async function handleIntegrationCommand(argv: string[], deps: RuntimeApiDeps = {}): Promise<number> {
+  if (argv[0] === "native" && argv[1] === "cursor") {
+    const { handleCursorIntegrationCommand } = await import("./integration-cursor");
+    return handleCursorIntegrationCommand(argv.slice(2), deps);
+  }
   return runCliAction(async () => {
     const [sub, ...rest] = argv;
     if (sub === "native" || sub === undefined) await nativeIntegration(sub === undefined ? [] : rest, deps);
     else throw new CliUsageError(`unknown integration command ${sub}`, USAGE);
   });
 }
-
-export const INSPECT_USAGE = USAGE;

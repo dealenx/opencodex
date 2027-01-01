@@ -1,305 +1,115 @@
-/**
- * Client-neutral config export core.
- *
- * One pure function per client, one shared input type. Every export surface (CLI,
- * management API, GUI) consumes this module so the bytes a user copies, downloads, or
- * curls can never drift between surfaces.
- *
- * Two invariants carried over from `ocx opencode` (src/cli/opencode.ts), which owned the
- * OpenCode serializer before it moved here:
- *
- * - **No secret is ever serialized.** Configs carry only the client's documented env
- *   reference (`{env:VAR}` for OpenCode, `$VAR` for Pi); the real admission key travels
- *   through the environment. AGENTS.md treats token serialization as a release blocker.
- * - **No metadata is guessed.** A model with no authoritative context window ships
- *   without context/output fields, and the client applies its own defaults. Pi's `cost`
- *   is omitted entirely rather than zero-filled, because zeros would assert "free",
- *   which is false for routed providers.
- *
- * This module never writes a file. `destination` names the canonical path for a human;
- * targeting it is the caller's explicit act.
- */
+/** Client-neutral config export core. No secret is ever serialized. Configs carry only the client's documented env */
 import { homedir } from "node:os";
-import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
-import { shouldInjectApiAuthHeader, standaloneCodexRoutingTarget } from "../codex/inject";
+import { gentleShellPaths } from "./gentle-shell-path";
+import { absoluteClientPath, ClientPathError, isAbsoluteClientPath } from "./client-path";
+import { hermesConfigPath, ompModelsConfigPath, piConfigPath } from "./config-export-paths";
+export { ClientPathError };
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { buildGeminiCliClientConfig, buildGeminiCliContribution, geminiCliEnvPath, summarizeGeminiCli } from "./config-export/gemini-cli";
+export { geminiCliEnvPath } from "./config-export/gemini-cli";
 import { FORMAT_MEDIA_TYPE, serializeDocument, type ConfigFormat } from "../integrations/serialize";
+import { fileIO } from "../integrations/config-io";
 import { canonicalizeReasoningEfforts } from "../reasoning-effort";
-import { expandFastExportModels } from "./config-export/fast-models";
-import { probeHostname } from "../server/proxy-liveness";
-import type { OcxConfig } from "../types";
+import { selectNestedSelectors } from "./config-export/nested-selectors";
+import { providerCodexAccountMode } from "../providers/registry";
+import { namedExportContext } from "./config-export/alias-selectors";
 
 export type { ConfigFormat } from "../integrations/serialize";
-export type { ManagedFragment, ManagedContribution, BuildContribution, OpencodeLaunchEnv, OpencodeCatalogModel, ExportModel, ExportContext, ExportClientId, ExportClientSpec, PiModelEntry } from "./config-export/contracts";
-export { OPENCODE_PROVIDER_ID, OPENCODE_CONFIG_SCHEMA, OPENCODE_API_KEY_ENV, OPENCODE_API_KEY_ENV_REF, HERMES_API_KEY_ENV, HERMES_API_KEY_ENV_REF, OPENCLAW_API_KEY_ENV, OPENCLAW_API_KEY_ENV_REF, LOOPBACK_API_KEY_PLACEHOLDER, GAJAE_API_KEY_ENV, SCHEMA_REQUIRED_OUTPUT_BUDGET, OPENCODE_PROVIDER_BLOCK_DEFAULT_CONFIG } from "./config-export/constants";
+export type { ManagedFragment, ManagedContribution, BuildContribution, OpencodeLaunchEnv, OpencodeCatalogModel, ExportModel, ExportContext, ExportClientId, ExportClientSpec, PiModelEntry, DroidReasoningDefaults } from "./config-export/contracts";
+export { OPENCODE_PROVIDER_ID, OPENCODE_CONFIG_SCHEMA, OPENCODE_API_KEY_ENV, OPENCODE_API_KEY_ENV_REF, KILO_API_KEY_ENV, KILO_API_KEY_ENV_REF, KILO_CONFIG_SCHEMA, HERMES_API_KEY_ENV, HERMES_API_KEY_ENV_REF, OPENCLAW_API_KEY_ENV, OPENCLAW_API_KEY_ENV_REF, LOOPBACK_API_KEY_PLACEHOLDER, GAJAE_API_KEY_ENV, SCHEMA_REQUIRED_OUTPUT_BUDGET, OPENCODE_PROVIDER_BLOCK_DEFAULT_CONFIG } from "./config-export/constants";
 export { normalizeExportModels } from "./config-export/model-metadata";
 export type { OmpModelEntry, OmpProviderBlock, OmpGeneratedConfig } from "./config-export/omp";
 export type { ZcodeModelEntry, ZcodeProviderBlock, ZcodeGeneratedConfig } from "./config-export/zcode";
+export type { ZcodeStoreProviderRule, ZcodeStoreModelRule } from "./config-export/zcode-store";
+export {
+  ZCODE_STORE_SCHEMA_VERSION,
+  ZCODE_STORE_PROVIDER_GROUP,
+  ZCODE_STORE_API_TYPE,
+  ZCODE_STORE_PROVIDER_NAME,
+  ZCODE_STORE_PROVIDER_RULES_PATH,
+  ZCODE_STORE_MODEL_RULES_PATH,
+  buildZcodeStoreProviderRule,
+  buildZcodeStoreContribution,
+  zcodeStoreSchemaEstablished,
+} from "./config-export/zcode-store";
 export type { DshReasoningEffort, DshWireReasoningEffort, DshModelEntry, DshProviderBlock, DshGeneratedConfig } from "./config-export/dsh";
+export { dshHomeDir, dshConfigPath, dshProfilePatchPath, DSH_DESKTOP_PROFILE, DSH_TUI_PROFILE, DSH_PROFILE_PROVIDER_PATH, dshProfilePatchEstablished, buildDshProfilePatchContribution } from "./config-export/dsh-profiles";
 export type { McodeProviderBlock, McodeModelEntry, McodeGeneratedConfig } from "./config-export/mcode";
 export type { RaycastAbility, RaycastAbilityName, RaycastModelEntry, RaycastProviderEntry, RaycastGeneratedConfig } from "./config-export/raycast";
 export { buildRaycastClientConfig, summarizeRaycast, buildRaycastContribution } from "./config-export/raycast";
+export { droidHomeDir, droidConfigPath, buildDroidClientConfig, summarizeDroid, buildDroidContribution, droidReasoningModels, droidDefaultsFromOwnedRows, validateDroidReasoningDefaults } from "./config-export/droid";
+export type { DroidModelEntry, DroidGeneratedConfig } from "./config-export/droid";
 
-import type { OpencodeLaunchEnv, OpencodeCatalogModel, ExportContext, PiModelEntry, ManagedContribution, ManagedFragment, ExportClientId, ExportClientSpec } from "./config-export/contracts";
-import { OPENCODE_API_KEY_ENV_REF, OPENCODE_PROVIDER_BLOCK_DEFAULT_CONFIG, OPENCODE_CONFIG_SCHEMA, OPENCODE_PROVIDER_ID, PI_API_DIALECT, LOOPBACK_API_KEY_PLACEHOLDER, HERMES_API_KEY_ENV_REF, OPENCLAW_API_KEY_ENV_REF, GAJAE_API_KEY_ENV, OPENCODE_API_KEY_ENV, HERMES_API_KEY_ENV, OPENCLAW_API_KEY_ENV } from "./config-export/constants";
-import { exportModelLabel, authoritativeContextWindow, outputBudgetFor, normalizeExportModels, inputModalitiesForClient, proxyAdmissionHeaders, singleFragment } from "./config-export/model-metadata";
+import type { ExportModel, OpencodeLaunchEnv, ExportContext, PiModelEntry, ManagedContribution, ManagedFragment, ExportClientId, ExportClientSpec } from "./config-export/contracts";
+import { filterDirectModeBareNative, isBareNativeRow } from "./config-export/contracts";
+export { filterDirectModeBareNative, isBareNativeRow } from "./config-export/contracts";
+import {
+  buildOpencodeClientConfig,
+  buildOpencodeContribution,
+  opencodeGlobalConfigPath,
+  summarizeOpencode,
+} from "./config-export/opencode";
+export type {
+  OpencodeGeneratedConfig,
+  OpencodeModelEntry,
+  OpencodeModelVariant,
+  OpencodeProviderBlock,
+  OpencodeProviderBlocks,
+  OpencodeProviderConnection,
+  OpencodeV2ModelEntry,
+  OpencodeV2ProviderBlock,
+} from "./config-export/opencode";
+export {
+  buildOpencodeProviderBlockFromCatalog,
+  opencodeGlobalConfigPath,
+  opencodeProviderBlocks,
+  opencodeProxyBaseUrl,
+  opencodeV2ProviderBlock,
+} from "./config-export/opencode";
+import { OPENCODE_PROVIDER_ID, PI_API_DIALECT, LOOPBACK_API_KEY_PLACEHOLDER, HERMES_API_KEY_ENV_REF, OPENCLAW_API_KEY_ENV_REF, OPENCODE_API_KEY_ENV, HERMES_API_KEY_ENV, OPENCLAW_API_KEY_ENV, KILO_API_KEY_ENV } from "./config-export/constants";
+import { exportModelLabel, authoritativeContextWindow, outputBudgetFor, inputBudgetFor, normalizeExportModels, inputModalitiesForClient, proxyAdmissionHeaders, singleFragment } from "./config-export/model-metadata";
 import { buildOmpClientConfig, summarizeOmp, buildOmpContribution } from "./config-export/omp";
-import { buildDshClientConfig, summarizeDsh, buildDshContribution } from "./config-export/dsh";
+import { dshExportSpec } from "./config-export/dsh-profiles";
 import { buildMcodeClientConfig, summarizeMcode, buildMcodeContribution } from "./config-export/mcode";
 import { buildZcodeClientConfig, summarizeZcode, buildZcodeContribution } from "./config-export/zcode";
+import { buildClineClientConfig, summarizeCline, buildClineContribution } from "./config-export/cline";
 import { buildRaycastClientConfig, summarizeRaycast, buildRaycastContribution } from "./config-export/raycast";
+import { buildKiloClientConfig, summarizeKilo, buildKiloContribution, kiloConfigPath } from "./config-export/kilo";
+export { kiloConfigPath, kiloHomeDir, kiloCandidatePath, KILO_CONFIG_CANDIDATES } from "./config-export/kilo";
+export type { KiloGeneratedConfig, KiloProviderBlock, KiloModelEntry } from "./config-export/kilo";
+import { droidConfigPath, buildDroidClientConfig, summarizeDroid, buildDroidContribution } from "./config-export/droid";
+import {
+  buildCommandCodeClientConfig,
+  summarizeCommandCode,
+  buildCommandCodeContribution,
+  commandCodeProviderRoot,
+  type CommandCodeGeneratedConfig,
+  type CommandCodeModelEntry,
+  type CommandCodeProviderBlock,
+} from "./config-export/commandcode";
 
+export type { CommandCodeGeneratedConfig, CommandCodeModelEntry, CommandCodeProviderBlock };
+export { buildCommandCodeClientConfig, summarizeCommandCode, buildCommandCodeContribution, commandCodeProviderRoot };
+import { agentConfigPath, buildQoderCnClientConfig, buildQoderCnContribution, buildWorkbuddyClientConfig, buildWorkbuddyContribution, summarizeWorkbuddy, workbuddyApplyRefusal } from "./config-export/agent-clients";
+import { buildQoderClientConfig, summarizeQoder, buildQoderContribution, qoderConfigPath } from "./config-export/qoder";
+export { buildQoderClientConfig, qoderConfigPath, qoderHomeDir, type QoderGeneratedConfig } from "./config-export/qoder";
+import { buildT3CodeClientConfig, summarizeT3Code, buildT3CodeContribution, t3codeApplyRefusal, t3codeConfigPath } from "./config-export/t3code";
+export { buildT3CodeClientConfig, t3codeConfigPath, t3codeHomeDir, type T3CodeGeneratedConfig } from "./config-export/t3code";
+import {
+  buildGithubCopilotAppClientConfig as buildCopilotApp,
+  buildGithubCopilotAppContribution, githubCopilotAppApplyRefusal, githubCopilotAppConfigPath, summarizeGithubCopilotApp,
+} from "./config-export/github-copilot-app";
+import { buildGithubCopilotClientConfig, summarizeGithubCopilot, buildGithubCopilotContribution, githubCopilotApplyRefusal, githubCopilotConfigPath } from "./config-export/github-copilot";
+export { buildGithubCopilotClientConfig, githubCopilotConfigPath, githubCopilotHomeDir, type GithubCopilotGeneratedConfig } from "./config-export/github-copilot";
 
-
-export interface OpencodeModelEntry {
-  name: string;
-  limit?: { context: number; output: number };
-}
-
-/**
- * One selectable reasoning effort.
- *
- * opencode V2 applies these only from the `providers` block: a `variants` array under the
- * legacy `provider` block is parsed and then dropped, so the V1 block stays variant-free
- * rather than carrying fields that look configured but never reach a request.
- */
-export interface OpencodeModelVariant {
-  id: string;
-  settings: { reasoningEffort: string };
-}
-
-export interface OpencodeV2ModelEntry extends OpencodeModelEntry {
-  variants?: OpencodeModelVariant[];
-}
-
-/** Endpoint and admission, spelled once and shared by both block generations. */
-export interface OpencodeProviderConnection {
-  baseURL: string;
-  apiKey?: string;
-  headers?: Record<string, string>;
-}
-
-/** opencode V1 provider block: `npm` + `options`. */
-export interface OpencodeProviderBlock {
-  npm: string;
-  name: string;
-  options: OpencodeProviderConnection;
-  models: Record<string, OpencodeModelEntry>;
-}
-
-/** opencode V2 provider block: `package` + `settings`. The only form whose variants apply. */
-export interface OpencodeV2ProviderBlock {
-  package: string;
-  name: string;
-  settings: OpencodeProviderConnection;
-  models: Record<string, OpencodeV2ModelEntry>;
-}
-
-/**
- * Both generations, always built together: they are one document's two fragments and must
- * agree on the model set, the names, and the connection. Building them in one pass is what
- * makes that a fact rather than a convention.
- */
-export interface OpencodeProviderBlocks {
-  v1: OpencodeProviderBlock;
-  v2: OpencodeV2ProviderBlock;
-}
-
-export interface OpencodeGeneratedConfig {
-  $schema: string;
-  /** Legacy block. Kept so opencode V1 installs keep working; V2 merges both and this one loses. */
-  provider: Record<string, OpencodeProviderBlock>;
-  /** opencode V2 block. */
-  providers: Record<string, OpencodeV2ProviderBlock>;
-}
-
-/**
- * The proxy speaks the OpenAI-compatible shape at /v1, which opencode reaches through
- * the AI SDK's openai-compatible package (the same wiring users hand-write today).
- */
-const OPENCODE_PROVIDER_NPM = "@ai-sdk/openai-compatible";
-
-/**
- * opencode V2's spelling of the same runtime. V2 resolves providers through its own
- * package table and ignores the V1 `npm` field, so a V2 block has to name this package
- * or the provider is not loaded at all.
- *
- * Verified end-to-end against opencode 0.0.0-beta-18684: `GET /api/model` resolves this
- * package for the provider and applies the per-model `variants`. opencode changes its
- * provider package table between releases, so re-verify the supported range whenever it
- * moves; a stale string breaks only the V2 block, silently.
- */
-const OPENCODE_V2_PROVIDER_PACKAGE = "@opencode-ai/ai/providers/openai-compatible";
-
-/** Display name for the provider block, identical in both generations. */
-const OPENCODE_PROVIDER_NAME = "OpenCodex";
-
-/**
- * Resolve the user's global opencode config path. opencode uses the XDG layout on every
- * platform (including Windows, where it is %USERPROFILE%\.config\opencode).
- */
-export function opencodeGlobalConfigPath(
-  env: OpencodeLaunchEnv = process.env,
-  home: string = homedir(),
-): string {
-  const xdg = env.XDG_CONFIG_HOME && env.XDG_CONFIG_HOME.length > 0 ? env.XDG_CONFIG_HOME : join(home, ".config");
-  return join(xdg, "opencode", "opencode.json");
-}
-
-const OMP_PROFILE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-const OMP_WINDOWS_RESERVED_PROFILE_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?$/i;
-
-function ompProfileName(env: OpencodeLaunchEnv): string | undefined {
-  // OMP_PROFILE wins by presence, even when explicitly empty; PI_PROFILE is
-  // only the legacy fallback when the canonical variable is undefined.
-  const raw = env.OMP_PROFILE !== undefined ? env.OMP_PROFILE : env.PI_PROFILE;
-  const profile = raw?.trim();
-  if (!profile || profile === "default") return undefined;
-  if (
-    profile === "."
-    || profile === ".."
-    || profile.endsWith(".")
-    || !OMP_PROFILE_NAME_RE.test(profile)
-    || OMP_WINDOWS_RESERVED_PROFILE_RE.test(profile)
-  ) {
-    throw new ClientPathError(`Invalid OMP profile "${raw}"`);
-  }
-  return profile;
-}
-
-/**
- * Pi resolves its agent directory from `PI_CODING_AGENT_DIR`, falling back to
- * `~/.pi/agent`. `ompAgentDir` below already reads that variable — OMP is a Pi
- * derivative — so Pi's own resolver honoring it is what makes the two agree
- * rather than a new claim about Pi's contract.
- *
- * A relative override is refused for the same reason MCode's and ZCode's are: a
- * background proxy and a foreground client can have different working
- * directories, and would otherwise disagree about which file is named.
- */
-export function piAgentDir(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
-  const override = env.PI_CODING_AGENT_DIR?.trim();
-  if (override) return absoluteClientPath(override, home, "PI_CODING_AGENT_DIR");
-  return join(home, ".pi", "agent");
-}
-
-/** Pi's canonical custom-provider catalog. */
-export function piConfigPath(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
-  return join(piAgentDir(env, home), "models.json");
-}
-
-/** Resolve the global Oh My Pi agent directory using OMP's own env precedence. */
-export function ompAgentDir(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
-  const profile = ompProfileName(env);
-  if (!profile) {
-    const override = env.PI_CODING_AGENT_DIR?.trim();
-    if (override) return absoluteClientPath(override, home, "PI_CODING_AGENT_DIR");
-  }
-  // OMP treats PI_CONFIG_DIR as a directory name relative to the user's home,
-  // even when the value starts with `/` or `~`. Mirror that path.join contract
-  // exactly instead of assigning those values different filesystem semantics.
-  const root = join(home, env.PI_CONFIG_DIR || ".omp");
-  return profile ? join(root, "profiles", profile, "agent") : join(root, "agent");
-}
-
-/** OMP's canonical custom-provider catalog. */
-export function ompModelsConfigPath(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
-  const agentDir = ompAgentDir(env, home);
-  const yamlFallback = join(agentDir, "models.yaml");
-  const canonical = join(agentDir, "models.yml");
-  return !existsSync(canonical) && existsSync(yamlFallback) ? yamlFallback : canonical;
-}
-
-/** Compose the OpenAI-compatible proxy base URL from a live probe result. */
-export function opencodeProxyBaseUrl(
-  port: number,
-  hostname?: string,
-  config?: Pick<OcxConfig, "unauthenticatedLoopbackListener">,
-): string {
-  if (config?.unauthenticatedLoopbackListener?.enabled) {
-    return standaloneCodexRoutingTarget(port, {
-      hostname,
-      unauthenticatedLoopbackListener: config.unauthenticatedLoopbackListener,
-    }).baseUrl;
-  }
-  return `http://${probeHostname(hostname)}:${port}/v1`;
-}
-
-/**
- * Hermes resolves its home the way cc-switch's writer does: an explicit
- * `HERMES_HOME`, then Windows `%LOCALAPPDATA%\hermes`, then `~/.hermes`.
- */
-export function hermesHomeDir(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
-  const override = env.HERMES_HOME?.trim();
-  if (override) return override;
-  if (process.platform === "win32") {
-    const local = env.LOCALAPPDATA?.trim();
-    return join(local && local.length > 0 ? local : join(home, "AppData", "Local"), "hermes");
-  }
-  return join(home, ".hermes");
-}
-
-export function hermesConfigPath(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
-  return join(hermesHomeDir(env, home), "config.yaml");
-}
-
-/**
- * Expand `~` against the effective home; REFUSE anything still relative.
- *
- * A first attempt at this called `resolve()` and claimed the path would "mean
- * the same thing next time". It does not: `resolve()` only anchors the current
- * invocation, so applying from one directory and disabling from another still
- * resolved two different files — the second reported "not applied" and left
- * the managed block behind with nothing claiming it.
- *
- * There is no honest way to recover the other process's cwd, so a relative
- * selector is refused at the boundary instead of being silently anchored to
- * whichever directory we happened to start in. A `~` path IS stable, because
- * it anchors to the effective home rather than the cwd.
- */
-export class ClientPathError extends Error {}
-
-function absoluteClientPath(raw: string, home: string, variable: string): string {
-  const trimmed = raw.trim();
-  if (trimmed === "~") return home;
-  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) return join(home, trimmed.slice(2));
-  if (!isAbsolute(trimmed)) {
-    throw new ClientPathError(
-      `${variable} must be an absolute path or start with ~; "${trimmed}" depends on the working directory, `
-      + "so opencodex and the client would disagree about which file it names.",
-    );
-  }
-  return trimmed;
-}
-
-/**
- * OpenClaw's EFFECTIVE home: `OPENCLAW_HOME` outranks the OS home.
- *
- * Everything below derives from this, which is why it is separate: a profile
- * directory and the default state directory both hang off the effective home,
- * not off `homedir()`.
- */
+/** OpenClaw's EFFECTIVE home: `OPENCLAW_HOME` outranks the OS home. */
 function openclawEffectiveHome(env: OpencodeLaunchEnv, home: string): string {
   const override = env.OPENCLAW_HOME?.trim();
   return override ? absoluteClientPath(override, home, "OPENCLAW_HOME") : home;
 }
 
-/**
- * OpenClaw's state directory, in the gateway's own precedence order:
- *
- * 1. `OPENCLAW_STATE_DIR` — an explicit relocation wins outright.
- * 2. `OPENCLAW_PROFILE` — a named profile is `.openclaw-<profile>` under the
- *    effective home. `default` is the unnamed profile, so it stays
- *    `.openclaw`.
- * 3. `.openclaw` under the effective home (`OPENCLAW_HOME` or the OS home).
- *
- * This is also what "is it installed?" detection looks at, so it has to follow
- * the same selectors the gateway does — otherwise an operator running a
- * profile reads as not installed while their gateway runs fine. We honor the
- * ENVIRONMENT selectors only: a `--profile` flag passed to some other process
- * is not something we can observe, and guessing it would be worse than
- * following the same environment the user gave us.
- */
+/** OpenClaw's state directory, in the gateway's own precedence order. */
 export function openclawHomeDir(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
   const stateDir = env.OPENCLAW_STATE_DIR?.trim();
   const effectiveHome = openclawEffectiveHome(env, home);
@@ -308,13 +118,8 @@ export function openclawHomeDir(env: OpencodeLaunchEnv = process.env, home: stri
   // OpenClaw compares the profile name case-insensitively, so `DEFAULT` is
   // still the unnamed profile rather than a `.openclaw-DEFAULT` directory.
   if (profile && profile.toLowerCase() !== "default") return join(effectiveHome, `.openclaw-${profile}`);
-  /*
-   * `.clawdbot` is not migration debris — OpenClaw still treats it as an
-   * active runtime candidate, preferring the modern directory when it exists
-   * and otherwise selecting the legacy one. Mirroring that order is not
-   * guessing: an install that has not migrated is one this integration would
-   * otherwise report as "not installed" while its gateway runs fine.
-   */
+  // `.clawdbot` is not migration debris — OpenClaw still treats it as an active runtime candidate,
+  // preferring the modern directory when it exists and otherwise selecting the legacy one.
   const modern = join(effectiveHome, ".openclaw");
   if (existsSync(modern)) return modern;
   const legacy = join(effectiveHome, ".clawdbot");
@@ -322,30 +127,12 @@ export function openclawHomeDir(env: OpencodeLaunchEnv = process.env, home: stri
   return modern;
 }
 
-/**
- * The config file OpenClaw actually reads.
- *
- * An explicit `OPENCLAW_CONFIG_PATH` wins outright — it is a file selector, so
- * it does NOT relocate the state directory that detection looks at. Otherwise
- * `openclaw.json` under the resolved state directory.
- *
- * Ignoring these selectors meant the toggle could report success after writing
- * `~/.openclaw/openclaw.json` while the running gateway read somewhere else —
- * and snapshot the wrong file, so the rollback promise pointed at a file
- * nobody loads.
- */
+/** The config file OpenClaw actually reads. */
 export function openclawConfigPath(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
   const explicit = env.OPENCLAW_CONFIG_PATH?.trim();
   if (explicit) return absoluteClientPath(explicit, openclawEffectiveHome(env, home), "OPENCLAW_CONFIG_PATH");
-  /*
-   * OpenClaw searches FILE candidates, not directories: a `.openclaw`
-   * directory that exists but holds no config does not beat an actual
-   * `.clawdbot/clawdbot.json`. Checking the directory first picked an
-   * absent modern file over a real legacy one and wrote where nothing reads.
-   *
-   * An explicit state dir still scopes the search to that directory, because
-   * the operator named it.
-   */
+  // OpenClaw searches FILE candidates, not directories: a `.openclaw` directory that exists but holds no
+  // config does not beat an actual `.clawdbot/clawdbot.json`.
   const stateOverride = env.OPENCLAW_STATE_DIR?.trim();
   const effectiveHome = openclawEffectiveHome(env, home);
   const profile = env.OPENCLAW_PROFILE?.trim();
@@ -383,32 +170,9 @@ export function gajaeConfigPath(env: OpencodeLaunchEnv = process.env, home: stri
   return join(gajaeHomeDir(env, home), "agent", "models.yml");
 }
 
-/** DSH_HOME uses the raw nonblank value; trimming it would name a different path. */
-export function dshHomeDir(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
-  const raw = env.DSH_HOME;
-  if (raw === undefined || raw.trim().length === 0) return join(home, ".dsh");
-  if (raw === "~") return home;
-  if (raw.startsWith("~/") || raw.startsWith("~\\")) return join(home, raw.slice(2));
-  if (!isAbsolute(raw)) {
-    throw new ClientPathError(
-      `DSH_HOME must be an absolute path or start with ~; "${raw}" depends on the working directory, `
-      + "so opencodex and DSH would disagree about which settings file it names.",
-    );
-  }
-  // DSH calls node:path.resolve after tilde expansion. Preserve the raw value
-  // for the decision above, then normalize the absolute spelling the same way
-  // so both processes bind ownership and locks to one path string.
-  return resolve(raw);
-}
-
-export function dshConfigPath(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
-  return join(dshHomeDir(env, home), "settings.yaml");
-}
-
 /**
- * MiniMax Code stores runtime state under `MINIMAX_DATA_DIR`, then the legacy
- * `MAVIS_DATA_DIR`, and finally `~/.minimax`. Relative overrides are refused
- * because a background proxy and a foreground client can have different CWDs.
+ * MiniMax Code stores runtime state under `MINIMAX_DATA_DIR`, then the legacy `MAVIS_DATA_DIR`, and
+ * finally `~/.minimax`.
  */
 export function mcodeHomeDir(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
   const primary = env.MINIMAX_DATA_DIR?.trim();
@@ -422,30 +186,92 @@ export function mcodeConfigPath(env: OpencodeLaunchEnv = process.env, home: stri
   return join(mcodeHomeDir(env, home), "config.yaml");
 }
 
-/**
- * ZCode (Z.ai's desktop client) keeps everything under `~/.zcode`; custom
- * providers live in `v2/config.json`. `ZCODE_DATA_DIR` mirrors the other
- * clients' override convention; relative overrides are refused for the same
- * reason as MCode's.
- */
-export function zcodeHomeDir(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
+/** Bootstrap settings always stay at the default home, even after relocation. */
+export type ZcodePathIO = {
+  readText: (path: string) => { kind: "text"; text: string } | { kind: "missing" } | { kind: "failed"; code?: string };
+};
+const zcodePathIO: ZcodePathIO = {
+  /** Shares the integration reader's four-MiB limit and regular-file-only bootstrap contract. */
+  readText: path => fileIO().readText(path),
+};
+export class ZcodeSettingsPathError extends ClientPathError {}
+
+export function zcodeBootstrapSettingsPath(home: string = homedir()): string {
+  return join(home, ".zcode", "v2", "setting.json");
+}
+
+/** The pre-relocation path is retained solely to recognize historical ownership. */
+export function zcodeLegacyHomeDir(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
   const override = env.ZCODE_DATA_DIR?.trim();
-  if (override) return absoluteClientPath(override, home, "ZCODE_DATA_DIR");
-  return join(home, ".zcode");
+  return override ? absoluteClientPath(override, home, "ZCODE_DATA_DIR") : join(home, ".zcode");
 }
 
-export function zcodeConfigPath(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
-  return join(zcodeHomeDir(env, home), "v2", "config.json");
+/** ZCODE_DATA_DIR names the .zcode root; dataBaseDir names its parent. */
+export function zcodeHomeDir(env: OpencodeLaunchEnv = process.env, home: string = homedir(), io: ZcodePathIO = zcodePathIO): string {
+  if (env.ZCODE_DATA_DIR?.trim()) return zcodeLegacyHomeDir(env, home);
+  const bootstrap = zcodeBootstrapSettingsPath(home);
+  const read = io.readText(bootstrap);
+  if (read.kind === "missing") return join(home, ".zcode");
+  const unknown = () => new ZcodeSettingsPathError(
+    `ZCode's active data root is unknown: ${bootstrap} must be readable JSON with an absolute dataBaseDir (or no dataBaseDir). Repair the bootstrap setting before enabling or refreshing; no legacy provider will be applied.`,
+  );
+  if (read.kind !== "text") throw unknown();
+  let settings: unknown;
+  try { settings = JSON.parse(read.text); } catch { throw unknown(); }
+  if (settings === null || typeof settings !== "object" || Array.isArray(settings)) throw unknown();
+  const base = (settings as Record<string, unknown>).dataBaseDir;
+  if (base === undefined) return join(home, ".zcode");
+  // Match the native path's value, without cwd or tilde expansion. The native
+  // ZCODE_DATA_BASE_DIR selector is not an alias for our ZCODE_DATA_DIR.
+  if (typeof base !== "string" || !isAbsoluteClientPath(base) || base.includes("\0")) throw unknown();
+  return join(base, ".zcode");
+}
+
+export function zcodeConfigPath(env: OpencodeLaunchEnv = process.env, home: string = homedir(), io?: ZcodePathIO): string {
+  return join(zcodeHomeDir(env, home, io), "v2", "config.json");
 }
 
 /**
- * Prime Agent resolves its agent directory from `PRIME_AGENT_CODING_AGENT_DIR`
- * — the brand-derived spelling of the `PI_CODING_AGENT_DIR` that `ompAgentDir`
- * already honors, because the agent builds that variable name from its own
- * `piConfig.name` — and otherwise falls back to `~/.prime/agent`. Relative
- * overrides are refused for the same reason as MCode's and ZCode's: a
- * background proxy and a foreground client can have different working
- * directories.
+ * The home directory Command Code itself resolves: `env.HOME ?? env.USERPROFILE` (`homeDir15` in the
+ * published `command-code@1.66.0` bundle). On POSIX `os.homedir()` already reads `$HOME`, so the two
+ * agree and `home` is returned as is. On Windows `os.homedir()` reads `%USERPROFILE%` and ignores
+ * `HOME`, which Git for Windows, MSYS2 and Cygwin set, so a user whose `HOME` differs would get a
+ * provider block in a store Command Code never opens.
+ */
+export function commandCodeUserHome(env: OpencodeLaunchEnv = process.env, home: string = homedir(), platform: NodeJS.Platform = process.platform): string {
+  if (platform !== "win32" || home !== homedir()) return home;
+  const value = env.HOME ?? env.USERPROFILE;
+  return typeof value === "string" && value.trim() && isAbsoluteClientPath(value, platform) ? value : home;
+}
+
+/**
+ * Command Code's provider store directory — `.commandcode` under the home the client resolves (see
+ * {@link commandCodeUserHome}), with no override.
+ */
+export function commandCodeHomeDir(env: OpencodeLaunchEnv = process.env, home: string = homedir(), platform: NodeJS.Platform = process.platform): string {
+  return join(commandCodeUserHome(env, home, platform), ".commandcode");
+}
+
+export function commandCodeConfigPath(env: OpencodeLaunchEnv = process.env, home: string = homedir(), platform: NodeJS.Platform = process.platform): string {
+  return join(commandCodeHomeDir(env, home, platform), "providers.json");
+}
+
+/** Command Code's credential store, next to the provider file. */
+export function commandCodeAuthPath(env: OpencodeLaunchEnv = process.env, home: string = homedir(), platform: NodeJS.Platform = process.platform): string {
+  return join(commandCodeHomeDir(env, home, platform), "auth.json");
+}
+
+/** The provider store a current ZCode reads, which is NOT the file above. */
+export function zcodeProviderStorePath(env: OpencodeLaunchEnv = process.env, home: string = homedir(), io?: ZcodePathIO): string {
+  const override = env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE?.trim();
+  if (override) return absoluteClientPath(override, home, "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE");
+  return join(zcodeHomeDir(env, home, io), "v2", "provider_config.json");
+}
+
+/**
+ * Prime Agent resolves its agent directory from `PRIME_AGENT_CODING_AGENT_DIR` — the brand-derived
+ * spelling of the `PI_CODING_AGENT_DIR` that `ompAgentDir` already honors, because the agent builds
+ * that variable name from its own `piConfig.name` — and otherwise falls back to `~/.prime/agent`.
  */
 export function primeAgentDir(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
   const override = env.PRIME_AGENT_CODING_AGENT_DIR?.trim();
@@ -459,38 +285,42 @@ export function primeConfigPath(env: OpencodeLaunchEnv = process.env, home: stri
 }
 
 /**
- * Aside's state root. Unlike every other client here, Aside ships NO variable
- * that relocates it: its CLI carries `ASIDE_DAEMON_BASE_URL`,
- * `ASIDE_PRODUCT_VARIANT` and similar, and the only `.aside` path baked into the
- * binary is its own update-check file under `~/.aside/cli`. So there is no
- * client-owned override to mirror, and this registry does not invent one.
+ * omo resolves its agent directory from THREE variables, in its own order: `OMO_CODING_AGENT_DIR`,
+ * then `SENPI_CODING_AGENT_DIR`, then `PI_CODING_AGENT_DIR`, falling back to `~/.omo/agent`.
  */
-export function asideHomeDir(_env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
-  return join(home, ".aside");
+export function omoAgentDir(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
+  const omo = env.OMO_CODING_AGENT_DIR?.trim();
+  if (omo) return absoluteClientPath(omo, home, "OMO_CODING_AGENT_DIR");
+  const senpi = env.SENPI_CODING_AGENT_DIR?.trim();
+  if (senpi) return absoluteClientPath(senpi, home, "SENPI_CODING_AGENT_DIR");
+  const pi = env.PI_CODING_AGENT_DIR?.trim();
+  if (pi) return absoluteClientPath(pi, home, "PI_CODING_AGENT_DIR");
+  return join(home, ".omo", "agent");
+}
+
+/** omo's canonical custom-provider catalog, read by the senpi engine it wraps. */
+export function omoConfigPath(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
+  return join(omoAgentDir(env, home), "models.json");
 }
 
 /**
- * Which account's catalog we write.
- *
- * Aside is per-ACCOUNT: state lives under `~/.aside/u/<id>/` and the id comes
- * from `accounts.json`, which Aside maintains. That makes this the only path
- * resolver here that parses file CONTENTS rather than probing existence — the
- * module already does the latter at four sites.
- *
- * It throws rather than defaulting. A machine can hold several accounts (both
- * `u/0` and `u/1` existed on the machine this was developed against), so
- * guessing `0` when the manifest cannot be read would name a real config file
- * belonging to a DIFFERENT account, pass the installed-directory check, and
- * write into somebody else's catalog. An unresolvable account is reported the
- * same way an unresolvable `DSH_HOME` is.
- *
- * Callers that need BOTH the config path and the detect directory must derive
- * them from ONE call to `asideAccountDir` rather than calling the two exported
- * helpers in sequence: `resolveIntegrationPaths` in the integration registry is
- * that seam. Caching here cannot substitute for it — a cache keyed on the
- * manifest's mtime re-reads exactly when the manifest changes, which is the
- * case the consistency is needed for.
+ * Aside's state root. Unlike every other client here, Aside ships NO variable that relocates it: its
+ * CLI carries `ASIDE_DAEMON_BASE_URL`, `ASIDE_PRODUCT_VARIANT` and similar, and the only `.aside`
+ * path baked into the binary is its own update-check file under `~/.aside/cli`.
  */
+export function asideHomeDir(_env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
+  const root = join(home, ".aside");
+  // A user who relocated Aside (for example to an external volume) leaves ~/.aside as a symlink, and
+  // Aside itself follows it (issue 5648).
+  try {
+    if (lstatSync(root).isSymbolicLink() && statSync(root).isDirectory()) return realpathSync.native(root);
+  } catch {
+    // Missing or unreadable: the literal path lets the profile reader report it.
+  }
+  return root;
+}
+
+/** Which account's catalog we write. */
 function asideCurrentAccountId(root: string): number {
   const manifest = join(root, "accounts.json");
   let raw: string;
@@ -521,11 +351,7 @@ function asideCurrentAccountId(root: string): number {
   return id;
 }
 
-/**
- * The signed-in account's directory. This is also the install signal: the CLI
- * creates `~/.aside/cli` for its own update check before any account exists, so
- * the OUTER directory can be present on a machine that never signed in.
- */
+/** The signed-in account's directory. */
 export function asideAccountDir(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
   const root = asideHomeDir(env, home);
   return join(root, "u", String(asideCurrentAccountId(root)));
@@ -537,11 +363,10 @@ export function asideConfigPath(env: OpencodeLaunchEnv = process.env, home: stri
 }
 
 /**
- * Raycast's Custom Providers directory. Raycast hard-codes
- * `~/.config/raycast/ai` on macOS AND Windows: it neither honors
- * `XDG_CONFIG_HOME` nor ships a variable of its own that relocates the file, so
- * unlike `opencodeGlobalConfigPath` there is no override to mirror and the env
- * parameter exists only to keep the resolver signature uniform with the rest.
+ * Raycast's Custom Providers directory. Raycast hard-codes `~/.config/raycast/ai` on macOS AND
+ * Windows: it neither honors `XDG_CONFIG_HOME` nor ships a variable of its own that relocates the
+ * file, so unlike `opencodeGlobalConfigPath` there is no override to mirror and the env parameter
+ * exists only to keep the resolver signature uniform with the rest.
  */
 export function raycastAiDir(_env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
   return join(home, ".config", "raycast", "ai");
@@ -552,166 +377,43 @@ export function raycastConfigPath(env: OpencodeLaunchEnv = process.env, home: st
   return join(raycastAiDir(env, home), "providers.yaml");
 }
 
-/** Endpoint plus admission, identical for the V1 `options` and V2 `settings` field. */
-function opencodeProviderConnection(baseURL: string, config: OcxConfig): OpencodeProviderConnection {
-  const options: OpencodeProviderConnection = { baseURL };
-  // Non-loopback binds accept proxy admission only via x-opencodex-api-key so Authorization
-  // stays free for Codex Direct upstream credentials when applicable.
-  if (shouldInjectApiAuthHeader(config)) {
-    options.headers = { "x-opencodex-api-key": OPENCODE_API_KEY_ENV_REF };
-    return options;
-  }
-  options.apiKey = OPENCODE_API_KEY_ENV_REF;
-  return options;
-}
-
-/**
- * Selectable reasoning efforts for one model, in canonical ladder order.
- *
- * No model-level `settings.reasoningEffort` default is emitted: the proxy already applies
- * its own configured default when a request carries no effort, and pinning one here would
- * override a default the user controls in opencodex. Variants are opt-in per selection,
- * which is the same reason we never emit `defaultModel` for MCode.
- *
- * `none` is dropped even when a ladder declares it. It is a valid *declared* effort, but the
- * chat ingress filters wire efforts against `OUTPUT_CONFIG_EFFORTS`, which has no `none`, so
- * selecting it would send no effort at all and silently fall back to the proxy default — a
- * selectable value that cannot do what its label says. Same call MCode makes for its picker.
- */
-function opencodeEffortVariants(model: OpencodeCatalogModel): OpencodeModelVariant[] | undefined {
-  if (model.reasoningEfforts === undefined) return undefined;
-  // Canonical order (none, minimal, then low..ultra) and dedupe, so the picker order does
-  // not depend on whatever order a provider listed its efforts in.
-  const efforts = canonicalizeReasoningEfforts(model.reasoningEfforts).filter(effort => effort !== "none");
-  if (efforts.length === 0) return undefined;
-  return efforts.map(effort => ({ id: effort, settings: { reasoningEffort: effort } }));
-}
-
-/**
- * Both provider generations for one resolved base URL.
- *
- * `limit.context` is emitted ONLY from an authoritative context window — never guessed.
- * When none is available the whole `limit` block is dropped and opencode keeps its own
- * defaults; when one is present, `limit.output` rides along (opencode's schema requires
- * the pair) clamped to the context window.
- *
- * Two blocks instead of one because opencode V2 reads the `providers` map and V1 reads
- * `provider`, and only the V2 form applies `variants`. Emitting both keeps V1 installs
- * working: V2 merges them by provider id and model id, so a model listed in both blocks
- * appears once, with the V2 entry's name, connection, and variants.
- */
-export function opencodeProviderBlocks(
-  baseURL: string,
-  catalogModels: readonly OpencodeCatalogModel[],
-  config: OcxConfig,
-): OpencodeProviderBlocks {
-  const v1Models: Record<string, OpencodeModelEntry> = {};
-  const v2Models: Record<string, OpencodeV2ModelEntry> = {};
-  for (const model of expandFastExportModels(catalogModels)) {
-    const key = model.namespaced;
-    const entry: OpencodeModelEntry = { name: exportModelLabel(model) };
-    const context = authoritativeContextWindow(model.contextWindow);
-    if (context !== undefined) {
-      entry.limit = { context, output: outputBudgetFor(context) };
-    }
-    v1Models[key] = entry;
-    const variants = opencodeEffortVariants(model);
-    // Own `limit` object, not a shared reference: the two blocks are serialized and reasoned
-    // about separately, and an in-place edit of one must never move the other.
-    v2Models[key] = {
-      ...entry,
-      ...(entry.limit ? { limit: { ...entry.limit } } : {}),
-      ...(variants ? { variants } : {}),
-    };
-  }
-  return {
-    v1: {
-      npm: OPENCODE_PROVIDER_NPM,
-      name: OPENCODE_PROVIDER_NAME,
-      options: opencodeProviderConnection(baseURL, config),
-      models: v1Models,
-    },
-    v2: {
-      package: OPENCODE_V2_PROVIDER_PACKAGE,
-      name: OPENCODE_PROVIDER_NAME,
-      settings: opencodeProviderConnection(baseURL, config),
-      models: v2Models,
-    },
-  };
-}
-
-/** `opencodex` provider block for a resolved base URL (opencode V1 shape). */
-function opencodeProviderBlock(
-  baseURL: string,
-  catalogModels: readonly OpencodeCatalogModel[],
-  config: OcxConfig,
-): OpencodeProviderBlock {
-  return opencodeProviderBlocks(baseURL, catalogModels, config).v1;
-}
-
-/** `opencodex` provider block for a resolved base URL (opencode V2 shape, carries variants). */
-export function opencodeV2ProviderBlock(
-  baseURL: string,
-  catalogModels: readonly OpencodeCatalogModel[],
-  config: OcxConfig = OPENCODE_PROVIDER_BLOCK_DEFAULT_CONFIG,
-): OpencodeV2ProviderBlock {
-  return opencodeProviderBlocks(baseURL, catalogModels, config).v2;
-}
-
-/**
- * Build the `opencodex` provider block from proxy catalog rows keyed by each row's
- * canonical `namespaced` selector. Used by the `ocx opencode` launcher, which injects
- * the block through OpenCode's inline runtime layer rather than any file.
- */
-export function buildOpencodeProviderBlockFromCatalog(
-  port: number,
-  catalogModels: readonly OpencodeCatalogModel[],
-  hostname?: string,
-  config: OcxConfig = OPENCODE_PROVIDER_BLOCK_DEFAULT_CONFIG,
-): OpencodeProviderBlock {
-  return opencodeProviderBlock(opencodeProxyBaseUrl(port, hostname), catalogModels, config);
-}
-
-/**
- * OpenCode document: both provider generations plus `$schema`, and nothing else.
- *
- * The order below fixes the order of the emitted keys and nothing else: the two blocks are
- * disjoint top-level keys, and which generation opencode prefers when it merges them is
- * opencode's decision, not a consequence of where we write it. Both blocks are generated in
- * one pass so they cannot disagree about the model set, the names, or the connection.
- */
-function buildOpencodeClientConfig(ctx: ExportContext): OpencodeGeneratedConfig {
-  const models = normalizeExportModels(ctx.models);
-  const config = ctx.config ?? OPENCODE_PROVIDER_BLOCK_DEFAULT_CONFIG;
-  const blocks = opencodeProviderBlocks(ctx.baseUrl, models, config);
-  return {
-    $schema: OPENCODE_CONFIG_SCHEMA,
-    provider: { [OPENCODE_PROVIDER_ID]: blocks.v1 },
-    providers: { [OPENCODE_PROVIDER_ID]: blocks.v2 },
-  };
-}
-
 export interface PiProviderBlock {
   baseUrl: string;
   api: string;
   apiKey: string;
-  compat?: { sendSessionAffinityHeaders: boolean };
+  compat?: PiProviderCompat;
   models: PiModelEntry[];
+}
+
+/** The subset of Pi's per-provider `compat` block this export writes. */
+export interface PiProviderCompat {
+  sendSessionAffinityHeaders?: boolean;
+  supportsDeveloperRole?: boolean;
+}
+
+interface PiExportOptions {
+  sendSessionAffinityHeaders?: boolean;
+  /** Drop bare native OpenAI `gpt-*` rows when the serving proxy runs Codex Direct (`codexAccountMode: direct`). */
+  omitNativeInCodexDirect?: boolean;
+  /** Use the raw nested upstream selector the serving proxy proved for a row. */
+  rawNestedModelIds?: boolean;
+  /** Tell Pi to send its system prompt as `system` rather than `developer`. */
+  foldDeveloperRole?: boolean;
+  /** Provider dialect; omitted writes `PI_API_DIALECT`. */
+  api?: "openai-completions" | "openai-responses";
 }
 
 export interface PiGeneratedConfig {
   providers: Record<string, PiProviderBlock>;
 }
 
-/**
- * Hermes `~/.hermes/config.yaml`. We emit ONLY the provider entry — never
- * `model.default` — because hijacking the user's main model is not what a
- * connect action asks for.
- */
+/** Hermes `~/.hermes/config.yaml`. */
 export interface HermesProviderBlock {
   api: string;
   api_key: string;
   api_mode: "chat_completions";
+  /** Header name only; Hermes supplies a dynamic per-conversation value. */
+  session_affinity_header: "session-id";
   /** We supply the list, so skip their live `/models` probe. */
   discover_models: false;
   models: Record<string, HermesModelEntry>;
@@ -731,6 +433,7 @@ export interface OpenclawModelEntry {
   id: string;
   name: string;
   contextWindow?: number;
+  input?: string[];
 }
 
 export interface OpenclawProviderBlock {
@@ -756,17 +459,35 @@ export interface KimiProviderBlock {
 }
 
 /**
- * `max_context_size` is mandatory and must be positive, so a model with no
- * authoritative context window is omitted from the document entirely rather
- * than guessed at. `capabilities` is never emitted: our catalog does not
- * assert them, and Kimi's own inference works off OpenAI-style name prefixes
- * that a routed selector will not match.
+ * `max_context_size` is mandatory and must be positive, so a model with no authoritative context
+ * window is omitted from the document entirely rather than guessed at.
  */
 export interface KimiModelBlock {
   provider: string;
   model: string;
   max_context_size: number;
   display_name?: string;
+  capabilities?: Array<"thinking" | "image_in">;
+  support_efforts?: KimiEffort[];
+  default_effort?: KimiEffort;
+}
+
+/** Kimi Code's thinking efforts, in its documented order; anything else fails its config validation. */
+const KIMI_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"] as const;
+type KimiEffort = typeof KIMI_EFFORT_ORDER[number];
+
+function kimiEfforts(model: ExportModel): { support_efforts?: KimiEffort[]; default_effort?: KimiEffort } {
+  // An explicit "no reasoning" declaration outranks any ladder that reached the exporter.
+  if (model.supportsReasoning === false || model.supportsReasoningEffort === false) return {};
+  const offered = new Set((model.reasoningEfforts ?? [])
+    .filter((effort): effort is string => typeof effort === "string")
+    .map(effort => effort.trim().toLowerCase()));
+  const support = KIMI_EFFORT_ORDER.filter(effort => offered.has(effort));
+  if (support.length === 0) return {};
+  const declared = typeof model.defaultReasoningEffort === "string"
+    ? model.defaultReasoningEffort.trim().toLowerCase() : undefined;
+  const fallback = support.find(effort => effort === declared);
+  return { support_efforts: support, ...(fallback ? { default_effort: fallback } : {}) };
 }
 
 export interface KimiGeneratedConfig {
@@ -780,12 +501,23 @@ export interface GajaeModelEntry {
   input: string[];
   contextWindow?: number;
   maxTokens?: number;
+  /** Advertised only when the catalog declares at least one wire-selectable effort. */
+  reasoning?: true;
+  /** GJC's per-model reasoning-effort capability declaration. */
+  thinking?: {
+    mode: "effort";
+    minLevel: string;
+    maxLevel: string;
+    levels: string[];
+  };
+  /** Tells GJC to pass the selected level as OpenAI-compatible reasoning_effort. */
+  compat?: { supportsReasoningEffort: true };
 }
 
 /** Gajae validates strictly: an unknown field fails the whole config. */
 export interface GajaeProviderBlock {
   baseUrl: string;
-  apiKeyEnv: string;
+  apiKey: string;
   api: "openai-completions";
   models: GajaeModelEntry[];
 }
@@ -794,32 +526,14 @@ export interface GajaeGeneratedConfig {
   providers: Record<string, GajaeProviderBlock>;
 }
 
-/**
- * Pi's `~/.pi/agent/models.json` shape. `models` is an ARRAY (identity lives in `id`),
- * unlike OpenCode's keyed object.
- *
- * Two fields were deliberately absent once. `cost` still is: it requires all four price
- * fields and we have no price data at all, so emitting zeros would assert every routed
- * model is free. `reasoning` used to be omitted because Pi's boolean and the catalog's
- * effort ladder did not obviously map — but a NON-EMPTY ladder is the catalog's own
- * statement that the model accepts reasoning parameters (adapters honor `reasoning_effort`),
- * and an empty or absent ladder is the statement that it does not. Emitting `reasoning:
- * true` exactly for rows with a ladder is therefore not a guess; it is what makes Pi's
- * effort control appear for routed models at all. The export also emits a `thinkingLevelMap`
- * that hides every pi level outside the declared ladder, so pi never offers (and sends) an
- * effort the ladder does not contain — custom-row ladders are catalog advertisement only
- * and get no wire clamp, so this map is what keeps pi honest for those. Users who need a
- * different mapping can still hand-tune `thinkingLevelMap` afterwards.
- *
- * Pi's input enum IS verified: its documented model configuration accepts only
- * `text` and `image`, and a validation failure yields an EMPTY model config
- * rather than dropping the offending entry — one bad value costs every routed
- * model. The rest of this contract (omitting `cost`) is still ours rather than
- * a claim about Pi's acceptance.
- */
-function buildPiClientConfig(ctx: ExportContext, sendSessionAffinityHeaders = false): PiGeneratedConfig {
+/** Pi's `~/.pi/agent/models.json` shape. */
+function buildPiClientConfig(ctx: ExportContext, options: PiExportOptions = {}): PiGeneratedConfig {
   const models: PiModelEntry[] = [];
-  for (const model of normalizeExportModels(ctx.models)) {
+  const roster = options.rawNestedModelIds ? selectNestedSelectors(ctx.models) : ctx.models;
+  const omitBareNative = options.omitNativeInCodexDirect !== false
+    && providerCodexAccountMode("openai", ctx.config?.providers?.openai) === "direct";
+  for (const model of normalizeExportModels(roster)) {
+    if (omitBareNative && isBareNativeRow(model, ctx.config)) continue;
     // Text is the one modality every routed model supports; anything richer must come
     // from the catalog rather than an assumption — and must still be inside the enum
     // Pi accepts, because one rejected value empties the whole config.
@@ -850,26 +564,46 @@ function buildPiClientConfig(ctx: ExportContext, sendSessionAffinityHeaders = fa
     const context = authoritativeContextWindow(model.contextWindow);
     if (context !== undefined) {
       entry.contextWindow = context;
-      entry.maxTokens = outputBudgetFor(context);
+      entry.maxTokens = outputBudgetFor(context, model);
     }
     models.push(entry);
   }
+  const compat: PiProviderCompat = {
+    ...(options.sendSessionAffinityHeaders ? { sendSessionAffinityHeaders: true } : {}),
+    ...(options.foldDeveloperRole ? { supportsDeveloperRole: false } : {}),
+  };
   return {
     providers: {
       [OPENCODE_PROVIDER_ID]: {
         baseUrl: ctx.baseUrl,
-        api: PI_API_DIALECT,
+        api: options.api ?? PI_API_DIALECT,
         apiKey: LOOPBACK_API_KEY_PLACEHOLDER,
-        ...(sendSessionAffinityHeaders ? { compat: { sendSessionAffinityHeaders: true } } : {}),
+        ...(Object.keys(compat).length > 0 ? { compat } : {}),
         models,
       },
     },
   };
 }
 
+// Pi's export options, shared by `ocx export --client pi` and the managed contribution so the two never
+// drift apart at the first refresh. omo uses the same options: senpi documents both keys in its
+// models.json `compat` block (docs/models.md, docs/custom-provider.md).
+const PI_EXPORT_OPTIONS: PiExportOptions = { sendSessionAffinityHeaders: true, foldDeveloperRole: true };
+const PI_NATIVE_SELECTOR_OPTIONS: PiExportOptions = { ...PI_EXPORT_OPTIONS, rawNestedModelIds: true, omitNativeInCodexDirect: true };
+// Prime and Aside run the Pi runtime and read the same models.json, so they need Pi's developer-role
+// statement: without it they send their system prompt as `developer`, which DashScope and Moonshot reject
+// with a 400. Session affinity stays Pi's alone (eb8cc9ab73).
+const PI_DEVELOPER_ROLE_OPTIONS: PiExportOptions = { foldDeveloperRole: true };
+
+/** Do not let provider-controlled catalog text become an environment lookup. */
+function containsEnvInterpolation(value: string): boolean {
+  return value.includes("${");
+}
+
 function buildHermesClientConfig(ctx: ExportContext): HermesGeneratedConfig {
   const models: Record<string, HermesModelEntry> = {};
   for (const model of normalizeExportModels(ctx.models)) {
+    if (containsEnvInterpolation(model.namespaced)) continue;
     const declared = model.inputModalities;
     models[model.namespaced] = declared && declared.length > 0
       ? { supports_vision: declared.includes("image") }
@@ -882,22 +616,27 @@ function buildHermesClientConfig(ctx: ExportContext): HermesGeneratedConfig {
         api: ctx.baseUrl,
         api_key: HERMES_API_KEY_ENV_REF,
         api_mode: "chat_completions",
+        session_affinity_header: "session-id",
         discover_models: false,
         models,
-        ...(headers ? { extra_headers: headers } : {}),
+        extra_headers: { originator: "hermes", ...headers },
       },
     },
   };
 }
 
 function buildOpenclawClientConfig(ctx: ExportContext): OpenclawGeneratedConfig {
-  const models: OpenclawModelEntry[] = normalizeExportModels(ctx.models).map(model => {
+  const models: OpenclawModelEntry[] = normalizeExportModels(ctx.models).flatMap(model => {
+    const name = exportModelLabel(model);
+    if (containsEnvInterpolation(model.namespaced) || containsEnvInterpolation(name)) return [];
     const context = authoritativeContextWindow(model.contextWindow);
-    return {
+    const input = [...new Set(model.inputModalities?.filter(value => ["text", "image", "video", "audio"].includes(value)))];
+    return [{
       id: model.namespaced,
-      name: exportModelLabel(model),
+      name,
       ...(context !== undefined ? { contextWindow: context } : {}),
-    };
+      ...(input.length > 0 ? { input } : {}),
+    }];
   });
   const headers = proxyAdmissionHeaders(ctx.config, OPENCLAW_API_KEY_ENV_REF);
   return {
@@ -929,11 +668,18 @@ function buildKimiClientConfig(ctx: ExportContext): KimiGeneratedConfig {
     // so a model without an authoritative window is left out rather than
     // shipped with a number we invented.
     if (context === undefined) continue;
+    const efforts = kimiEfforts(model);
+    const capabilities: Array<"thinking" | "image_in"> = [
+      ...(efforts.support_efforts ? ["thinking" as const] : []),
+      ...(model.inputModalities?.includes("image") ? ["image_in" as const] : []),
+    ];
     models[kimiModelAlias(model.namespaced)] = {
       provider: OPENCODE_PROVIDER_ID,
       model: model.namespaced,
       max_context_size: context,
       ...(model.displayName ? { display_name: model.displayName } : {}),
+      ...(capabilities.length > 0 ? { capabilities } : {}),
+      ...efforts,
     };
   }
   return {
@@ -950,7 +696,7 @@ function buildKimiClientConfig(ctx: ExportContext): KimiGeneratedConfig {
 
 function buildGajaeClientConfig(ctx: ExportContext): GajaeGeneratedConfig {
   const models: GajaeModelEntry[] = [];
-  for (const model of normalizeExportModels(ctx.models)) {
+  for (const model of normalizeExportModels(filterDirectModeBareNative(ctx.models, ctx.config))) {
     // Gajae's enum is text|image and it rejects the whole file over one bad
     // value, naming the offending index in the error.
     const input = inputModalitiesForClient("gajae", model.inputModalities);
@@ -963,7 +709,29 @@ function buildGajaeClientConfig(ctx: ExportContext): GajaeGeneratedConfig {
     const context = authoritativeContextWindow(model.contextWindow);
     if (context !== undefined) {
       entry.contextWindow = context;
-      entry.maxTokens = outputBudgetFor(context);
+      entry.maxTokens = outputBudgetFor(context, model);
+    }
+    // GJC accepts the OpenAI-compatible effort ladder in model metadata. `none` means
+    // no parameter and `ultra` is an OCX orchestration level that folds to `max` on the
+    // wire, so neither can be offered as a GJC model-level effort.
+    const declaredEfforts = model.reasoningEfforts
+      // Native Codex rows do not repeat their built-in ladder in the catalog. They still
+      // accept the standard effort field, so omitting this fallback hides GJC's thinking
+      // control for the models most likely to need it.
+      ?? (model.native && model.provider === "openai"
+        ? ["low", "medium", "high", "xhigh", "max"]
+        : []);
+    const efforts = canonicalizeReasoningEfforts(declaredEfforts)
+      .filter(effort => effort !== "none" && effort !== "ultra");
+    if (efforts.length > 0) {
+      entry.reasoning = true;
+      entry.thinking = {
+        mode: "effort",
+        minLevel: efforts[0]!,
+        maxLevel: efforts.at(-1)!,
+        levels: efforts,
+      };
+      entry.compat = { supportsReasoningEffort: true };
     }
     models.push(entry);
   }
@@ -971,7 +739,7 @@ function buildGajaeClientConfig(ctx: ExportContext): GajaeGeneratedConfig {
     providers: {
       [OPENCODE_PROVIDER_ID]: {
         baseUrl: ctx.baseUrl,
-        apiKeyEnv: GAJAE_API_KEY_ENV,
+        apiKey: LOOPBACK_API_KEY_PLACEHOLDER,
         api: "openai-completions",
         models,
       },
@@ -979,17 +747,9 @@ function buildGajaeClientConfig(ctx: ExportContext): GajaeGeneratedConfig {
   };
 }
 
-/**
- * Per-client model counts, read back off the SERIALIZED document rather than
- * recomputed from the input rows: `modelsWithoutLimits` drives a GUI line about
- * the bytes the user actually receives, so a parallel reimplementation of the
- * "authoritative context window" rule would be free to drift from it.
- */
-function summarizeOpencode(document: unknown): { modelCount: number; modelsWithoutLimits: number } {
-  const models = Object.values((document as OpencodeGeneratedConfig | undefined)?.provider?.[OPENCODE_PROVIDER_ID]?.models ?? {});
-  return { modelCount: models.length, modelsWithoutLimits: models.filter(model => !model.limit).length };
-}
-
+// Per-client model counts, read back off the SERIALIZED document rather than recomputed from the input
+// rows: `modelsWithoutLimits` drives a GUI line about the bytes the user actually receives, so a parallel
+// reimplementation of the "authoritative context window" rule would be free to drift from it.
 function summarizePi(document: unknown): { modelCount: number; modelsWithoutLimits: number } {
   const models = (document as PiGeneratedConfig | undefined)?.providers?.[OPENCODE_PROVIDER_ID]?.models ?? [];
   return { modelCount: models.length, modelsWithoutLimits: models.filter(model => model.contextWindow === undefined).length };
@@ -1018,22 +778,8 @@ function summarizeGajae(document: unknown): { modelCount: number; modelsWithoutL
   return { modelCount: models.length, modelsWithoutLimits: models.filter(model => model.contextWindow === undefined).length };
 }
 
-function buildOpencodeContribution(ctx: ExportContext): ManagedContribution {
-  const doc = buildOpencodeClientConfig(ctx);
-  return {
-    clientId: "opencode",
-    fragments: [
-      // Legacy block first, so the emitted JSON reads the way a config migration does.
-      // opencode V1 reads only `provider`, V2 reads both, and the generation that wins the
-      // merge is decided by opencode — what we control is that both name the same models.
-      { path: ["provider", OPENCODE_PROVIDER_ID], value: doc.provider[OPENCODE_PROVIDER_ID] },
-      { path: ["providers", OPENCODE_PROVIDER_ID], value: doc.providers[OPENCODE_PROVIDER_ID] },
-    ],
-  };
-}
-
 function buildPiContribution(ctx: ExportContext): ManagedContribution {
-  const doc = buildPiClientConfig(ctx, true);
+  const doc = buildPiClientConfig(ctx, PI_NATIVE_SELECTOR_OPTIONS);
   return singleFragment("pi", ["providers", OPENCODE_PROVIDER_ID], doc.providers[OPENCODE_PROVIDER_ID]);
 }
 
@@ -1047,11 +793,7 @@ function buildOpenclawContribution(ctx: ExportContext): ManagedContribution {
   return singleFragment("openclaw", ["models", "providers", OPENCODE_PROVIDER_ID], doc.models.providers[OPENCODE_PROVIDER_ID]);
 }
 
-/**
- * Kimi is why a contribution is a LIST: it owns the provider block AND one
- * `models` entry per model. A writer that only knew about the provider would
- * strand every model entry on disable.
- */
+/** Kimi is why a contribution is a LIST: it owns the provider block AND one `models` entry per model. */
 function buildKimiContribution(ctx: ExportContext): ManagedContribution {
   const doc = buildKimiClientConfig(ctx);
   const fragments: ManagedFragment[] = [
@@ -1068,48 +810,81 @@ function buildGajaeContribution(ctx: ExportContext): ManagedContribution {
   return singleFragment("gajae", ["providers", OPENCODE_PROVIDER_ID], doc.providers[OPENCODE_PROVIDER_ID]);
 }
 
-/**
- * Prime Agent (PrimeIntellect) is the pi coding agent shipped under a different
- * brand rather than a lookalike: its package declares a `piConfig` block, and
- * the agent derives its config directory (`.prime/agent`) and env prefix from
- * that block alone. `models.json` is therefore the SAME contract Pi reads, so
- * this client reuses Pi's builder and summarizer verbatim. Restating the shape
- * here would create a second copy of one fact, which is exactly how the
- * "anything that is not OpenCode must be Pi" summarizer bug happened.
- *
- * The one thing that could still differ is the path we own, and it does not:
- * Prime keeps our entries under the same `providers.<id>` key. So the only new
- * code is stamping the right client id on the ownership record.
- */
+// Prime Agent (PrimeIntellect) is the pi coding agent shipped under a different brand rather than a
+// lookalike: its package declares a `piConfig` block, and the agent derives its config directory
+// (`.prime/agent`) and env prefix from that block alone.
 function buildPrimeContribution(ctx: ExportContext): ManagedContribution {
-  const doc = buildPiClientConfig(ctx);
+  const doc = buildPiClientConfig(ctx, PI_DEVELOPER_ROLE_OPTIONS);
   return singleFragment("prime", ["providers", OPENCODE_PROVIDER_ID], doc.providers[OPENCODE_PROVIDER_ID]);
 }
 
-/**
- * Aside is the strongest case yet for reusing Pi's builder, because the
- * evidence is a live file rather than a package manifest.
- *
- * The machine this landed on already had opencodex wired into Aside BY HAND:
- * `~/.aside/u/0/models.json` carried a `providers.opencodex` block with the same
- * four keys, the same `openai-completions` dialect, the same
- * `opencodex-loopback` placeholder, and 24 models using the same
- * `thinkingLevelMap` levels this builder emits. A user reproduced Pi's document
- * from scratch because that is what Aside reads.
- *
- * Key ORDER differs (the hand-written file has `apiKey` before `api`), which is
- * why the devlog claims compatibility rather than byte equality: JSON key order
- * is not semantic and Aside parses this file rather than diffing it.
- *
- * As with prime, only the ownership stamp is Aside's own, so a disable removes
- * the fragment this client recorded and not one another client wrote.
- */
+// Aside is the strongest case yet for reusing Pi's builder, because the evidence is a live file rather
+// than a package manifest.
 function buildAsideContribution(ctx: ExportContext): ManagedContribution {
-  const doc = buildPiClientConfig(ctx);
+  const doc = buildPiClientConfig(ctx, PI_DEVELOPER_ROLE_OPTIONS);
   return singleFragment("aside", ["providers", OPENCODE_PROVIDER_ID], doc.providers[OPENCODE_PROVIDER_ID]);
 }
 
+/**
+ * omo is the Pi document again, and this time the engine was checked rather than inferred:
+ * `omo-ai@beta` is a launcher around `@code-yeongyu/senpi`, and senpi's compiled validator accepts
+ * what `buildPiClientConfig` emits verbatim — the keyed `providers`, the `models` ARRAY whose
+ * identity is `id`, the `openai-completions` dialect, the loopback placeholder, and the
+ * `thinkingLevelMap` levels.
+ */
+function buildOmoContribution(ctx: ExportContext): ManagedContribution {
+  const doc = buildPiClientConfig(ctx, omoExportOptions(ctx));
+  return singleFragment("omo", ["providers", OPENCODE_PROVIDER_ID], doc.providers[OPENCODE_PROVIDER_ID]);
+}
+
+function omoExportOptions(ctx: ExportContext): PiExportOptions {
+  return ctx.config?.omoClientExport?.api === "openai-responses"
+    ? { ...PI_EXPORT_OPTIONS, api: "openai-responses" }
+    : PI_EXPORT_OPTIONS;
+}
+
+/** Cline's shared SDK store; command-local --config must be mirrored by the env override. */
+export function clineConfigPath(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
+  const explicit = env.CLINE_PROVIDER_SETTINGS_PATH?.trim();
+  const data = env.CLINE_DATA_DIR?.trim();
+  const root = env.CLINE_DIR?.trim();
+  const path = explicit ? absoluteClientPath(explicit, home, "CLINE_PROVIDER_SETTINGS_PATH")
+    : join(data ? absoluteClientPath(data, home, "CLINE_DATA_DIR")
+      : join(root ? absoluteClientPath(root, home, "CLINE_DIR") : join(home, ".cline"), "data"), "settings", "providers.json");
+  if (basename(path).toLowerCase() === "models.json") {
+    throw new ClientPathError("CLINE_PROVIDER_SETTINGS_PATH must differ from the sibling models.json catalog");
+  }
+  return path;
+}
+
+export function clineSettingsDir(env: OpencodeLaunchEnv = process.env, home: string = homedir()): string {
+  return dirname(clineConfigPath(env, home));
+}
+
 export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
+  qoder: {
+    id: "qoder",
+    filename: "qoder-settings.json",
+    destination: env => qoderConfigPath(env),
+    apiKeyEnv: "",
+    exportHint: "Qoder reads a non-secret placeholder from settings.json; loopback needs no key.",
+    build: buildQoderClientConfig,
+    format: "json",
+    summarize: summarizeQoder,
+    buildContribution: buildQoderContribution,
+    loopbackOnly: true,
+  },
+  "qoder-cn": {
+    id: "qoder-cn", filename: "qoder-cn-settings.json", destination: env => agentConfigPath("qoder-cn", env),
+    apiKeyEnv: "", exportHint: "Qoder CN uses a non-secret loopback placeholder.", format: "json",
+    build: buildQoderCnClientConfig, summarize: summarizeQoder, buildContribution: buildQoderCnContribution, loopbackOnly: true,
+  },
+  ...Object.fromEntries((["workbuddy", "workbuddy-ai"] as const).map(id => [id, {
+    id, filename: `${id}-models.json`, destination: (env: NodeJS.ProcessEnv) => agentConfigPath(id, env),
+    apiKeyEnv: "", exportHint: "WorkBuddy uses a non-secret loopback placeholder.", format: "json" as const,
+    build: buildWorkbuddyClientConfig, summarize: summarizeWorkbuddy, validateApply: workbuddyApplyRefusal,
+    buildContribution: (ctx: ExportContext) => buildWorkbuddyContribution(id, ctx), loopbackOnly: true,
+  }])) as Record<"workbuddy" | "workbuddy-ai", ExportClientSpec>,
   opencode: {
     id: "opencode",
     filename: "opencode.json",
@@ -1122,6 +897,8 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     buildContribution: buildOpencodeContribution,
     // carries the dedicated header in provider options
     loopbackOnly: false,
+    // OpenCode reads comments and trailing commas in opencode.json too.
+    jsonc: true,
   },
   pi: {
     id: "pi",
@@ -1129,7 +906,7 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     destination: env => piConfigPath(env),
     apiKeyEnv: "",
     exportHint: "Pi reads a non-secret placeholder from models.json; loopback needs no key.",
-    build: ctx => buildPiClientConfig(ctx, true),
+    build: ctx => buildPiClientConfig(ctx, PI_NATIVE_SELECTOR_OPTIONS),
     format: "json",
     summarize: summarizePi,
     buildContribution: buildPiContribution,
@@ -1197,8 +974,8 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     id: "gajae",
     filename: "gajae-models.yaml",
     destination: env => gajaeConfigPath(env),
-    apiKeyEnv: GAJAE_API_KEY_ENV,
-    exportHint: `export ${GAJAE_API_KEY_ENV}=<your key>`,
+    apiKeyEnv: "",
+    exportHint: "No environment variable is needed for the loopback provider.",
     build: buildGajaeClientConfig,
     format: "yaml",
     summarize: summarizeGajae,
@@ -1206,18 +983,8 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     // strict schema with no header field, so the dedicated header has nowhere to go
     loopbackOnly: true,
   },
-  dsh: {
-    id: "dsh",
-    filename: "settings.yaml",
-    destination: env => dshConfigPath(env),
-    apiKeyEnv: "",
-    exportHint: "DSH uses a non-secret loopback bearer placeholder in settings.yaml; loopback needs no key.",
-    build: buildDshClientConfig,
-    format: "yaml",
-    summarize: summarizeDsh,
-    buildContribution: buildDshContribution,
-    loopbackOnly: true,
-  },
+  dsh: dshExportSpec("dsh"),
+  "dsh-tui": dshExportSpec("dsh-tui"),
   mcode: {
     id: "mcode",
     filename: "mcode-config.yaml",
@@ -1247,13 +1014,27 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     // remote binds refuse — same reasoning as MCode.
     loopbackOnly: true,
   },
+  commandcode: {
+    id: "commandcode",
+    filename: "providers.json",
+    destination: env => commandCodeConfigPath(env),
+    // No env var exists behind this integration: buildCommandCodeClientConfig
+    // writes `apiKey: false`, the documented keyless form for a loopback endpoint.
+    apiKeyEnv: "",
+    exportHint: "The provider is written with `apiKey: false`, the keyless form the CLI accepts. The desktop app needs its own Command Code sign-in; opencodex never writes `~/.commandcode/auth.json`.",
+    build: buildCommandCodeClientConfig,
+    format: "json",
+    summarize: summarizeCommandCode,
+    buildContribution: buildCommandCodeContribution,
+    loopbackOnly: true,
+  },
   prime: {
     id: "prime",
     filename: "prime-models.json",
     destination: env => primeConfigPath(env),
     apiKeyEnv: "",
     exportHint: "Prime Agent reads a non-secret placeholder from models.json; loopback needs no key.",
-    build: buildPiClientConfig,
+    build: ctx => buildPiClientConfig(ctx, PI_DEVELOPER_ROLE_OPTIONS),
     format: "json",
     summarize: summarizePi,
     buildContribution: buildPrimeContribution,
@@ -1271,7 +1052,7 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     destination: env => asideConfigPath(env),
     apiKeyEnv: "",
     exportHint: "Aside reads a non-secret placeholder from models.json; loopback needs no key.",
-    build: buildPiClientConfig,
+    build: ctx => buildPiClientConfig(ctx, PI_DEVELOPER_ROLE_OPTIONS),
     format: "json",
     summarize: summarizePi,
     buildContribution: buildAsideContribution,
@@ -1297,9 +1078,132 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     // remote bind would be a plaintext secret on disk. Refuse instead.
     loopbackOnly: true,
   },
+  /** The shared client roster preserves public landing order, not family grouping. */
+  omo: {
+    id: "omo",
+    // Not a bare `models.json`: same Downloads-folder collision argument as
+    // `prime-models.json` and `aside-models.json`.
+    filename: "omo-models.json",
+    destination: env => omoConfigPath(env),
+    apiKeyEnv: "",
+    exportHint: "omo reads a non-secret placeholder from models.json; loopback needs no key.",
+    build: ctx => buildPiClientConfig(ctx, omoExportOptions(ctx)),
+    format: "json",
+    summarize: summarizePi,
+    buildContribution: buildOmoContribution,
+    /**
+     * Loopback-only for OMP's and Prime's reason, NOT Pi's and Aside's. senpi's provider block does
+     * accept a `headers` map and does interpolate `$ENV` in its values, so unlike Aside there is
+     * somewhere the dedicated admission header could live.
+     */
+    loopbackOnly: true,
+  },
+  cline: {
+    id: "cline",
+    filename: "cline-config-bundle.json",
+    destination: env => clineConfigPath(env),
+    apiKeyEnv: "",
+    exportHint: "Cline CLI bundle: settings goes in providers.json, catalog in sibling models.json. Stop Cline before enabling/syncing/restoring, then restart. Select --provider opencodex; the default provider stays unchanged. Loopback only.",
+    build: buildClineClientConfig,
+    format: "json",
+    summarize: summarizeCline,
+    buildContribution: buildClineContribution,
+    loopbackOnly: true,
+  },
+  kilo: {
+    id: "kilo",
+    filename: "kilo.jsonc",
+    destination: env => kiloConfigPath(env),
+    apiKeyEnv: KILO_API_KEY_ENV,
+    exportHint: `export ${KILO_API_KEY_ENV}=<your key>`,
+    build: buildKiloClientConfig,
+    format: "json",
+    summarize: summarizeKilo,
+    buildContribution: buildKiloContribution,
+    loopbackOnly: false,
+    jsonc: true,
+  },
+  droid: {
+    id: "droid",
+    filename: "factory-settings.json",
+    destination: env => droidConfigPath(env),
+    apiKeyEnv: "",
+    exportHint: "Factory Droid reads keyless loopback custom models from settings.json. Select one with /model.",
+    build: buildDroidClientConfig,
+    format: "json",
+    summarize: summarizeDroid,
+    buildContribution: buildDroidContribution,
+    loopbackOnly: true,
+  },
+  "gentle-shell": {
+    id: "gentle-shell",
+    filename: "gentle-shell-models.json",
+    destination: env => gentleShellPaths(env).configPath,
+    apiKeyEnv: "",
+    exportHint: "Gentle Shell uses its persistent selected home; restart the shell to load the catalog. Link/shared homes use the Pi integration.",
+    build: ctx => buildPiClientConfig(ctx, PI_EXPORT_OPTIONS),
+    format: "json",
+    summarize: summarizePi,
+    buildContribution: ctx => {
+      const doc = buildPiClientConfig(ctx, PI_EXPORT_OPTIONS);
+      return singleFragment("gentle-shell", ["providers", OPENCODE_PROVIDER_ID], doc.providers[OPENCODE_PROVIDER_ID]);
+    },
+    loopbackOnly: true,
+  },
+  t3code: {
+    id: "t3code",
+    filename: "t3code-settings.json",
+    destination: env => t3codeConfigPath(env),
+    apiKeyEnv: "",
+    exportHint: "Merge providerInstances.opencodex into T3 Code's settings.json; it reloads the file. Loopback needs no key.",
+    build: buildT3CodeClientConfig,
+    format: "json",
+    summarize: summarizeT3Code,
+    validateApply: t3codeApplyRefusal,
+    buildContribution: buildT3CodeContribution,
+    loopbackOnly: true,
+  },
+  "github-copilot-app": {
+    id: "github-copilot-app",
+    filename: "github-copilot-app-provider.json",
+    destination: () => githubCopilotAppConfigPath(),
+    apiKeyEnv: "",
+    exportHint: "Reference JSON only; never copy it over data.db. Use integration client enable --client github-copilot-app for the journaled SQLite write.",
+    build: buildCopilotApp,
+    format: "json",
+    summarize: summarizeGithubCopilotApp,
+    validateApply: githubCopilotAppApplyRefusal,
+    buildContribution: buildGithubCopilotAppContribution,
+    loopbackOnly: true,
+  },
+  "github-copilot": {
+    id: "github-copilot",
+    filename: "providers.json",
+    destination: env => githubCopilotConfigPath(env),
+    apiKeyEnv: "",
+    exportHint: "GitHub Copilot CLI reads providers.json (COPILOT_PROVIDERS_CONFIG or COPILOT_HOME relocate it); restart the CLI to load the catalog. Loopback needs no key.",
+    build: buildGithubCopilotClientConfig,
+    format: "json",
+    summarize: summarizeGithubCopilot,
+    validateApply: githubCopilotApplyRefusal,
+    buildContribution: buildGithubCopilotContribution,
+    loopbackOnly: true,
+  },
+  "gemini-cli": {
+    id: "gemini-cli",
+    filename: "gemini-cli.env",
+    destination: env => geminiCliEnvPath(env),
+    apiKeyEnv: "",
+    exportHint: "Merge both lines into Gemini CLI's .env and set security.auth.selectedType to \"gemini-api-key\" in settings.json beside it. Then run gemini -m <provider>/<model>. Loopback needs no key.",
+    build: buildGeminiCliClientConfig,
+    format: "dotenv",
+    summarize: summarizeGeminiCli,
+    buildContribution: buildGeminiCliContribution,
+    loopbackOnly: true,
+  },
 };
 
-export const EXPORT_CLIENT_IDS: readonly ExportClientId[] = Object.keys(EXPORT_CLIENTS) as ExportClientId[];
+export { EXPORT_CLIENT_IDS } from "./client-ids";
 
 export function isExportClientId(value: string): value is ExportClientId {
   return Object.prototype.hasOwnProperty.call(EXPORT_CLIENTS, value);
@@ -1307,21 +1211,16 @@ export function isExportClientId(value: string): value is ExportClientId {
 
 /** Single entry point every export surface calls. */
 export function buildClientConfig(client: ExportClientId, ctx: ExportContext): unknown {
-  return EXPORT_CLIENTS[client].build(ctx);
+  return EXPORT_CLIENTS[client].build(namedExportContext(client, ctx));
 }
 
-/**
- * The bytes a user actually receives, plus what they are. One place turns a
- * client id into text so the CLI, the API and the GUI cannot disagree about
- * format or media type — and so no consumer has to infer either from a
- * filename.
- */
+/** The bytes a user actually receives, plus what they are. */
 export function buildClientConfigText(
   client: ExportClientId,
   ctx: ExportContext,
 ): { document: unknown; text: string; format: ConfigFormat; mediaType: string } {
   const spec = EXPORT_CLIENTS[client];
-  const document = spec.build(ctx);
+  const document = spec.build(namedExportContext(client, ctx));
   return {
     document,
     text: serializeDocument(document, spec.format),
@@ -1332,5 +1231,5 @@ export function buildClientConfigText(
 
 /** The fragments opencodex owns in a client's config (writer-side). */
 export function buildClientContribution(client: ExportClientId, ctx: ExportContext): ManagedContribution {
-  return EXPORT_CLIENTS[client].buildContribution(ctx);
+  return EXPORT_CLIENTS[client].buildContribution(namedExportContext(client, ctx));
 }

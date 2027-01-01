@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { comboConfigError } from "../../src/combos";
 import { providerContextCap } from "../../src/providers/context-cap";
 import { dropProviderCustomModels, rewriteProviderReferences } from "../../src/providers/provider-id-rewrite";
+import { budgetCoversDestination } from "../../src/server/api-key-budgets/policy";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 
 const FROM = "alibaba-token-plan";
@@ -35,6 +36,22 @@ test("rewrites every routed-string site", () => {
   expect(config.disabledModels).toContain("anthropic/claude-sonnet-5");
 });
 
+test("rewrites a decisionModel provider prefix while preserving model and synthetic suffixes", () => {
+  const config: OcxConfig = { port: 10100, defaultProvider: TO, providers: {
+    [TO]: { adapter: "openai-chat", baseUrl: "https://provider.example/v1" },
+  }, combos: {
+    auto: { strategy: "jev", targets: [{ provider: TO, model: "target" }], decisionModel: `${FROM}/judge--fast` },
+    foreign: { strategy: "jev", targets: [{ provider: TO, model: "target" }], decisionModel: `${FROM}-extra/judge` },
+    trimmed: { strategy: "jev", targets: [{ provider: TO, model: "target" }], decisionModel: ` ${FROM}/judge--high ` },
+    clear: { strategy: "jev", targets: [{ provider: TO, model: "target" }], decisionModel: null },
+  } };
+  expect(rewriteProviderReferences(config, FROM, TO)).toEqual({ changed: 2, collisions: [] });
+  expect(config.combos?.auto?.decisionModel).toBe(`${TO}/judge--fast`);
+  expect(config.combos?.foreign?.decisionModel).toBe(`${FROM}-extra/judge`);
+  expect(config.combos?.clear?.decisionModel).toBeNull();
+  expect(config.combos?.trimmed?.decisionModel).toBe(`${TO}/judge--high`);
+});
+
 test("moves a providerContextCaps entry by key, not by prefix", () => {
   const config = { providerContextCaps: { [FROM]: 500_000, anthropic: 200_000 } } as unknown as OcxConfig;
   expect(rewriteProviderReferences(config, FROM, TO)).toEqual({ changed: 1, collisions: [] });
@@ -62,6 +79,41 @@ test("re-points combo targets so the migrated config still validates", () => {
   expect(comboConfigError("fast", config.combos!.fast!, providers)).toBeNull();
 });
 
+test("re-points a JEV combo decisionProvider so the migrated config still validates", () => {
+  const providers = {
+    model: { adapter: "openai-chat" },
+    [TO]: { adapter: "jev-decision", baseUrl: "http://127.0.0.1:11434/v1/systemone" },
+  } as unknown as Record<string, OcxProviderConfig>;
+  const combo = { strategy: "jev", decisionProvider: FROM, targets: [{ provider: "model", model: "m" }] };
+  const untouched = { strategy: "jev", decisionProvider: "jev", targets: [{ provider: "model", model: "m" }] };
+  const config = { providers, combos: { local: combo, canonical: untouched } } as unknown as OcxConfig;
+
+  expect(comboConfigError("local", combo, providers)).toContain("not configured");
+  expect(rewriteProviderReferences(config, FROM, TO).changed).toBe(1);
+  expect(config.combos!.local!.decisionProvider).toBe(TO);
+  expect(config.combos!.canonical!.decisionProvider).toBe("jev");
+  expect(comboConfigError("local", config.combos!.local!, providers)).toBeNull();
+});
+
+test("re-points routingProfiles candidates, a bare provider id like combo targets", () => {
+  // candidates[].provider is validated against configured providers
+  // (src/routing/profile.ts), so a stale id is the same load-failing dangling
+  // reference a combo target is — this site was the gap the devin-cli merge
+  // migration needed covered.
+  const config = {
+    routingProfiles: {
+      policy: {
+        candidates: [
+          { provider: FROM, model: "qwen3.7-max" },
+          { provider: "anthropic", model: "claude-sonnet-5" },
+        ],
+      },
+    },
+  } as unknown as OcxConfig;
+  expect(rewriteProviderReferences(config, FROM, TO).changed).toBe(1);
+  expect(config.routingProfiles!.policy!.candidates.map(c => c.provider)).toEqual([TO, "anthropic"]);
+});
+
 test("re-points customModels[].provider", () => {
   const config = {
     customModels: [
@@ -71,6 +123,26 @@ test("re-points customModels[].provider", () => {
   } as unknown as OcxConfig;
   expect(rewriteProviderReferences(config, FROM, TO).changed).toBe(1);
   expect(config.customModels!.map(m => m.provider)).toEqual([TO, "anthropic"]);
+});
+
+test("re-points API-key budgets so a ceiling keeps covering the renamed provider", () => {
+  const budgets = [
+    { id: "provider", metric: "requests", limit: 1, period: "day", provider: FROM },
+    // The runtime compares providers case-insensitively, so this budget covered the old id too.
+    { id: "cased", metric: "requests", limit: 1, period: "day", provider: "Alibaba-Token-Plan" },
+    { id: "qualified", metric: "requests", limit: 1, period: "day", model: `${FROM}/qwen3.7-max` },
+    { id: "foreign", metric: "requests", limit: 1, period: "day", model: `${FROM}-extra/qwen3.7-max` },
+    { id: "bare", metric: "requests", limit: 1, period: "day", model: "qwen3.7-max" },
+  ];
+  const config = { apiKeys: [{ id: "key", key: "k", name: "n", createdAt: "", budgets }] } as unknown as OcxConfig;
+  expect(rewriteProviderReferences(config, FROM, TO)).toEqual({ changed: 3, collisions: [] });
+  const [provider, cased, qualified, foreign, bare] = config.apiKeys![0]!.budgets!;
+  for (const budget of [provider!, cased!, qualified!]) {
+    expect(budgetCoversDestination(budget, TO, "qwen3.7-max")).toBe(true);
+    expect(budgetCoversDestination(budget, FROM, "qwen3.7-max")).toBe(false);
+  }
+  expect(foreign!.model).toBe(`${FROM}-extra/qwen3.7-max`);
+  expect(bare!.model).toBe("qwen3.7-max");
 });
 
 test("rewrites both halves of the Desktop profile", () => {
@@ -132,9 +204,6 @@ test("does not touch providers[*].selectedModels", () => {
   expect(config.providers.openrouter!.selectedModels).toEqual([`${FROM}/qwen3.7-max`]);
 });
 
-// ---------------------------------------------------------------------------
-// dropProviderCustomModels — the removal sibling of the rename pass (#1273)
-// ---------------------------------------------------------------------------
 
 function customModelsConfig(models: Array<{ id: string; provider: string; modelId: string }>): OcxConfig {
   return {

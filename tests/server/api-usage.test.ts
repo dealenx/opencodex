@@ -13,7 +13,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { resetUsageReadCacheForTests, setManagementUsageMaxEntriesForTests, usageReadCacheStatsForTests } from "../../src/usage/log";
 import * as usageLogModule from "../../src/usage/log";
 import * as usageLedgerScannerModule from "../../src/usage/ledger-scanner";
-import { getUsageSummaryCacheEntry, resetUsageSummaryCacheForTests } from "../../src/server/management/usage-summary-cache";
+import { getUsageSummaryCacheEntry, setUsageSummaryCacheEntry, resetUsageSummaryCacheForTests } from "../../src/server/management/usage-summary-cache";
 import * as usageAggregateCacheModule from "../../src/server/management/usage-aggregate-cache";
 
 let testDir = "";
@@ -109,6 +109,134 @@ afterEach(() => {
 });
 
 describe("GET /api/usage", () => {
+  test("stage period reports bypass unfiltered cache and reject ignored selectors", async () => {
+    const now = Date.now();
+    const row = (requestId: string, classifierStage?: "stage1" | "stage2") => ({
+      requestId, classifierStage, timestamp: now - 1_000, provider: "openai", model: "same-model",
+      status: 200, durationMs: 40, usageStatus: "reported", cacheProvenance: "observed",
+      usage: { inputTokens: 1_000, cacheReadInputTokens: 800, outputTokens: 20 },
+    });
+    writeFileSync(join(testDir, "usage.jsonl"), [row("ordinary"), row("one", "stage1"), row("two", "stage2")]
+      .map(value => JSON.stringify(value)).join("\n") + "\n");
+    const server = startServer(0);
+    try {
+      for (const [selector, requests] of [["", 3], ["stage1", 1], ["all", 2], ["stage2", 1], ["", 3]] as const) {
+        const response = await fetch(new URL(`/api/usage?range=7d${selector ? `&classifierStage=${selector}` : ""}`, server.url));
+        expect(response.status).toBe(200);
+        const report = await response.json();
+        expect(report.summary).toMatchObject({ requests, inputTokens: requests * 1_000,
+          nonReadInputTokens: requests * 200, nonReadInputRequests: requests,
+          totalTokens: requests * 1_020, durationMs: requests * 40, durationSamples: requests });
+        if (selector) expect(report.filter).toMatchObject({ classifierStage: selector });
+        else expect(report.filter).toBeUndefined();
+      }
+      const cached = getUsageSummaryCacheEntry("7d:all")!;
+      expect(cached.shapeVersion).toBe(3);
+      setUsageSummaryCacheEntry("7d:all", { ...cached, shapeVersion: 2,
+        summary: { ...cached.summary, summary: { ...cached.summary.summary, requests: 999 } } });
+      const refreshed = await fetch(new URL("/api/usage?range=7d", server.url));
+      expect((await refreshed.json()).summary).toMatchObject({ requests: 3, breakdownRequests: 3 });
+      expect(getUsageSummaryCacheEntry("7d:all")?.shapeVersion).toBe(3);
+      for (const query of ["classifierStage=bad", "classifierStage=", "classifierStage=all&classifierStage=all",
+        "classifierStage=stage1&jev=1", "classifierStage=all&failures=1"]) {
+        expect((await fetch(new URL(`/api/usage?${query}`, server.url))).status).toBe(400);
+      }
+      for (const query of ["classifierStage=bad", "classifierStage=all&classifierStage=stage1"]) {
+        expect((await fetch(new URL(`/api/logs?${query}`, server.url))).status).toBe(400);
+      }
+    } finally { await server.stop(true); }
+  });
+
+  test("projects JEV decisions, picks and physical model tokens for one combo", async () => {
+    const now = Date.now();
+    const decision = {
+      version: 1,
+      comboId: "jev-auto",
+      selected: { provider: "openai", model: "gpt-6-astra", effort: "high" },
+      gate: "apply",
+      latencyMs: 25,
+      confidence: 0.9,
+      usage: { inputTokens: 9, outputTokens: 2, totalTokens: 11 },
+    };
+    const rows = [
+      {
+        requestId: "jev-one",
+        timestamp: now - 1_000,
+        provider: "combo",
+        model: "jev-auto",
+        status: 200,
+        durationMs: 50,
+        usageStatus: "reported",
+        jevDecision: decision,
+        attempts: [{
+          ordinal: 1,
+          provider: "openai",
+          model: "gpt-6-astra",
+          adapter: "openai-responses",
+          status: 200,
+          durationMs: 40,
+          sendCount: 1,
+          recoveryKinds: [],
+          usageStatus: "reported",
+          usage: { inputTokens: 100, outputTokens: 20, reasoningOutputTokens: 7 },
+          totalTokens: 120,
+        }],
+      },
+      {
+        requestId: "other-combo",
+        timestamp: now - 500,
+        provider: "combo",
+        model: "other",
+        status: 200,
+        durationMs: 10,
+        usageStatus: "unreported",
+        jevDecision: { ...decision, comboId: "other" },
+      },
+    ];
+    writeFileSync(join(testDir, "usage.jsonl"), `${rows.map(row => JSON.stringify(row)).join("\n")}\n`);
+    const server = startServer(0);
+    try {
+      const response = await fetch(new URL("/api/usage?jev=1&comboId=jev-auto&range=30d", server.url));
+      expect(response.status).toBe(200);
+      const stats = await response.json();
+      expect(stats).toMatchObject({
+        range: "30d",
+        comboId: "jev-auto",
+        summary: {
+          decisions: 1,
+          appliedDecisions: 1,
+          failOpenDecisions: 0,
+          modelAttempts: 1,
+          measuredModelAttempts: 1,
+          modelInputTokens: 100,
+          modelOutputTokens: 20,
+          modelReasoningTokens: 7,
+          modelTotalTokens: 120,
+          decisionInputTokens: 9,
+          decisionOutputTokens: 2,
+          decisionTotalTokens: 11,
+        },
+        gates: [{ gate: "apply", decisions: 1 }],
+        models: [{
+          provider: "openai",
+          model: "gpt-6-astra",
+          picks: 1,
+          attempts: 1,
+          totalTokens: 120,
+          efforts: [{ effort: "high", picks: 1 }],
+        }],
+        historyTruncated: false,
+        entriesTruncated: false,
+      });
+      expect(stats.generatedAt).toBeGreaterThanOrEqual(now);
+      const invalid = await fetch(new URL(`/api/usage?jev=1&comboId=${"x".repeat(129)}`, server.url));
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toEqual({ error: "invalid comboId" });
+    } finally {
+      await server.stop(true);
+    }
+  });
+
   test("custom bounds override presets while preserving surface, filters and accounts", async () => {
     const since = new Date(2026, 1, 10, 12).getTime();
     const until = since + 3_600_000;
@@ -196,16 +324,25 @@ describe("GET /api/usage", () => {
       expect(empty).toMatchObject({ customWindow: true, since: 0, until: 0, summary: { requests: 0 } });
       expect(empty.days).toHaveLength(1);
       expect(empty.error).toBeUndefined();
-      const scanSpy = spyOn(usageLedgerScannerModule, "scanUsageLedgerCooperatively")
+      // The filtered read is the failure surface now: the candidate index answers the query
+      // and only the selected rows are read from the ledger.
+      const scanSpy = spyOn(usageLedgerScannerModule, "readUsageLedgerRowsAtOffsets")
         .mockRejectedValue(new Error("fixture scan failure"));
       try {
-        // A distinct key forces a fresh custom scan.
+        // A distinct key forces a fresh custom read, and an in-window row makes the read real.
+        writeFileSync(join(testDir, "usage.jsonl"), `${JSON.stringify({
+          requestId: "ocx-window",
+          timestamp: 0,
+          provider: "openai",
+          model: "gpt-5.5",
+          status: 200,
+          durationMs: 1,
+          usageStatus: "reported",
+        })}\n`, { mode: 0o600 });
         url.searchParams.set("until", "1");
         const response = await fetch(url);
-        expect(response.status).toBe(200); // existing Usage UI reads the error field
-        expect(await response.json()).toMatchObject({
-          range: "today", customWindow: true, since: 0, until: 1, error: "read_failed",
-        });
+        expect(response.status).toBe(500);
+        expect(await response.json()).toEqual({ error: "read_failed" });
       } finally {
         scanSpy.mockRestore();
       }
@@ -262,6 +399,26 @@ describe("GET /api/usage", () => {
     }
   });
 
+  test("the all-apps, all-devices dashboard query reuses the unfiltered aggregate", async () => {
+    writeFixture(Date.now());
+    const filteredSpy = spyOn(usageAggregateCacheModule, "getFilteredUsageAggregate");
+    const server = startServer(0);
+    try {
+      const legacy = await (await fetch(new URL("/api/usage?range=30d", server.url))).json();
+      const dashboard = await (await fetch(new URL("/api/usage?range=30d&surface=all&client=all&device=all", server.url))).json();
+      expect(filteredSpy).not.toHaveBeenCalled();
+      expect(legacy).not.toHaveProperty("sourceFilter");
+      expect(legacy).not.toHaveProperty("legacyUnclassifiedRequests");
+      expect(dashboard.sourceFilter).toEqual({ client: "all", device: { kind: "all" } });
+      expect(dashboard.legacyUnclassifiedRequests).toBe(2);
+      expect(dashboard.summary).toEqual(legacy.summary);
+      expect(dashboard.apps).toEqual(legacy.apps);
+    } finally {
+      filteredSpy.mockRestore();
+      await server.stop(true);
+    }
+  });
+
   test("returns documented shape with summary, days, models, providers, and accounts", async () => {
     writeFixture(Date.now());
     const server = startServer(0);
@@ -309,9 +466,6 @@ describe("GET /api/usage", () => {
     }
   });
 
-  // #1497: the scanner reads every complete row while retaining only aggregate
-  // state, so the response window now spans the complete valid ledger rather
-  // than a bounded tail.
   describe("snapshot window disclosure (#1497)", () => {
     test("a former tail-sized read reports the complete fixture window", async () => {
       const now = Date.now();
@@ -418,7 +572,6 @@ describe("GET /api/usage", () => {
       try {
         const body = await fetch(new URL("/api/usage?range=all", server.url)).then(r => r.json());
         expect(body.historyTruncated).toBe(false);
-        // The oldest fixture row is 10 days back; an unbounded read must include it.
         expect(body.snapshotWindowStart).toBeLessThanOrEqual(now - 10 * 86_400_000 + 1000);
         expect(body.snapshotWindowEnd).toBeGreaterThanOrEqual(body.snapshotWindowStart);
       } finally {
@@ -578,15 +731,12 @@ describe("GET /api/usage", () => {
       const snapshot = await originalScan(options);
       if (!bumped) {
         bumped = true;
-        refreshUserCostOverlays({
-          providers: {
-            blsc: {
-              modelCosts: {
-                "deepseek-v4-flash": { input: 0.5, output: 2, cacheRead: 0.1, cacheWrite: 0.25 },
-              },
-            },
-          },
-        } as unknown as OcxConfig);
+        // A disk refresh during the retry must see the same prices as the scan.
+        const updated = baseConfig();
+        updated.providers.openai!.modelCosts = {
+          "gpt-5.5": { input: 0.5, output: 2, cacheRead: 0.1, cacheWrite: 0.25 },
+        };
+        saveConfig(updated);
       }
       return snapshot;
     });
@@ -595,10 +745,6 @@ describe("GET /api/usage", () => {
       const raced = await fetch(new URL("/api/usage?range=30d", server.url)).then(res => res.json());
       expect(bumped).toBe(true);
       expect(userCostOverlayVersion()).toBeGreaterThan(versionBefore);
-      // The retained rebuild detects the changed pricing input and retries the
-      // full scan before publishing. No mixed-version aggregate is visible;
-      // the one route response and its cache entry both come from the settled
-      // second scan.
       expect(scans).toBe(2);
       expect(getUsageSummaryCacheEntry("30d:all")?.overlayVersion)
         .toBe(scanOverlayVersions[1]);
@@ -673,8 +819,6 @@ describe("GET /api/usage", () => {
     try {
       const body = await fetch(new URL("/api/usage?range=today", server.url)).then(res => res.json());
       expect(body.range).toBe("today");
-      // A range that missed its rangeWindow branch would fall through to the
-      // all-history window and report since: null while looking plausible.
       expect(body.since).not.toBeNull();
       expect(body.days).toHaveLength(1);
       const thirtyDay = await fetch(new URL("/api/usage?range=30d", server.url)).then(res => res.json());
@@ -705,9 +849,6 @@ describe("GET /api/usage", () => {
       expect(body.providers.every((row: { provider: string }) => row.provider === "openai")).toBe(true);
       const providerCost = body.providers.reduce((acc: number, row: { estimatedCostUsd?: number }) => acc + (row.estimatedCostUsd ?? 0), 0);
       expect(body.summary.estimatedCostUsd).toBeCloseTo(providerCost, 8);
-      // Account rows are not provider-partitioned in a way the projection can
-      // honestly re-derive, so they are dropped rather than shown unfiltered
-      // beside filtered totals.
       expect(body.accounts).toEqual([]);
     } finally {
       await server.stop(true);
@@ -852,23 +993,20 @@ describe("GET /api/usage", () => {
     }
   });
 
-  test("read failure keeps the normalized surface in the fallback response", async () => {
+  test("read failure is unavailable instead of a successful measured-zero report", async () => {
     mkdirSync(join(testDir, "usage.jsonl"));
     const server = startServer(0);
     try {
       const res = await fetch(new URL("/api/usage?surface=claude", server.url));
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(500);
       const body = await res.json();
-      expect(body.surface).toBe("claude");
-      expect(body.summary.requests).toBe(0);
-      expect(body.accounts).toEqual([]);
-      expect(body.error).toBe("read_failed");
+      expect(body).toEqual({ error: "read_failed" });
     } finally {
       await server.stop(true);
     }
   });
 
-  test("an oversized row fails closed instead of caching a partial aggregate", async () => {
+  test("an oversized row preserves normal usage with explicit incomplete cached and filtered results", async () => {
     const now = Date.now();
     const oversized = {
       requestId: "ocx-oversized",
@@ -896,11 +1034,18 @@ describe("GET /api/usage", () => {
     writeFileSync(join(testDir, "usage.jsonl"), `${JSON.stringify(oversized)}\n${JSON.stringify(valid)}\n`);
     const server = startServer(0);
     try {
-      const body = await fetch(new URL("/api/usage?range=all", server.url)).then(res => res.json());
-      expect(body.error).toBe("read_failed");
-      expect(body.summary.requests).toBe(0);
-      expect(body.historyTruncated).toBe(false);
-      expect(getUsageSummaryCacheEntry("all:all")).toBeUndefined();
+      for (const query of ["range=all", "range=all", "range=7d", "range=all&model=gpt-5.5"]) {
+        const response = await fetch(new URL(`/api/usage?${query}`, server.url));
+        expect(response.status).toBe(200);
+        const body = await response.json();
+        expect(body.error).toBeUndefined();
+        expect(body.summary.requests).toBe(1);
+        expect(body.summary.totalTokens).toBe(2);
+        expect(body).toMatchObject({
+          historyTruncated: false, usageIncomplete: true, usageIncompleteReason: "oversized_rows",
+        });
+      }
+      expect(getUsageSummaryCacheEntry("all:all")?.summary).toMatchObject({ usageIncomplete: true });
     } finally {
       await server.stop(true);
     }

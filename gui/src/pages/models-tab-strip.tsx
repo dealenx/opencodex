@@ -1,14 +1,6 @@
-/**
- * The Models page tab strip.
- *
- * Underline page tabs, the same vocabulary Logs, Dashboard, and Integrations use. ARIA
- * wiring follows the APG tabs pattern: `tab` elements inside a `tablist`, roving
- * tabindex (0 on the active tab, -1 on the rest), `aria-controls` to the panel, and
- * Arrow/Home/End traversal.
- */
 import type { KeyboardEvent } from "react";
 import { useRef } from "react";
-import { useT, type TKey } from "../i18n/shared";
+import { useT, type TKey } from "../i18n/translation-context";
 import {
   MODELS_TABS,
   modelsPanelDomId,
@@ -18,6 +10,7 @@ import {
 
 const TAB_LABEL: Record<ModelsTab, TKey> = {
   catalog: "models.tab.catalog",
+  overall: "models.tab.overall",
   combos: "models.tab.combos",
   routing: "models.tab.routing",
   compatibility: "models.tab.compatibility",
@@ -30,11 +23,6 @@ export function ModelsTabStrip({
 }: {
   tab: ModelsTab;
   onSelect: (next: ModelsTab) => void;
-  /**
-   * Quiet per-tab counts. A tab whose count is not yet known is omitted rather than
-   * rendered as zero — an unknown catalog would otherwise claim "0/0" on a cold load
-   * that never fetched it, and a wrong count is worse than none.
-   */
   meta?: Partial<Record<ModelsTab, string>>;
 }) {
   const t = useT();
@@ -62,7 +50,7 @@ export function ModelsTabStrip({
   };
 
   return (
-    <div className="page-tabs" role="tablist" aria-label={t("models.tabsLabel")}>
+    <div className="page-tabs models-page-tabs" role="tablist" aria-label={t("models.tabsLabel")}>
       {MODELS_TABS.map(candidate => {
         const active = candidate === tab;
         const count = meta?.[candidate];
@@ -84,7 +72,7 @@ export function ModelsTabStrip({
             onKeyDown={onKeyDown}
           >
             {t(TAB_LABEL[candidate])}
-            {count ? <span className="section-tab-meta">{count}</span> : null}
+            {count ? <span className="section-tab-meta tabular-nums">{count}</span> : null}
           </button>
         );
       })}

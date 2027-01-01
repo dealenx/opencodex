@@ -18,34 +18,68 @@ ajanınızın ne zaman devretmesi gerektiğine karar vermez.
 
 | Mod | Codex ne alır? | Kim seçmelidir? |
 | --- | --- | --- |
-| **v1** | Klasik ad alanlı `spawn_agent`, `send_input`, `resume_agent` ve `close_agent` araçları. Bir spawn doğrudan başka bir modeli seçebilir. | Farklı sağlayıcılar arasında, özellikle yerelden yönlendirilen çocuklara güvenilir delegasyona ihtiyaç duyan yeni başlayanlar. |
-| **base** (varsayılan) | Yukarı akış model sabitlemeleri: GPT-5.6 Sol/Terra v2 kullanır, Luna v1 kullanır ve sabitlenmemiş modeller Codex'in `multi_agent_v2` özellik bayrağını takip eder. | Çoğu kullanıcı. Küresel olarak birini zorlamadan her model için Codex'in hedeflenen arayüzünü takip eder. |
+| **v1** (varsayılan) | Klasik ad alanlı `spawn_agent`, `send_input`, `resume_agent` ve `close_agent` araçları. Bir spawn doğrudan başka bir modeli seçebilir. | Farklı sağlayıcılar arasında, özellikle yerelden yönlendirilen çocuklara güvenilir delegasyona ihtiyaç duyan yeni başlayanlar. |
+| **base** | Yukarı akış model sabitlemeleri: GPT-5.6 Sol/Terra v2 kullanır, Luna v1 kullanır ve sabitlenmemiş modeller Codex'in `multi_agent_v2` özellik bayrağını takip eder. | Çoğu kullanıcı. Küresel olarak birini zorlamadan her model için Codex'in hedeflenen arayüzünü takip eder. |
 | **v2** | Eşzamanlı oturumlarla düz `spawn_agent`, `send_message`, `followup_task`, `interrupt_agent` ve ajan listesi araçları. | Daha yeni eşzamanlı iş akışını isteyen ve model kalıtımını ve aşağıdaki şifrelenmiş görev sınırlamasını anlayan kullanıcılar. |
+| **v2-plaintext** | V2 | Yeni oturumlar için V2 seçer ve genel zorlamayı kapalı tutarak uygun görevleri düz metin iletir. Giriş için `--acknowledge-plaintext-agent-messages` gerekir. |
 
 :::tip[Emin değil misiniz?]
-**base** ile başlayın. Sağlayıcılar arası yetkilendirmenin öngörülebilir şekilde
-çalışması gerektiğinde **v1**'i seçin. Yalnızca her katalog girdisi genelinde
-daha yeni oturum modelini özellikle istediğinizde **v2**'ye zorlayın.
+Yeni kurulumlarda varsayılan mod **v1**'dir. Kaynak model ayarlarını izlemek için **base**,
+v2'yi varsayılan yapmak için **v2** seçin. Modele özel ayarlar önceliğini korur.
 :::
 
 ## Nasıl çalışır?
 
-Seçilen mod, Codex'in okuduğu her katalog girdisindeki `multi_agent_version`
-alanını denetler:
+`multiAgentModeByModel` içinde ayrı ayarı olmayan modellerin `multi_agent_version` alanını seçilen mod belirler.
 
-- **v1**, her modele `multi_agent_version = "v1"` damgalar.
+- **v1**, `multi_agent_version = "v1"` değerini atar.
 - **base**, yukarı akış sabitlemelerini geri yükler. Sabitlenmemiş girdiler
   yerel `multi_agent_v2` özellik bayrağını takip eder.
-- **v2**, her modele `multi_agent_version = "v2"` damgalar; ancak **ChatGPT'yi v1'de tut** etkinken bu kural dışıdır: ChatGPT yerel satırları `"v1"` kalır, yönlendirilen ve combo satırları `"v2"` kalır.
+- **v2**, `multi_agent_version = "v2"` değerini atar; ancak **ChatGPT'yi v1'de tut** etkinken bu kural dışıdır: ChatGPT yerel satırları `"v1"` kalır, yönlendirilen ve combo satırları `"v2"` kalır.
 
 opencodex bunu hem canlı `/v1/models` kataloğuna hem de diske senkronize edilen
 kataloğa son geçiş olarak uygular. Bir mod değişikliğinin yeni oluşturulan App,
 CLI ve TUI oturumlarını tutarlı bir şekilde etkilemesinin nedeni budur.
 
-Bir v2 kadrosu için uygunluğun üç durumu vardır: `"v2"` damgalı, açıkça `null`
-olarak ayarlanmış veya `multi_agent_version` alanı olmayan bir girdi uygundur.
-Gerçek bir `"v1"` sabitlemesi hariç tutulur çünkü modelin diğer işbirliği
-yüzeyine ait olduğunu belirtir.
+Bir v2 üst ajanı, `multi_agent_version` değeri `"v1"` veya `null` olan ya da bu alanı içermeyen
+bir modele görev verebilir. Bu modeller içeriğini okuyabildikleri görevleri tamamlayabilir. Yalnızca `"v2"` olan bir model
+görevi başka bir ajana devredebilir. Codex v2'de `"disabled"` olanları atlar.
+
+## `spawn_agent` hangi modelleri sunar?
+
+Codex, `spawn_agent` araç açıklamasında en fazla 16 model (Codex 0.171 öncesinde beş) listeler ve bunları kendisi seçer: seçicide görünen katalog satırlarını `priority` değerine göre küçükten büyüğe sıralar ve ilk 16'sını alır. **Subagents** sayfasındaki kadro (`subagentModels`) bu listeyi yalnızca kendi modellerine kadro sırasıyla en düşük öncelikleri vererek etkiler (hesap seçicisi yoksa `0` ile `15` arası). Listeyi kadroyla sınırlamaz.
+
+16'dan az model öne çıkarırsanız Codex kalan yuvaları önceliğe göre sonraki satırlarla doldurur. Bu satırları siz seçmediniz ve pano hangilerinin girdiğini göstermez. Hangi satırların gireceği kataloğa bağlıdır:
+
+| Katalog | Kalan yuvaları dolduran satırlar |
+| --- | --- |
+| Codex hesap seçicisi yok | Diğer yönlendirilmiş `provider/model` satırları. Hepsi `5` önceliğini paylaştığı için sağlayıcı adına, ardından model kimliğine göre alfabetik sırayla gelir. Öne çıkarılmamış yerel GPT satırlarının önceliği en az `100` artı öne çıkarılan kimlik sayısıdır; bu yüzden daha sonra gelirler. |
+| Codex hesap seçicisi var | Hesaba bağlı yerel satırlar (`<selector>/<native-model>`); öne çıkarılan satırların hemen ardından gelir. Öne çıkarılmamış yönlendirilmiş satırlar `1005` önceliğine taşınır ve onlardan sonra gelir. |
+
+Örneğin hesap seçicisi yokken ve kadro şöyleyken:
+
+```json
+{ "subagentModels": ["xai/grok-4.5", "anthropic/claude-sonnet-5"] }
+```
+
+| Yuva | Model | Öncelik | Neden |
+| ---: | --- | ---: | --- |
+| 1 | `xai/grok-4.5` | `0` | Kadronun ilk girdisi |
+| 2 | `anthropic/claude-sonnet-5` | `1` | Kadronun ikinci girdisi |
+| 3 | `deepseek/deepseek-v4-flash` | `5` | Alfabetik olarak kalan ilk yönlendirilmiş satır |
+| 4 | `google/gemini-3-pro` | `5` | Sonraki yönlendirilmiş satır |
+| 5 | `moonshot/kimi-k3` | `5` | Sonraki yönlendirilmiş satır |
+| 6–16 | `zai/glm-5.2`, ardından yerel GPT satırları | `5`, ardından `102 + sourcePriority` | Kalan satırlar, toplam 16'ya kadar |
+
+Kadro boşsa opencodex hiçbir satırı sabitlemez ve 16 yuva kataloğun normal önceliklerine göre belirlenir.
+
+Doldurulan yuvalar sıradan sunumlardır; ana ajan bu modellerden birini seçebilir. Liste bir izin listesi de değildir: ana ajan tam adını verirse Codex 16'nın dışındaki bir katalog modelini de kabul eder. Codex'in sunduğu listeyi denetlemek için:
+
+- 16 model öne çıkarın. Kadro doluysa doldurulacak yuva kalmaz.
+- Hiç sunulmasını istemediğiniz bir modeli devre dışı bırakın ya da sağlayıcısının `selectedModels` listesine eklemeyin. Devre dışı ya da seçilmemiş bir model seçiciden çıkar ve yuva dolduramaz.
+- `modelPickerOrder`, Codex'in sıralamada kullandığı öncelikleri değiştirir. Yalnızca yönlendirilmiş satırlardan oluşan bir liste, listelenen öne çıkarılmamış satırları `1000` ve üzerine taşır; bu yüzden listelenmemiş yönlendirilmiş satırlar yuvaları önce doldurur. Yalın bir yerel kimlik içeren liste, öne çıkarılan satırlar dahil tüm seçiciyi sıralar: listelenen satırlar önce gelir ve listelenmemiş her satırdan önce sunulan yuvaları alır. Bkz. [Model ordering](/guides/model-ordering/).
+
+v2'de Codex 16'sını almadan önce `"disabled"` olarak sabitlenmiş satırları atlar; geri kalanı aynı şekilde çalışır. opencodex v2 yönlendirmesindeki kadro (`{{roster}}`) yalnızca 16'nın içindeki yapılandırılmış kadro modellerini adlandırır; dolgu modelleri Codex'in araç açıklamasında görünür, opencodex yönlendirmesinde hiç görünmez. Codex kataloğu oturum başlarken okur; bu yüzden kadro değişikliği yeni oturumlarda geçerli olur.
 
 ## Yetkilendirme modeli ve çaba
 
@@ -179,7 +213,7 @@ kurtarılan metni döndürdüğü için bayt bayt doğruluk garanti edilmez. Gen
 anahtarlı proxy arayanlarını reddeder ve herhangi bir arızada
 `unreadable_encrypted_agent_task`'i korur. Tam güven sınırı ve yapılandırma için
 [Ajan yapılandırması: Şifrelenmiş v2 görev
-kurtarma](/tr/reference/configuration/agents/#encrypted-v2-task-recovery)
+kurtarma](/tr/reference/configuration/agents/#şifrelenmiş-v2-görev-kurtarma)
 bölümüne bakın. Kombo yönlendirmesi değişmeden kalır ve şifrelenmiş görevler
 için yalnızca kurallı yerel ChatGPT hedeflerini değerlendirmeye devam eder.
 
@@ -187,8 +221,7 @@ için yalnızca kurallı yerel ChatGPT hedeflerini değerlendirmeye devam eder.
 
 ### GUI
 
-- **Kontrol Paneli** → ilk istatistik hücresi: **v1**, **base** veya **v2**'yi
-  seçin.
+- **Kontrol Paneli** üzerinden **v1**, **base** veya **v2** seçin. **v2-plaintext** seçeneği sunuluyorsa etkinleştirmek için onay gerekir.
 - **Modeller** → üst satır bölümlenmiş kontrol: aynı küresel modu seçin.
 - **Kontrol Paneli** → **Alt ajan yetkilendirmesi**: rehberlik modelini/çabasını
   ve yerel varsayılan katılımını ayarlayın.
@@ -207,15 +240,14 @@ ocx v2 mode v2
 ocx v2 threads 8
 ```
 
-Yetkilendirme, kadro, çaba sınırı ve geri dönüş ayarları için `ocx agent`
-kullanın:
+Yetkilendirme, kadro ve geri dönüş ayarları için `ocx agent` kullanın. Çaba sınırlarını `ocx effort` ile ayarlayın.
 
 ```bash
 ocx agent status
 ocx agent injection set --model anthropic/claude-sonnet-5 --effort xhigh
 ocx agent subagents set gpt-5.6-sol,anthropic/claude-sonnet-5
-ocx agent fallback set gpt-5.4-mini,xai/grok-4.5 --poll-ms 60000
-ocx agent effort set --subagent max
+ocx agent fallback set gpt-5.6-luna,xai/grok-4.5 --poll-ms 60000
+ocx effort set --subagent max
 ```
 
 Boş bırakılabilir bir `ocx agent injection` değerini temizlemek için `-` iletin
@@ -231,7 +263,7 @@ Yönetim API'si eşleşen `GET` ve `PUT` uç noktalarını sunar:
 | `/api/v2` | Arayüz modu, yerel özellik bayrağı ve iş parçacığı ayarları |
 | `/api/injection-model` | Tercih edilen model, çaba, özel istem, rehberlik ve yerel varsayılan senkronizasyonu |
 | `/api/effort-caps` | Ana ajan ve alt ajan çaba tavanları |
-| `/api/subagent-models` | En fazla beş modelden oluşan sıralı kadro |
+| `/api/subagent-models` | En fazla 16 modelden oluşan sıralı kadro |
 | `/api/subagent-model-fallback` | Küresel geri dönüş sırası ve yoklama aralığı |
 
 Örneğin:
@@ -262,13 +294,19 @@ sayıya ayarlayan bir spawn kullanın.
 
 ### Yapılandırılmış bir model neden v2 kadrosunda eksik?
 
-Seçicide gizlenmiş olabilir, beş modelli görüntüleme sınırının dışında olabilir,
-katalogda eksik olabilir veya v1'e sabitlenmiş olabilir. Bir `"v2"`, `null` veya
-bulunmayan arayüz değeri uygundur; gerçek bir `"v1"` sabitlemesi uygun değildir.
+Modelin katalogda yer aldığını, seçicide göründüğünü ve öncelik sırasına göre ilk 16 uygun model
+arasında olduğunu doğrulayın. v2'de `"disabled"` modeli dışarıda bırakır. `"v1"` olan bir model
+okuyabildiği görevleri başkasına devretmeden tamamlayabilir.
+
+### `spawn_agent` neden öne çıkarmadığım modelleri listeliyor?
+
+Codex sunduğu en fazla 16 yuvayı katalogdan önceliğe göre doldurur. 16'dan az model öne çıkardığınızda kalan yuvaları sonraki satırlar alır; yukarıdaki "`spawn_agent` hangi modelleri sunar?" bölümüne bakın.
 
 ### Mod değişiklikleri çalışan oturumları etkiler mi?
 
-Hayır. Modu değiştirdikten sonra yeni bir Codex oturumu başlatın. Uzun süredir
+Katalog seçimi yeni oturumlara uygulanır; çalışan bir oturum başladığı arayüzü korur. Düz metin
+derleyicisi farklıdır: mevcut V2 oturumlarındakiler dahil sonraki uygun isteklerde geçerli ayarı
+izler. Katalog modunu değiştirdikten sonra yeni bir Codex oturumu başlatın. Uzun süredir
 çalışan bir App ana bilgisayarı hala eski katalog durumunu gösteriyorsa `ocx
 sync` çalıştırın ve bu Codex arayüzünü yeniden başlatın.
 
@@ -319,3 +357,18 @@ sabitler.
 
 Model bağlam sınırı alt ajan modundan bağımsızdır. Modeller sayfasında
 yapılandırın; yerel OpenAI modelleri gerçek bağlam pencerelerini korur.
+
+Deneysel `plaintextV2AgentMessages` yeni yapılandırmada ayarlanmamıştır. Açık `true`
+veya ayrı seçilen `v2-plaintext` modu derleyiciyi etkinleştirir. Mod genel zorlamayı
+kapatırken yeni sohbetler için V2 seçer; moddan çıkmak bağımsız alanı değiştirmez.
+Derleme mevcut V2 oturumlarının sonraki uygun istekleri dahil geçerli ayarı izler.
+Mevcut şifreli metin çözülmez, saklanan geçmiş yeniden yazılmaz ve devre dışı bırakma
+saklanan kopyaları silmez. Çağıran Responses protokolünü kullanmalı ve son hedef
+`adapter: "openai-responses"`, `authMode: "forward"` ve tam
+`https://chatgpt.com/backend-api/codex` adresine sahip kurallı ChatGPT rotası olmalıdır;
+API anahtarlı OpenAI sağlayıcıları, özel ağ geçitleri, diğer sağlayıcılar ve Responses
+dışı çağıranlar varsayılan olarak hariçtir. Deneysel `OPENCODEX_EXPERIMENTAL_API_V2_PLAINTEXT=1` süreç bayrağı yalnızca
+`https://api.openai.com/v1/responses` adresine gönderen, anahtarla kimlik doğrulayan bir `openai-responses`
+sağlayıcısı ekler. Görev metni Codex geçmişinde, sağlayıcı isteklerinde ve
+yerel yanıt/hata ayıklama durumunda kalabilir; HTTPS şifrelemesi korunur.
+Ayrıntılar için [ajan yapılandırmasına](/tr/reference/configuration/agents/#düz-metin-v2-ajan-mesajları) bakın.

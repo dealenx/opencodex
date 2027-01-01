@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { nativeModelRows } from "../../src/codex/catalog";
 import { loadConfig, saveConfig } from "../../src/config";
@@ -10,6 +10,11 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { ManagementRequest as Request } from "../helpers/management-auth";
 import { listManagementModelRows, type ManagementModelRow } from "../../src/server/management/model-rows";
 import { routedSlug } from "../../src/providers/slug-codec";
+import { clearModelCache } from "../../src/codex/model-cache";
+import { fetchAllModels } from "../../src/server/management/model-discovery";
+import { modelRowPrice } from "../../src/server/management/model-row-price";
+import { refreshUserCostOverlays } from "../../src/usage/user-cost-overlays";
+import type { OcxConfig } from "../../src/types";
 
 const TEST_DIR = join(import.meta.dir, `.tmp-model-visibility-management-${process.pid}`);
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
@@ -69,7 +74,7 @@ async function put(body: unknown): Promise<Response> {
 describe("atomic model visibility management", () => {
   test("catalog busy maps management and v1 models to 503 startup to warn-skip and system-env to skip", async () => {
     const management = await Bun.file(new URL("../../src/server/management-api.ts", import.meta.url)).text();
-    const server = await Bun.file(new URL("../../src/server/index.ts", import.meta.url)).text();
+    const server = await Bun.file(new URL("../../src/server/index/serve-models-route.ts", import.meta.url)).text();
     const prewarm = await Bun.file(new URL("../../src/cli/catalog-prewarm.ts", import.meta.url)).text();
     const systemEnv = await Bun.file(new URL("../../src/server/system-env.ts", import.meta.url)).text();
     for (const source of [management, server]) {
@@ -357,7 +362,6 @@ describe("atomic model visibility management", () => {
   });
 
   test("an unknown native id is still rejected (#2886)", async () => {
-    // The validation set widens to what this build knows, not to anything a caller names.
     const before = loadConfig();
     expect((await put({
       scope: "models",
@@ -373,12 +377,12 @@ test("configured manual OpenAI rows can be toggled alongside native rows", async
   const config = loadConfig();
   config.providers.openai = {adapter:"openai-responses",authMode:"forward",baseUrl:"https://chatgpt.com/backend-api/codex",liveModels:false};
   config.customModels = [{id:"manual-gpt",provider:"openai",modelId:"gpt-5.5",contextWindow:128_000}];
-  config.disabledModels = ["openai/gpt-5.5", "gpt-5.4"];
+  config.disabledModels = ["openai/gpt-5.5", "gpt-5.6-luna"];
   expect((await putWithConfig({scope:"models",provider:"openai",targets:[{id:"gpt-5.5",native:false}],enabled:true},config)).status).toBe(200);
-  expect(config.disabledModels).toEqual(["gpt-5.4"]);
-  expect((await putWithConfig({scope:"models",provider:"openai",targets:[{id:"gpt-5.5",native:false},{id:"gpt-5.4",native:true}],enabled:false},config)).status).toBe(200);
+  expect(config.disabledModels).toEqual(["gpt-5.6-luna"]);
+  expect((await putWithConfig({scope:"models",provider:"openai",targets:[{id:"gpt-5.5",native:false},{id:"gpt-5.6-luna",native:true}],enabled:false},config)).status).toBe(200);
   expect(config.disabledModels).toContain("openai/gpt-5.5");
-  expect(config.disabledModels).toContain("gpt-5.4");
+  expect(config.disabledModels).toContain("gpt-5.6-luna");
   expect((await putWithConfig({scope:"models",provider:"openai",targets:[{id:"not-configured",native:false}],enabled:true},config)).status).toBe(400);
 });
 
@@ -391,15 +395,15 @@ test("provider-group toggles persist mixed native and manual OpenAI targets toge
   config.customModels = [{ id: "manual-gpt", provider: "openai", modelId: "gpt-5.5" }];
   const unrelatedDisabled = [...config.disabledModels!];
   const unrelatedProvider = structuredClone(config.providers["google-antigravity"]);
-  const targets = [{ id: "gpt-5.5", native: false }, { id: "gpt-5.4", native: true }];
+  const targets = [{ id: "gpt-5.5", native: false }, { id: "gpt-5.6-luna", native: true }];
   saveConfig(config);
 
   const disabled = await putWithConfig({ scope: "provider", provider: "openai", targets, enabled: false }, config);
   expect(disabled.status).toBe(200);
   expect(await disabled.json()).toMatchObject({ ok: true, scope: "provider", provider: "openai", enabled: false });
-  expect(config.disabledModels).toEqual([...unrelatedDisabled, "openai/gpt-5.5", "gpt-5.4"]);
+  expect(config.disabledModels).toEqual([...unrelatedDisabled, "openai/gpt-5.5", "gpt-5.6-luna"]);
   expect(config.providers.openai.selectedModels).toEqual(["gpt-5.5"]);
-  expect(loadConfig().disabledModels).toEqual([...unrelatedDisabled, "openai/gpt-5.5", "gpt-5.4"]);
+  expect(loadConfig().disabledModels).toEqual([...unrelatedDisabled, "openai/gpt-5.5", "gpt-5.6-luna"]);
   expect(loadConfig().providers.openai.selectedModels).toEqual(["gpt-5.5"]);
   expect(loadConfig().providers["google-antigravity"]).toEqual(unrelatedProvider);
   expect(refreshes).toBe(1);
@@ -425,15 +429,14 @@ test("an invalid trailing target leaves a mixed OpenAI provider-group update ato
   saveConfig(config);
 
   for (const enabled of [false, true]) {
-    // Both valid targets would change state before the final invalid target is reached.
-    config.disabledModels = enabled ? ["other/keep", "openai/gpt-5.5", "gpt-5.4"] : ["other/keep"];
+    config.disabledModels = enabled ? ["other/keep", "openai/gpt-5.5", "gpt-5.6-luna"] : ["other/keep"];
     saveConfig(config);
     const before = structuredClone(config);
     const persistedBefore = loadConfig();
     for (const invalid of [{ id: "not-configured", native: false }, { id: "gpt-9.9-imaginary", native: true }]) {
       const response = await putWithConfig({
         scope: "provider", provider: "openai", enabled,
-        targets: [{ id: "gpt-5.5", native: false }, { id: "gpt-5.4", native: true }, invalid],
+        targets: [{ id: "gpt-5.5", native: false }, { id: "gpt-5.6-luna", native: true }, invalid],
       }, config);
       expect(response.status).toBe(400);
       expect(await response.json()).toMatchObject({ error: "invalid model visibility target" });
@@ -484,6 +487,80 @@ test("manual models replace management rows with the same provider/id and deleti
   expect(restored.filter(row=>row.provider==="openai" && row.id==="gpt-5.5")).toEqual([
     expect.objectContaining({namespaced:"gpt-5.5",native:true}),
   ]);
+});
+
+test("an account-bound native row is priced as its underlying model", async () => {
+  const config = loadConfig();
+  const accountModel = "gpt-5.5-account-fixture";
+  config.providers.openai = {adapter:"openai-responses",authMode:"forward",baseUrl:"https://chatgpt.com/backend-api/codex",liveModels:false,
+    modelCosts: { [accountModel]: { input: 3, output: 7, cacheRead: 0, cacheWrite: 0 } }};
+  config.codexAccountNamespaces = { desktop: "@main" };
+  config.codexAccountPickerEnabled = true;
+  writeFileSync(join(isolatedCodexHome!.path, "models_cache.json"), JSON.stringify({
+    models: [{
+      slug: accountModel, supported_in_api: true, visibility: "list",
+      base_instructions: "You are Codex.", comp_hash: null, shell_type: "unified_exec",
+      supported_reasoning_levels: [{ effort: "medium" }], model_messages: {},
+    }],
+  }));
+  saveConfig(config);
+  refreshUserCostOverlays(config);
+  try {
+    const rows = await listManagementModelRows(config, { entitlementWaitMs: 0 });
+    const row = rows.find(candidate => candidate.id === `desktop/${accountModel}` && candidate.native);
+    expect(row?.price).toEqual(modelRowPrice("openai", accountModel));
+    expect(row?.price).toMatchObject({ source: "manual", input: 3, output: 7 });
+  } finally {
+    refreshUserCostOverlays({ port: 0, defaultProvider: "none", providers: {} } as OcxConfig);
+  }
+});
+
+test("drifted file-backed model reads project arrival disables without changing live config or disk", async () => {
+  const provider = "fixture-drift";
+  const upstream = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () =>
+    Response.json({ data: ["a", "b", "c"].map(id => ({ id })) }),
+  });
+  clearModelCache(provider);
+  try {
+    saveConfig({
+      port: 0, defaultProvider: provider,
+      providers: { [provider]: {
+        adapter: "openai-chat", baseUrl: new URL("/v1", upstream.url).href,
+        apiKey: "fixture-key", allowPrivateNetwork: true, liveModels: true,
+        models: ["a", "b"], newModelPolicy: "off",
+      } },
+      disabledModels: [`${provider}/b`],
+      modelDiscovery: { knownModels: {
+        [provider]: { ids: ["a", "b"], removed: [], updatedAt: "2026-01-01T00:00:00Z" },
+      } },
+    });
+    const config = loadConfig();
+    config.providers[provider]!.models!.push("local-extra");
+    const before = structuredClone(config);
+    const diskBefore = readFileSync(join(TEST_DIR, "config.json"), "utf8");
+    const syntheticRows = await listManagementModelRows(structuredClone(config), { entitlementWaitMs: 0 });
+    expect(syntheticRows.find(row => row.namespaced === `${provider}/c`)?.disabled).toBe(true);
+
+    for (let read = 0; read < 2; read++) {
+      const url = new URL("http://localhost/api/models");
+      const response = await handleManagementAPI(new Request(url), url, config);
+      expect(response?.status).toBe(200);
+      const rows = await response!.json() as ManagementModelRow[];
+      expect(rows.find(row => row.namespaced === `${provider}/a`)?.disabled).toBe(false);
+      expect(rows.find(row => row.namespaced === `${provider}/b`)?.disabled).toBe(true);
+      expect(rows.find(row => row.namespaced === `${provider}/c`)).toMatchObject({ disabled: true, fastRowAvailable: false });
+      expect(config).toEqual(before);
+      expect(readFileSync(join(TEST_DIR, "config.json"), "utf8")).toBe(diskBefore);
+    }
+    // Shared fetch consumers that cannot render the projection must never expose the arrival.
+    const publicRows = await fetchAllModels(config);
+    expect(publicRows.filter(row => row.provider === provider).map(row => row.id)).toEqual(["a"]);
+    expect(config).toEqual(before);
+    expect(readFileSync(join(TEST_DIR, "config.json"), "utf8")).toBe(diskBefore);
+  } finally {
+    clearModelCache(provider);
+    upstream.stop(true);
+  }
 });
 
 test("manual OpenAI visibility preserves the pending-selection error contract", async () => {

@@ -52,7 +52,11 @@ function observe(percent: number): void {
   const writer = captureMainQuotaWriter(accountId);
   if (!writer) throw new Error("Expected observed fixture identity");
   setAccountQuotaFromParsed(MAIN, { shortPercent: percent, shortWindowSeconds: 18_000,
-    shortResetAt: RESET_SECONDS, weeklyPercent: 0, weeklyResetAt: RESET_SECONDS }, undefined, writer);
+    shortResetAt: Math.floor(now / 1000) + 3600, weeklyPercent: 0, weeklyResetAt: Math.floor(now / 1000) + 3600 }, undefined, writer);
+  const display = getAccountQuota(MAIN);
+  if (!display) throw new Error("Expected display quota");
+  display.shortResetAt = RESET_SECONDS;
+  display.weeklyResetAt = RESET_SECONDS;
 }
 
 function recordMarkers(cfg: OcxConfig, id: string, completed: CodexQuotaAutoRefreshWindows): boolean {
@@ -138,12 +142,13 @@ afterEach(async () => {
 });
 
 describe("quota auto-refresh native-main admission", () => {
-  test("stale metadata prepares an expired main token before WHAM and activation", async () => {
+  test.each([false, true])("expired main token is prepared before activation (missing deadline: %s)", async missingDeadline => {
     const cfg = config();
     writeMain(bearer(true));
     const cached = getAccountQuota(MAIN);
     if (!cached) throw new Error("Expected cached main quota");
     cached.updatedAt = now - 300_000;
+    if (missingDeadline) delete cached.shortResetAt;
     const fresh = bearer();
     const calls = installFetch(async (url, init) => {
       if (url === tokenUrl) {
@@ -157,7 +162,7 @@ describe("quota auto-refresh native-main admission", () => {
       return completedResponse();
     });
     await runCodexQuotaAutoRefresh(cfg, now, { persistCompleted: recordMarkers });
-    expect(calls).toEqual([tokenUrl, whamUrl, responsesUrl]);
+    expect(calls).toEqual(missingDeadline ? [tokenUrl, whamUrl, responsesUrl] : [tokenUrl, responsesUrl]);
     expect(isAccountNeedsReauth(MAIN)).toBe(false);
     expect(cfg.codexQuotaAutoRefresh?.[MAIN]?.lastFiveHourResetAt).toBe(RESET_MILLISECONDS);
     expect(getNativeMainProfileRequestCount()).toBe(0);
@@ -234,17 +239,19 @@ describe("quota auto-refresh native-main admission", () => {
     // Simulate a process which has not observed the current physical account yet.
     observeMainQuotaIdentity("fixture-unrelated-observation");
     writeMain(bearer(true));
-    const quota = { shortPercent: 99, shortWindowSeconds: 18_000, shortResetAt: RESET_SECONDS,
-      weeklyPercent: 0, weeklyResetAt: RESET_SECONDS, updatedAt: now };
+    const quota = { shortPercent: 99, shortWindowSeconds: 18_000, shortResetAt: Math.floor(now / 1000) + 3600,
+      weeklyPercent: 0, weeklyResetAt: Math.floor(now / 1000) + 3600, updatedAt: now };
     writeFileSync(join(home, "codex-quota-cache.json"), JSON.stringify({
-      version: 1, quotas: { [MAIN]: quota }, mainPolicyQuota: { identityKey: writer.identityKey, quota },
+      version: 1, quotas: { [MAIN]: { ...quota, shortResetAt: RESET_SECONDS, weeklyResetAt: RESET_SECONDS } },
+      mainPolicyQuota: { identityKey: writer.identityKey, quota },
     }));
     expect(getMainAccountHardLockStatus(cfg).state).toBe("unknown");
     const token = spyOn(mainAccount, "getValidMainAccountToken");
     const calls = installFetch(async () => completedResponse());
     try {
       await runCodexQuotaAutoRefresh(cfg, now, { persistCompleted: recordMarkers });
-      expect(getMainAccountHardLockStatus(cfg)).toEqual({ enabled: true, state: "blocked" });
+      expect(getMainAccountHardLockStatus(cfg)).toMatchObject({ enabled: true, state: "blocked",
+        thresholds: { short: 98, long: 98 }, window: "short" });
       expect(token).not.toHaveBeenCalled();
       expect(calls).toEqual([]);
       expect(cfg.codexQuotaAutoRefresh?.[MAIN]).toEqual({ fiveHour: true, weekly: true });
@@ -257,7 +264,7 @@ describe("quota auto-refresh native-main admission", () => {
     expect(cfg.codexQuotaAutoRefresh?.[MAIN]?.lastWeeklyResetAt).toBe(RESET_MILLISECONDS);
   });
 
-  test("retained99 skips main and markers after reset while an added account completes; fresh0 admits main immediately", async () => {
+  test("live retained99 skips main while an added account completes; fresh0 admits main immediately", async () => {
     const cfg = config();
     cfg.codexAccounts = [{ id: "pool-a", email: "pool@example.test", isMain: false }];
     cfg.codexQuotaAutoRefresh!["pool-a"] = { weekly: true };
@@ -276,6 +283,21 @@ describe("quota auto-refresh native-main admission", () => {
     expect(getNativeMainProfileRequestCount()).toBe(0);
   });
 
+  test("an elapsed policy reset admits refresh while retaining the reading", async () => {
+    const cfg = config();
+    const writer = captureMainQuotaWriter(accountId);
+    if (!writer) throw new Error("Expected observed fixture identity");
+    setAccountQuotaFromParsed(MAIN, { shortPercent: 99, shortWindowSeconds: 18_000,
+      shortResetAt: RESET_SECONDS, weeklyPercent: 0, weeklyResetAt: RESET_SECONDS }, undefined, writer);
+    const policy = getMainPolicyQuota();
+    expect(getMainAccountHardLockStatus(cfg)).toMatchObject({ state: "unknown", recheck: true });
+    const warmed: string[] = [];
+    await runCodexQuotaAutoRefresh(cfg, now, { warmAccount: async (_cfg, id) => { warmed.push(id); }, persistCompleted: recordMarkers });
+    expect(warmed).toEqual([MAIN]);
+    expect(getMainPolicyQuota()).toEqual(policy);
+    expect(cfg.codexQuotaAutoRefresh?.[MAIN]).toMatchObject({ lastFiveHourResetAt: RESET_MILLISECONDS, lastWeeklyResetAt: RESET_MILLISECONDS });
+  });
+
   test("policy off preserves main warmup and its existing model fallback", async () => {
     const cfg = config();
     cfg.codexMainAccountHardLock = false;
@@ -287,7 +309,7 @@ describe("quota auto-refresh native-main admission", () => {
     });
     await runCodexQuotaAutoRefresh(cfg, now, { persistCompleted: recordMarkers });
     expect(calls).toEqual([responsesUrl, responsesUrl]);
-    expect(models).toEqual(["gpt-5.4-mini", "gpt-5.5"]);
+    expect(models).toEqual(["gpt-6-luna", "gpt-5.6-luna"]);
     expect(cfg.codexQuotaAutoRefresh?.[MAIN]?.lastWeeklyResetAt).toBe(RESET_MILLISECONDS);
     expect(getNativeMainProfileRequestCount()).toBe(0);
   });

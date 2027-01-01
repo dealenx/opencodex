@@ -1,715 +1,165 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
-import { atomicWriteFile, getConfigDir } from "../config";
-import { codexExecInvocation, isSpawnableCodexCandidate } from "./exec-invocation";
-import { redactSecretString, redactUserPath } from "../lib/redact";
+import { isPassiveRead } from "../lib/passive-read";
+import { CodexCliSelectionMutationBusyError, withCodexCliSelectionParentWriteAsync } from "./cli-update-selection-gate";
+import { discoverCodexRuntimeCandidates, resolveCodexRuntimeUncached, resolveCodexRuntimeUncachedAsync } from "./runtime-discovery";
+import { execCodexFileAsync } from "./runtime-probe";
+import {
+  clearCodexRuntimeResolveCache, clearPersistedCodexRuntime, clearPersistedCodexRuntimeAsync,
+  codexRuntimeSelectionIdentity, codexRuntimeStateEpoch, getAsyncResolveInflight, getDeferredResolveCache,
+  getResolveCache, loadPersistedCodexRuntime, observeCodexRuntimeSelection, parsePersistedCodexRuntime,
+  peekCodexRuntimeProcessCache, persistCodexRuntime, persistCodexRuntimeAsync, persistCodexRuntimeIfUnchanged,
+  persistedCodexRuntimeIsPinned, persistResolvedCodexRuntime, publishResolveCache, resetCodexRuntimeResolveCacheForTests,
+  resolveCacheKey, resolvedRuntimeMutation, RESOLVE_CACHE_MS, setAsyncResolveInflight,
+  setCodexRuntimeResolveCacheForTests, setDeferredResolveCache, SETTINGS_VERSION_REFRESH_MS,
+  type AsyncRuntimeObservation,
+} from "./runtime-state";
+import {
+  cloneAndDeepFreeze, CODEX_PROGRAM_NOT_FOUND_REASON, codexRuntimeClampStatePath, codexRuntimeIsUnresolved,
+  codexRuntimeStatePath, codexVersionSupportsCustomEfforts, codexVersionSupportsPersistent, compareCodexVersions,
+  displayCodexRuntimePath, effortClampAppliesToRuntime, formatClampLogLines, formatRuntimeLogLine,
+  liveRemovedEfforts, loadLastEffortClamp, parseCodexVersionOutput, persistEffortClamp,
+  UNCLAMPABLE_REASONING_EFFORTS, type CodexRuntimePinOrigin, type CodexRuntimeProcessCachePeek,
+  type CodexRuntimeSelectionStamp, type CodexRuntimeSource, type DeepReadonly, type EffortClampDiagnostic,
+  type PersistedCodexRuntimeState, type ResolveCodexRuntimeDeps, type ResolveCodexRuntimeResult,
+  type ResolvedCodexRuntime, type RestoreRuntimeSelection, type RuntimeDiscovery, type RuntimeExecFile,
+  type RuntimeExecFileAsync, type RuntimeProbeFailure,
+} from "./runtime-types";
 
-export type CodexRuntimeSource =
-  | "environment"
-  | "configured"
-  | "shim"
-  | "path"
-  | "fallback";
+export {
+  clearCodexRuntimeResolveCache, clearPersistedCodexRuntime, clearPersistedCodexRuntimeAsync,
+  CODEX_PROGRAM_NOT_FOUND_REASON, codexRuntimeClampStatePath, codexRuntimeIsUnresolved,
+  codexRuntimeSelectionIdentity, codexRuntimeStateEpoch, codexRuntimeStatePath,
+  codexVersionSupportsCustomEfforts, codexVersionSupportsPersistent, compareCodexVersions,
+  discoverCodexRuntimeCandidates, displayCodexRuntimePath, effortClampAppliesToRuntime, execCodexFileAsync,
+  formatClampLogLines, formatRuntimeLogLine, liveRemovedEfforts, loadLastEffortClamp,
+  loadPersistedCodexRuntime, observeCodexRuntimeSelection, parseCodexVersionOutput, parsePersistedCodexRuntime,
+  peekCodexRuntimeProcessCache, persistCodexRuntime, persistCodexRuntimeAsync, persistCodexRuntimeIfUnchanged,
+  persistedCodexRuntimeIsPinned, persistEffortClamp, resetCodexRuntimeResolveCacheForTests,
+  setCodexRuntimeResolveCacheForTests, UNCLAMPABLE_REASONING_EFFORTS,
+};
+export type {
+  CodexRuntimePinOrigin, CodexRuntimeProcessCachePeek, CodexRuntimeSelectionStamp, CodexRuntimeSource,
+  DeepReadonly, EffortClampDiagnostic, PersistedCodexRuntimeState, ResolveCodexRuntimeDeps,
+  ResolveCodexRuntimeResult, ResolvedCodexRuntime, RestoreRuntimeSelection, RuntimeExecFile,
+  RuntimeExecFileAsync, RuntimeProbeFailure,
+};
 
-export type DeepReadonly<T> =
-  T extends (...args: never[]) => unknown ? T
-    : T extends readonly (infer U)[] ? readonly DeepReadonly<U>[]
-      : T extends object ? { readonly [K in keyof T]: DeepReadonly<T[K]> }
-        : T;
-
-export interface ResolvedCodexRuntime {
-  readonly command: string;
-  readonly version: string | null;
-  readonly source: CodexRuntimeSource;
-}
-
-export interface RuntimeProbeFailure {
-  readonly command: string;
-  readonly source: CodexRuntimeSource;
-  readonly reason: string;
-}
-
-export interface EffortClampDiagnostic {
-  readonly runtimePath: string;
-  readonly runtimeVersion: string | null;
-  readonly removedEfforts: readonly string[];
-  readonly affectedModels: readonly string[];
-}
-
-export interface ResolveCodexRuntimeResult {
-  readonly runtime: ResolvedCodexRuntime;
-  readonly failures: readonly RuntimeProbeFailure[];
-  readonly replacedConfigured?: Readonly<{ from: ResolvedCodexRuntime; reason: string }>;
-  readonly newerAvailable?: ResolvedCodexRuntime;
-  /** Set when the selected runtime could not be written to codex-runtime.json. */
-  readonly persistError?: string;
-}
-
-export type RuntimeExecFile = (
-  file: string,
-  args: string[],
-  options: {
-    encoding: "utf8";
-    stdio: ["ignore", "pipe", "ignore"];
-    timeout: number;
-    windowsHide: boolean;
-    shell?: boolean;
-    windowsVerbatimArguments?: boolean;
-    env?: NodeJS.ProcessEnv;
-  },
-) => string;
-
-export interface ResolveCodexRuntimeDeps {
-  env?: NodeJS.ProcessEnv;
-  platform?: NodeJS.Platform;
-  configDir?: string;
-  execFileSync?: RuntimeExecFile;
-  existsSync?: (path: string) => boolean;
-  readFileSync?: (path: string, encoding: "utf8") => string;
-  now?: () => number;
-  /**
-   * When false, stop after the first valid priority candidate (skip PATH-wide
-   * newerAvailable discovery). Use for hot UI/status paths.
-   */
-  discoverAlternatives?: boolean;
-}
-
-export interface PersistedCodexRuntimeState {
-  readonly version: 1;
-  readonly command: string;
-  readonly source: CodexRuntimeSource;
-  readonly selectedVersion?: string | null;
-  readonly updatedAt: string;
-}
-
-const PERSIST_FILE = "codex-runtime.json";
-const CLAMP_PERSIST_FILE = "codex-runtime-clamp.json";
-/** Probe rejection for an absolute candidate whose file is gone. Matched when retiring a dead pin (#4035). */
-const PATH_MISSING_REASON = "path does not exist";
-
-function cloneAndDeepFreeze<T>(value: T): DeepReadonly<T> {
-  const clone = (current: unknown): unknown => {
-    if (Array.isArray(current)) return current.map(clone);
-    if (current && typeof current === "object") {
-      const out: Record<string, unknown> = {};
-      for (const [key, child] of Object.entries(current)) out[key] = clone(child);
-      return out;
-    }
-    return current;
-  };
-  const freeze = (current: unknown): unknown => {
-    if (!current || typeof current !== "object" || Object.isFrozen(current)) return current;
-    for (const child of Object.values(current)) freeze(child);
-    return Object.freeze(current);
-  };
-  return freeze(clone(value)) as DeepReadonly<T>;
-}
-
-function isCodexRuntimeSource(value: unknown): value is CodexRuntimeSource {
-  return value === "environment"
-    || value === "configured"
-    || value === "shim"
-    || value === "path"
-    || value === "fallback";
-}
-
-export function codexRuntimeStatePath(configDir: string = getConfigDir()): string {
-  return join(configDir, PERSIST_FILE);
-}
-
-export function codexRuntimeClampStatePath(configDir: string = getConfigDir()): string {
-  return join(configDir, CLAMP_PERSIST_FILE);
-}
-
-interface PersistedClampState extends EffortClampDiagnostic {
-  version: 1;
-  updatedAt: string;
-}
-
-interface LoadedEffortClampDiagnostic {
-  runtimePath: string;
-  runtimeVersion: string | null;
-  removedEfforts: string[];
-  affectedModels: string[];
-}
-
-export function loadLastEffortClamp(
-  deps: ResolveCodexRuntimeDeps = {},
-): LoadedEffortClampDiagnostic | null {
-  const configDir = deps.configDir ?? getConfigDir();
-  const read = deps.readFileSync ?? ((path, encoding) => readFileSync(path, encoding));
-  try {
-    const raw = JSON.parse(read(codexRuntimeClampStatePath(configDir), "utf8")) as PersistedClampState;
-    if (raw?.version !== 1 || !Array.isArray(raw.removedEfforts)) return null;
-    return {
-      runtimePath: typeof raw.runtimePath === "string" ? raw.runtimePath : "codex",
-      runtimeVersion: typeof raw.runtimeVersion === "string" ? raw.runtimeVersion : null,
-      removedEfforts: raw.removedEfforts.filter((item): item is string => typeof item === "string"),
-      affectedModels: Array.isArray(raw.affectedModels)
-        ? raw.affectedModels.filter((item): item is string => typeof item === "string")
-        : [],
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function persistEffortClamp(
-  diagnostic: EffortClampDiagnostic | null,
-  deps: ResolveCodexRuntimeDeps = {},
-): void {
-  const configDir = deps.configDir ?? getConfigDir();
-  const path = codexRuntimeClampStatePath(configDir);
-  if (!diagnostic || diagnostic.removedEfforts.length === 0) {
-    try {
-      unlinkSync(path);
-    } catch {
-      /* absent is fine */
-    }
-    return;
-  }
-  const payload: PersistedClampState = {
-    version: 1,
-    updatedAt: new Date((deps.now ?? Date.now)()).toISOString(),
-    runtimePath: diagnostic.runtimePath,
-    runtimeVersion: diagnostic.runtimeVersion,
-    removedEfforts: diagnostic.removedEfforts,
-    affectedModels: diagnostic.affectedModels,
-  };
-  mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  atomicWriteFile(path, `${JSON.stringify(payload, null, 2)}\n`);
-}
-
-export function displayCodexRuntimePath(command: string): string {
-  if (command === "codex") return "codex";
-  return redactUserPath(command);
-}
-
-export function parseCodexVersionOutput(raw: string): string | null {
-  const text = String(raw || "").trim();
-  if (!text) return null;
-  const match = text.match(/\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/);
-  return match?.[1] ?? null;
-}
-
-/** Compare dotted Codex versions. Returns negative if a < b. */
-export function compareCodexVersions(a: string | null, b: string | null): number {
-  if (!a && !b) return 0;
-  if (!a) return -1;
-  if (!b) return 1;
-  const parse = (value: string) => {
-    const dash = value.indexOf("-");
-    const core = dash < 0 ? value : value.slice(0, dash);
-    const pre = dash < 0 ? "" : value.slice(dash + 1);
-    const parts = core.split(".").map(part => Number.parseInt(part, 10) || 0);
-    // SemVer prerelease identifiers are '.'-separated; keep hyphenated ids intact.
-    const preParts = pre
-      ? pre.split(".").map(part => (/^\d+$/.test(part) ? Number.parseInt(part, 10) : part))
-      : [];
-    return { parts, preParts };
-  };
-  const left = parse(a);
-  const right = parse(b);
-  const len = Math.max(left.parts.length, right.parts.length);
-  for (let i = 0; i < len; i += 1) {
-    const diff = (left.parts[i] ?? 0) - (right.parts[i] ?? 0);
-    if (diff !== 0) return diff;
-  }
-  if (left.preParts.length === 0 && right.preParts.length > 0) return 1;
-  if (left.preParts.length > 0 && right.preParts.length === 0) return -1;
-  const preLen = Math.max(left.preParts.length, right.preParts.length);
-  for (let i = 0; i < preLen; i += 1) {
-    const lp = left.preParts[i];
-    const rp = right.preParts[i];
-    if (lp === undefined) return -1;
-    if (rp === undefined) return 1;
-    if (typeof lp === "number" && typeof rp === "number") {
-      if (lp !== rp) return lp - rp;
-      continue;
-    }
-    if (typeof lp === "number") return -1; // numeric < non-numeric (SemVer)
-    if (typeof rp === "number") return 1;
-    if (lp < rp) return -1;
-    if (lp > rp) return 1;
-  }
-  return 0;
-}
-
-/** Parse already-observed runtime-selection bytes without consulting the filesystem. */
-export function parsePersistedCodexRuntime(
-  bytes: string | Uint8Array,
-): DeepReadonly<PersistedCodexRuntimeState> | null {
-  try {
-    const text = typeof bytes === "string" ? bytes : Buffer.from(bytes).toString("utf8");
-    const raw = JSON.parse(text) as Partial<PersistedCodexRuntimeState>;
-    if (raw.version !== 1 || typeof raw.command !== "string" || !raw.command.trim()) return null;
-    if (!isCodexRuntimeSource(raw.source) || typeof raw.updatedAt !== "string") return null;
-    if (raw.selectedVersion !== undefined
-      && raw.selectedVersion !== null
-      && typeof raw.selectedVersion !== "string") return null;
-    return cloneAndDeepFreeze(raw as PersistedCodexRuntimeState);
-  } catch {
-    return null;
-  }
-}
-
-export function loadPersistedCodexRuntime(
-  deps: ResolveCodexRuntimeDeps = {},
-): DeepReadonly<PersistedCodexRuntimeState> | null {
-  const configDir = deps.configDir ?? getConfigDir();
-  const read = deps.readFileSync ?? ((path, encoding) => readFileSync(path, encoding));
-  try {
-    return parsePersistedCodexRuntime(read(codexRuntimeStatePath(configDir), "utf8"));
-  } catch {
-    return null;
-  }
-}
-
-export function persistCodexRuntime(
-  runtime: ResolvedCodexRuntime,
-  deps: ResolveCodexRuntimeDeps = {},
-): void {
-  const configDir = deps.configDir ?? getConfigDir();
-  mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  const payload: PersistedCodexRuntimeState = {
-    version: 1,
-    command: runtime.command,
-    source: runtime.source,
-    selectedVersion: runtime.version,
-    updatedAt: new Date((deps.now ?? Date.now)()).toISOString(),
-  };
-  // Invalidate process authority before the persisted replacement is visible.
-  clearCodexRuntimeResolveCache();
-  atomicWriteFile(codexRuntimeStatePath(configDir), `${JSON.stringify(payload, null, 2)}\n`);
-}
-
-/**
- * Delete `codex-runtime.json`. Used to retire a pin whose path no longer exists, so a
- * later resolve stops re-probing it (#4035).
- *
- * Invalidates the process resolve memo the same way `persistCodexRuntime` does: the memo
- * folds the persisted `updatedAt` into its key, and a removed file has no stamp to fold.
- */
-export function clearPersistedCodexRuntime(deps: ResolveCodexRuntimeDeps = {}): void {
-  const configDir = deps.configDir ?? getConfigDir();
-  clearCodexRuntimeResolveCache();
-  try {
-    unlinkSync(codexRuntimeStatePath(configDir));
-  } catch (error) {
-    // An already-missing file is the success case: the pin is gone, which is the point.
-    // Anything else means the pin SURVIVES and stays authoritative, so every later
-    // resolve re-probes the same dead path — #4035 unfixed, silently. Say so once.
-    const code = (error as NodeJS.ErrnoException | null)?.code;
-    if (code === "ENOENT") return;
-    console.warn(
-      `[opencodex] Could not remove the stale Codex runtime pin at ${displayCodexRuntimePath(codexRuntimeStatePath(configDir))}`
-      + ` (${code ?? "unknown error"}). It will be re-probed until the file is removed.`,
-    );
-  }
-}
-
-function probeVersion(
-  command: string,
-  deps: ResolveCodexRuntimeDeps,
-): { ok: true; version: string } | { ok: false; reason: string } {
-  const platform = deps.platform ?? process.platform;
-  if (command.includes("/") || command.includes("\\") || /^[A-Za-z]:/.test(command)) {
-    const exists = deps.existsSync ?? existsSync;
-    if (!exists(command)) return { ok: false, reason: PATH_MISSING_REASON };
-    if (!isSpawnableCodexCandidate(command, platform)) {
-      return { ok: false, reason: "not a spawnable Codex launcher on this platform" };
-    }
-  }
-  const execFile = deps.execFileSync ?? (execFileSync as unknown as RuntimeExecFile);
-  // Sandbox the probe's CODEX_HOME: a real Codex CLI creates state (tmp/, logs) under
-  // CODEX_HOME even for `--version`, and the probe inherits the caller's env — so a
-  // read-only `ocx status` would dirty the user's CODEX_HOME. Redirect it to a
-  // throwaway dir; if the sandbox cannot be created, skip the probe rather than
-  // probe with the inherited env (keeps probeVersion total: it never throws).
-  let probeHome: string | undefined;
-  try {
-    probeHome = mkdtempSync(join(tmpdir(), "ocx-codex-probe-"));
-    const invocation = codexExecInvocation(command, ["--version"], platform, {
-      env: deps.env,
-      exists: deps.existsSync,
-    });
-    const output = execFile(invocation.file, invocation.args, {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 8_000,
-      windowsHide: true,
-      env: { ...(deps.env ?? process.env), CODEX_HOME: probeHome },
-      ...invocation.options,
-    });
-    const version = parseCodexVersionOutput(output);
-    if (!version) {
-      return { ok: false, reason: "unrecognized --version output" };
-    }
-    return { ok: true, version };
-  } catch (error) {
-    if (!probeHome) return { ok: false, reason: "probe sandbox unavailable" };
-    const message = error instanceof Error ? error.message : String(error);
-    const redacted = redactUserPath(redactSecretString(message)).slice(0, 160);
-    return { ok: false, reason: `failed --version (${redacted})` };
-  } finally {
-    if (probeHome) {
-      // Nested catch: a transient Windows EBUSY must never mask the probe result.
-      try { rmSync(probeHome, { recursive: true, force: true }); } catch { /* best effort */ }
-    }
-  }
-}
-
-function shimCandidates(deps: ResolveCodexRuntimeDeps): string[] {
-  const configDir = deps.configDir ?? getConfigDir();
-  const read = deps.readFileSync ?? ((path, encoding) => readFileSync(path, encoding));
-  const platform = deps.platform ?? process.platform;
-  try {
-    const state = JSON.parse(read(join(configDir, "codex-shim.json"), "utf8")) as {
-      wrapperPath?: unknown;
-      originalPath?: unknown;
-      backupPath?: unknown;
-      wrappers?: Array<{ wrapperPath?: unknown; originalPath?: unknown; backupPath?: unknown }>;
-    };
-    const files = Array.isArray(state.wrappers) && state.wrappers.length > 0 ? state.wrappers : [state];
-    const out: string[] = [];
-    for (const file of files) {
-      for (const value of [file.backupPath, file.originalPath, file.wrapperPath]) {
-        if (typeof value !== "string" || value.length === 0) continue;
-        if (!isSpawnableCodexCandidate(value, platform)) continue;
-        out.push(value);
-      }
-    }
-    return [...new Set(out)];
-  } catch {
-    return [];
-  }
-}
-
-function pathCandidates(deps: ResolveCodexRuntimeDeps): string[] {
-  const env = deps.env ?? process.env;
-  const platform = deps.platform ?? process.platform;
-  const out: string[] = [];
-  for (const dir of (env.PATH ?? "").split(delimiter).filter(Boolean)) {
-    if (platform === "win32") {
-      out.push(join(dir, "codex.exe"), join(dir, "codex.cmd"));
-    } else {
-      out.push(join(dir, "codex"));
-    }
-  }
-  return [...new Set(out)];
-}
-
-interface RankedCandidate {
-  command: string;
-  source: CodexRuntimeSource;
-}
-
-function tryCandidate(
-  candidate: RankedCandidate,
-  failures: RuntimeProbeFailure[],
-  deps: ResolveCodexRuntimeDeps,
-): ResolvedCodexRuntime | null {
-  const probed = probeVersion(candidate.command, deps);
-  if (!probed.ok) {
-    failures.push({ command: candidate.command, source: candidate.source, reason: probed.reason });
-    return null;
-  }
-  return {
-    command: candidate.command,
-    version: probed.version,
-    source: candidate.source,
-  };
-}
-
-function sameRuntimeCommand(a: string, b: string): boolean {
-  return a.trim().toLowerCase() === b.trim().toLowerCase();
-}
-
-/** True when a persisted clamp diagnostic still applies to the currently selected runtime. */
-export function effortClampAppliesToRuntime(
-  diagnostic: EffortClampDiagnostic | null | undefined,
-  runtime: Pick<ResolvedCodexRuntime, "command" | "version">,
-): boolean {
-  if (!diagnostic || diagnostic.removedEfforts.length === 0) return false;
-  if (sameRuntimeCommand(diagnostic.runtimePath, runtime.command)) return true;
-  return Boolean(
-    diagnostic.runtimeVersion
-    && runtime.version
-    && diagnostic.runtimeVersion === runtime.version,
-  );
-}
-
-const RESOLVE_CACHE_MS = 15_000;
-interface ResolveCacheMemo {
-  readonly key: string;
-  readonly at: number;
-  readonly epoch: number;
-  readonly valueIdentity: string;
-  readonly value: DeepReadonly<ResolveCodexRuntimeResult>;
-}
-
-export type CodexRuntimeProcessCachePeek =
-  | Readonly<{
-      kind: "available";
-      epoch: number;
-      valueIdentity: string;
-      value: DeepReadonly<ResolveCodexRuntimeResult>;
-    }>
-  | Readonly<{ kind: "unavailable"; epoch: number }>;
-
-let resolveCacheEpoch = 0;
-let resolveCache: ResolveCacheMemo | null = null;
-
-/**
- * Bumped whenever persisted runtime state is replaced or process authority is cleared.
- *
- * Consumers that memoize anything derived from `codex-runtime.json` — entitlement's client
- * version, for one — read this instead of a timestamp, so a runtime switch invalidates them at
- * the moment of the write rather than after a delay window. Exposed because the alternative was
- * a time-based guess that could answer under the previous version after the file had changed.
- */
-export function codexRuntimeStateEpoch(): number {
-  return resolveCacheEpoch;
-}
-
-function publishResolveCache(key: string, at: number, value: ResolveCodexRuntimeResult): void {
-  const epoch = ++resolveCacheEpoch;
-  resolveCache = {
-    key,
-    at,
-    epoch,
-    valueIdentity: `runtime:${epoch}`,
-    value: cloneAndDeepFreeze(value),
-  };
-}
-
-function clearResolveCache(): void {
-  resolveCacheEpoch += 1;
-  resolveCache = null;
-}
-
-/** Clear process-local runtime authority without resolving a replacement. */
-export function clearCodexRuntimeResolveCache(): void {
-  clearResolveCache();
-}
-
-/** Observe only an unexpired successful process memo; never resolves or probes. */
-export function peekCodexRuntimeProcessCache(): CodexRuntimeProcessCachePeek {
-  const memo = resolveCache;
-  if (!memo || Date.now() - memo.at >= RESOLVE_CACHE_MS) {
-    return Object.freeze({ kind: "unavailable" as const, epoch: resolveCacheEpoch });
-  }
-  return Object.freeze({
-    kind: "available" as const,
-    epoch: memo.epoch,
-    valueIdentity: memo.valueIdentity,
-    value: cloneAndDeepFreeze(memo.value),
-  });
-}
-
-function persistedRuntimeCacheStamp(deps: ResolveCodexRuntimeDeps): string {
-  // Include on-disk selection so doctor --fix in another process busts this memo.
-  const configDir = deps.configDir ?? getConfigDir();
-  const read = deps.readFileSync ?? ((path, encoding) => readFileSync(path, encoding));
-  try {
-    const raw = parsePersistedCodexRuntime(read(codexRuntimeStatePath(configDir), "utf8"));
-    if (!raw) return "";
-    return `${raw.command}|${raw.selectedVersion ?? ""}|${raw.updatedAt ?? ""}`;
-  } catch {
-    return "";
-  }
-}
-
-function resolveCacheKey(deps: ResolveCodexRuntimeDeps): string | null {
-  // Only memoize uninjected process-env resolves (settings/status hot paths).
-  if (deps.execFileSync || deps.existsSync || deps.readFileSync || deps.configDir || deps.now) {
-    return null;
-  }
-  const env = deps.env ?? process.env;
-  return JSON.stringify({
-    cli: env.CODEX_CLI_PATH ?? "",
-    path: env.PATH ?? "",
-    platform: deps.platform ?? process.platform,
-    discover: deps.discoverAlternatives !== false,
-    home: process.env.OPENCODEX_HOME ?? "",
-    persisted: persistedRuntimeCacheStamp(deps),
-  });
-}
-
-/**
- * Resolve the single Codex runtime OpenCodex should use for sync, clamp, and probes.
- */
 export function resolveCodexRuntime(deps: ResolveCodexRuntimeDeps = {}): ResolveCodexRuntimeResult {
   const cacheKey = resolveCacheKey(deps);
-  if (cacheKey && resolveCache && resolveCache.key === cacheKey && Date.now() - resolveCache.at < RESOLVE_CACHE_MS) {
-    return cloneAndDeepFreeze(resolveCache.value);
-  }
-
-  const result = resolveCodexRuntimeUncached(deps);
-  if (cacheKey) {
-    publishResolveCache(cacheKey, Date.now(), result);
-    return cloneAndDeepFreeze(resolveCache!.value);
-  }
-  return cloneAndDeepFreeze(result);
-}
-
-/** Test-only: drop the short-lived process resolve cache. */
-export function resetCodexRuntimeResolveCacheForTests(): void {
-  clearCodexRuntimeResolveCache();
-}
-
-/** Test-only owner mutation seam; input is cloned and frozen before publication. */
-export function setCodexRuntimeResolveCacheForTests(
-  value: ResolveCodexRuntimeResult,
-  deps: ResolveCodexRuntimeDeps = {},
-): void {
-  const key = resolveCacheKey(deps);
-  if (!key) throw new TypeError("Injected runtime dependencies cannot populate the process memo.");
-  publishResolveCache(key, Date.now(), value);
-}
-
-function resolveCodexRuntimeUncached(deps: ResolveCodexRuntimeDeps = {}): ResolveCodexRuntimeResult {
-  const env = deps.env ?? process.env;
-  const failures: RuntimeProbeFailure[] = [];
-  const ordered: RankedCandidate[] = [];
-
-  const envPath = env.CODEX_CLI_PATH?.trim();
-  if (envPath) ordered.push({ command: envPath, source: "environment" });
-
-  const persisted = loadPersistedCodexRuntime(deps);
-  if (persisted?.command) {
-    ordered.push({ command: persisted.command, source: "configured" });
-  }
-
-  for (const command of shimCandidates(deps)) {
-    ordered.push({ command, source: "shim" });
-  }
-  for (const command of pathCandidates(deps)) {
-    ordered.push({ command, source: "path" });
-  }
-  ordered.push({ command: "codex", source: "fallback" });
-
-  const seen = new Set<string>();
-  const valid: ResolvedCodexRuntime[] = [];
-  for (const candidate of ordered) {
-    const key = candidate.command.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const resolved = tryCandidate(candidate, failures, deps);
-    if (!resolved) continue;
-    valid.push(resolved);
-    if (deps.discoverAlternatives === false) break;
-  }
-
-  if (valid.length === 0) {
-    return {
-      runtime: { command: "codex", version: null, source: "fallback" },
-      failures,
-    };
-  }
-
-  // Prefer first valid in priority order (environment → configured → shim → path → fallback).
-  let selected = valid[0]!;
-  let replacedConfigured: ResolveCodexRuntimeResult["replacedConfigured"];
-
-  const envValid = envPath
-    ? valid.find(item => sameRuntimeCommand(item.command, envPath) && item.source === "environment")
-    : undefined;
-  if (envValid) selected = envValid;
-
-  if (persisted?.command) {
-    const configuredStillValid = valid.some(item => sameRuntimeCommand(item.command, persisted.command));
-    // Only emit replacement diagnostics when we actually searched alternatives or
-    // the preferred configured runtime was probed and rejected.
-    const configuredRejected = failures.some(item => sameRuntimeCommand(item.command, persisted.command));
-    if (!configuredStillValid && (configuredRejected || deps.discoverAlternatives !== false) && !envValid) {
-      replacedConfigured = {
-        from: {
-          command: persisted.command,
-          version: persisted.selectedVersion ?? null,
-          source: "configured",
-        },
-        reason: failures.find(item => sameRuntimeCommand(item.command, persisted.command))?.reason
-          ?? "configured runtime is no longer valid",
-      };
-      // Keep priority-selected replacement (already in `selected`).
-    } else if (!envValid && configuredStillValid) {
-      // Stick to configured even when a later PATH entry is also valid.
-      selected = valid.find(item => sameRuntimeCommand(item.command, persisted.command)) ?? selected;
+  if (deps.probeVersion === false) {
+    const deferredMemo = getDeferredResolveCache();
+    if (cacheKey && deferredMemo && deferredMemo.key === cacheKey && Date.now() - deferredMemo.at < RESOLVE_CACHE_MS) {
+      return cloneAndDeepFreeze(deferredMemo.value);
     }
+    const deferred = resolveCodexRuntimeUncached(deps).result;
+    if (!cacheKey) return cloneAndDeepFreeze(deferred);
+    const memo = { key: cacheKey, at: Date.now(), value: cloneAndDeepFreeze(deferred) };
+    setDeferredResolveCache(memo);
+    return cloneAndDeepFreeze(memo.value);
   }
+  const memo = getResolveCache();
+  if (cacheKey && memo && memo.key === cacheKey && Date.now() - memo.at < RESOLVE_CACHE_MS) {
+    return cloneAndDeepFreeze(memo.value);
+  }
+  const discovery = resolveCodexRuntimeUncached(deps);
+  if (cacheKey) publishResolveCache(cacheKey, discovery);
+  return cloneAndDeepFreeze(discovery.result);
+}
 
-  const newerAvailable = valid
-    .filter(item => !sameRuntimeCommand(item.command, selected.command))
-    .sort((a, b) => compareCodexVersions(b.version, a.version))[0];
-  const newer =
-    newerAvailable && compareCodexVersions(newerAvailable.version, selected.version) > 0
-      ? newerAvailable
-      : undefined;
+export async function resolveCodexRuntimeAsync(deps: ResolveCodexRuntimeDeps = {}): Promise<ResolveCodexRuntimeResult> {
+  return cloneAndDeepFreeze((await resolveCodexRuntimeObservationAsync(deps)).result);
+}
 
-  return {
-    runtime: selected,
-    failures,
-    replacedConfigured,
-    newerAvailable: newer,
+async function resolveCodexRuntimeObservationAsync(deps: ResolveCodexRuntimeDeps): Promise<AsyncRuntimeObservation> {
+  const inputs = codexRuntimeSelectionIdentity(deps);
+  const observed = (discovery: RuntimeDiscovery, epoch: number | null): AsyncRuntimeObservation => ({ ...discovery, inputs, epoch });
+  if (deps.probeVersion === false) {
+    return observed({ result: resolveCodexRuntime(deps), selectedProbedAt: null }, codexRuntimeStateEpoch());
+  }
+  const cacheKey = resolveCacheKey({ ...deps, signal: undefined });
+  const memo = getResolveCache();
+  if (cacheKey && memo && memo.key === cacheKey && Date.now() - memo.at < RESOLVE_CACHE_MS) {
+    return observed({ result: cloneAndDeepFreeze(memo.value), selectedProbedAt: memo.selectedProbedAt }, codexRuntimeStateEpoch());
+  }
+  const startedEpoch = codexRuntimeStateEpoch();
+  if (!cacheKey || deps.signal) {
+    const discovery = await resolveCodexRuntimeUncachedAsync(deps, execCodexFileAsync);
+    const current = !deps.signal?.aborted && codexRuntimeStateEpoch() === startedEpoch && codexRuntimeSelectionIdentity(deps) === inputs;
+    if (current && cacheKey) publishResolveCache(cacheKey, discovery);
+    return observed(discovery, current ? codexRuntimeStateEpoch() : null);
+  }
+  const inflight = getAsyncResolveInflight();
+  if (inflight?.key === cacheKey && inflight.epoch === startedEpoch) return inflight.promise;
+  const promise = resolveCodexRuntimeUncachedAsync(deps, execCodexFileAsync).then(discovery => {
+    if (codexRuntimeStateEpoch() === startedEpoch && resolveCacheKey(deps) === cacheKey) {
+      publishResolveCache(cacheKey, discovery);
+      return observed(discovery, codexRuntimeStateEpoch());
+    }
+    return observed(discovery, null);
+  }).finally(() => {
+    if (getAsyncResolveInflight()?.promise === promise) setAsyncResolveInflight(null);
+  });
+  setAsyncResolveInflight({ key: cacheKey, epoch: startedEpoch, promise });
+  return promise;
+}
+
+/** A routing change needs a current selection, even when settings can still display an old one. */
+export async function observeCodexRuntimeForHistory() {
+  if (isPassiveRead()) return null;
+  const { result, epoch, inputs, selectedProbedAt } = await resolveCodexRuntimeObservationAsync({});
+  const version = result.runtime.version;
+  if (!version || epoch === null || selectedProbedAt === null) return null;
+  const isCurrent = () => {
+    const age = Date.now() - selectedProbedAt;
+    return getResolveCache()?.epoch === epoch && age >= 0 && age < RESOLVE_CACHE_MS && codexRuntimeSelectionIdentity() === inputs;
   };
+  return isCurrent() ? { version, command: result.runtime.command, isCurrent } : null;
 }
 
-/** Resolve and persist a successful selection (unless source is ephemeral fallback-only with no path). */
-export function resolveAndPersistCodexRuntime(
+/** Stale-while-revalidate runtime read for hot UI paths; never waits on a probe. */
+export function getCodexRuntimeSnapshot(consumer: "catalog" | "settings" = "catalog"): ResolveCodexRuntimeResult {
+  const cacheKey = resolveCacheKey({});
+  const memo = getResolveCache()?.key === cacheKey ? getResolveCache() : null;
+  const refreshMs = consumer === "settings" && memo?.value.runtime.version ? SETTINGS_VERSION_REFRESH_MS : RESOLVE_CACHE_MS;
+  if (memo && Date.now() - memo.at < refreshMs) return cloneAndDeepFreeze(memo.value);
+  if (!isPassiveRead()) resolveCodexRuntimeAsync().catch(() => { /* the next read retries */ });
+  if (memo) return cloneAndDeepFreeze(memo.value);
+  return resolveCodexRuntime({ discoverAlternatives: false, probeVersion: false });
+}
+
+export function resolveAndPersistCodexRuntime(deps: ResolveCodexRuntimeDeps = {}): ResolveCodexRuntimeResult {
+  return persistResolvedCodexRuntime(resolveCodexRuntime(deps), deps);
+}
+
+/** Same selection/persistence as the CLI driver, with stale async results rejected. */
+export async function resolveAndPersistCodexRuntimeAsync(
   deps: ResolveCodexRuntimeDeps = {},
-): ResolveCodexRuntimeResult {
-  const result = resolveCodexRuntime(deps);
-  // Only WRITE when the selection actually changed. persistCodexRuntime() clears the
-  // in-process resolve memo and persistedRuntimeCacheStamp() folds `updatedAt` into the
-  // cache key, so an unconditional rewrite made every caller re-run the ~1s
-  // `codex --version` probe even when the resolved runtime was byte-identical.
-  const persistedRuntime = loadPersistedCodexRuntime(deps);
-  const selectionUnchanged = persistedRuntime !== null
-    && persistedRuntime.command === result.runtime.command
-    && persistedRuntime.source === result.runtime.source
-    && (persistedRuntime.selectedVersion ?? null) === (result.runtime.version ?? null);
-  if (result.runtime.command && result.runtime.source !== "fallback" && !selectionUnchanged) {
-    try {
-      persistCodexRuntime(result.runtime, deps);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const persistError = redactUserPath(redactSecretString(message)).slice(0, 200);
-      console.warn(`[opencodex] Failed to persist Codex runtime selection: ${persistError}`);
-      return cloneAndDeepFreeze({ ...result, persistError });
+  isCurrent: () => boolean = () => true,
+): Promise<ResolveCodexRuntimeResult | null> {
+  if (deps.signal?.aborted) return null;
+  let observation: AsyncRuntimeObservation;
+  try {
+    observation = await resolveCodexRuntimeObservationAsync(deps);
+  } catch (error) {
+    if (deps.signal?.aborted) return null;
+    throw error;
+  }
+  const isObservationFresh = () => isCurrent() && observation.epoch !== null
+    && observation.epoch === codexRuntimeStateEpoch() && observation.inputs === codexRuntimeSelectionIdentity(deps);
+  if (deps.signal?.aborted || !isObservationFresh()) return null;
+  if (resolvedRuntimeMutation(observation.result, deps) === null) return cloneAndDeepFreeze(observation.result);
+  try {
+    return await withCodexCliSelectionParentWriteAsync(() => {
+      if (deps.signal?.aborted || !isObservationFresh()) return null;
+      return cloneAndDeepFreeze(persistResolvedCodexRuntime(observation.result, deps));
+    }, deps);
+  } catch (error) {
+    if (deps.signal?.aborted) return null;
+    if (error instanceof CodexCliSelectionMutationBusyError) {
+      if (!isObservationFresh()) return null;
+      if (observation.result.runtime.source !== "fallback") {
+        return cloneAndDeepFreeze({ ...observation.result, persistError: error.message });
+      }
     }
+    throw error;
   }
-  // A pin whose path has vanished must be RETIRED, not merely skipped. A Codex App update
-  // replaces the hashed plugin directory the pin names, the probe rejects it with
-  // "path does not exist", nothing else resolves, and the selection degrades to `fallback` —
-  // which the write guard above declines. The dead entry then survived every later resolve
-  // and each one re-probed a path that cannot exist (#4035). Bound narrowly: only when the
-  // degraded result is `fallback`, only for the persisted command, and only for the
-  // path-does-not-exist rejection, so a present-but-unusable binary is left for the operator.
-  else if (result.runtime.source === "fallback" && persistedRuntime?.command) {
-    const pinVanished = result.failures.some(
-      // Exact comparison, not `sameRuntimeCommand`: that helper lowercases, and on a
-      // case-sensitive filesystem `/plugins/Codex` and `/plugins/codex` are different
-      // files. A missing lowercase path must not retire a live uppercase pin.
-      failure => failure.command.trim() === persistedRuntime.command.trim()
-        && failure.reason === PATH_MISSING_REASON,
-    );
-    if (pinVanished) clearPersistedCodexRuntime(deps);
-  }
-  return result;
-}
-
-export function formatRuntimeLogLine(runtime: ResolvedCodexRuntime): string {
-  const path = displayCodexRuntimePath(runtime.command);
-  return `[opencodex] Codex runtime: ${path} (version=${runtime.version ?? "unknown"}, source=${runtime.source})`;
-}
-
-export function formatClampLogLines(diagnostic: EffortClampDiagnostic): string[] {
-  const efforts = diagnostic.removedEfforts.join(", ");
-  return [
-    `[opencodex] Removed unsupported reasoning efforts: ${efforts}`,
-    "[opencodex] Run ocx doctor for diagnosis and recovery.",
-  ];
 }

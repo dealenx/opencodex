@@ -1,5 +1,5 @@
 import type { OAuthController, OAuthCredentials } from "./types";
-import { CHATGPT_CLIENT_ID, CHATGPT_TOKEN_URL, credsFromToken } from "./chatgpt";
+import { CHATGPT_CLIENT_ID, CHATGPT_TOKEN_URL, credsFromToken } from "./chatgpt-tokens";
 
 /**
  * OpenAI deviceauth (device-code) grant for the ChatGPT/Codex provider.
@@ -23,6 +23,19 @@ export const DEVICE_VERIFICATION_URL = "https://auth.openai.com/codex/device";
 
 /** The grant's own lifetime. Polling past this only produces a worse error message. */
 const DEVICE_FLOW_TTL_MS = 15 * 60 * 1000;
+/**
+ * Per-fetch deadline for every device-flow HTTP call (#3898). Until this
+ * existed the only bounds were the 15-minute grant TTL and the caller's
+ * abort, so one stuck TCP connection could hold the login slot for the whole
+ * grant. A FRESH timeout per fetch attempt is required — a single timeout
+ * shared across the poll loop would kill the 15-minute grant.
+ */
+export const DEVICE_FETCH_TIMEOUT_MS = 30_000;
+
+function deviceFetchSignal(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(DEVICE_FETCH_TIMEOUT_MS);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 const MIN_POLL_INTERVAL_MS = 1_000;
 /**
@@ -63,14 +76,7 @@ async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-/**
- * Device-flow errors carry the HTTP status and nothing else.
- *
- * The callback flow's `safeErrorDescription` reflects the upstream body into
- * the message, which is fine for an OAuth error envelope but not here: these
- * endpoints can echo request material, and this message reaches CLI output,
- * the GUI, and issue reports.
- */
+/** Device-flow errors carry the HTTP status and nothing else. */
 function deviceError(stage: string, status: number): Error {
   return new Error(`ChatGPT device authorization ${stage} failed: HTTP ${status}`);
 }
@@ -86,7 +92,7 @@ async function requestUserCode(signal?: AbortSignal): Promise<DeviceUserCode> {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ client_id: CHATGPT_CLIENT_ID }),
-    signal,
+    signal: deviceFetchSignal(signal),
   });
   if (!response.ok) throw deviceError("request", response.status);
   const payload = (await response.json()) as Record<string, unknown>;
@@ -123,7 +129,7 @@ async function pollForGrant(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ device_auth_id: device.deviceAuthId, user_code: device.userCode }),
-      signal,
+      signal: deviceFetchSignal(signal),
     });
     if (response.status === 403 || response.status === 404) {
       // Cap the wait at the time actually left. Sleeping a full interval past
@@ -149,7 +155,7 @@ async function pollForGrant(
   throw new Error("ChatGPT device authorization expired");
 }
 
-async function exchangeGrant(grant: DeviceGrant, signal?: AbortSignal): Promise<OAuthCredentials> {
+async function exchangeGrantRaw(grant: DeviceGrant, signal?: AbortSignal): Promise<Record<string, unknown>> {
   const response = await fetch(CHATGPT_TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -160,21 +166,47 @@ async function exchangeGrant(grant: DeviceGrant, signal?: AbortSignal): Promise<
       code_verifier: grant.codeVerifier,
       redirect_uri: DEVICE_REDIRECT_URI,
     }).toString(),
-    signal,
+    signal: deviceFetchSignal(signal),
   });
   if (!response.ok) throw deviceError("token exchange", response.status);
-  return credsFromToken((await response.json()) as Record<string, unknown>);
+  return (await response.json()) as Record<string, unknown>;
 }
 
-/**
- * Run the device flow to completion.
- *
- * `deviceCode` in the `onAuth` payload is the HUMAN code, matching kimi, nous,
- * and github-copilot. The opaque `device_auth_id` never leaves this module:
- * every device-code surface renders `deviceCode` verbatim, and the management
- * login route also uses its presence to decide a flow must not be handed to a
- * local browser spawn.
- */
+async function exchangeGrant(grant: DeviceGrant, signal?: AbortSignal): Promise<OAuthCredentials> {
+  return credsFromToken(await exchangeGrantRaw(grant, signal));
+}
+
+// The native-main reauth result: the projected credential PLUS the id_token the pool projection
+// deliberately drops.
+export interface NativeDeviceLogin {
+  credential: OAuthCredentials;
+  idToken: string;
+}
+
+async function exchangeGrantNative(grant: DeviceGrant, signal?: AbortSignal): Promise<NativeDeviceLogin> {
+  const payload = await exchangeGrantRaw(grant, signal);
+  const credential = credsFromToken(payload);
+  const idToken = nonEmptyString(payload.id_token);
+  if (!idToken) throw new Error("ChatGPT device token response missing id_token");
+  if (!credential.refresh) throw new Error("ChatGPT device token response missing refresh token");
+  if (!credential.accountId) throw new Error("ChatGPT device token response missing account identity");
+  return { credential, idToken };
+}
+
+export async function loginChatGPTNativeDevice(ctrl: OAuthController): Promise<NativeDeviceLogin> {
+  const device = await requestUserCode(ctrl.signal);
+  ctrl.onAuth?.({
+    url: DEVICE_VERIFICATION_URL,
+    instructions: `Enter code: ${device.userCode}`,
+    deviceCode: device.userCode,
+  });
+  const grant = await pollForGrant(device, ctrl.signal);
+  return exchangeGrantNative(grant, ctrl.signal);
+}
+
+// The opaque `device_auth_id` never leaves this module: every device-code surface renders
+// `deviceCode` verbatim, and the management login route also uses its presence to decide a flow must
+// not be handed to a local browser spawn.
 export async function loginChatGPTDevice(ctrl: OAuthController): Promise<OAuthCredentials> {
   const device = await requestUserCode(ctrl.signal);
   ctrl.onAuth?.({

@@ -1,10 +1,4 @@
-/**
- * Quota-aware subagent model fallback (issue #374).
- *
- * codex-rs spawns children with the agent-role TOML `model` pinned; when that model's
- * provider quota is exhausted the child fails immediately. This module rewrites thread_spawn
- * requests at the proxy choke point to the next healthy model in a configured fallback chain.
- */
+import { codexAccountUsesCreditsAfterLimit } from "./account-credit-use";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { hasOwnProvider } from "../config";
@@ -27,19 +21,23 @@ import {
   type CodexAccountUsabilityOptions,
 } from "./account-usability";
 import { isCodexAccountPaused } from "./account-pause";
+import { getEffectiveCodexAutoSwitchThreshold } from "./account-auto-switch";
 import { slugEquals } from "../providers/slug-codec";
 import { isThreadSpawnRequest } from "../server/effort-policy";
-import { PROVIDER_REGISTRY } from "../providers/registry";
+import { providerCapabilityRefusal } from "../server/provider-capability-refusal";
+import { PROVIDER_REGISTRY, ProviderCapabilityError, unavailableProviders } from "../providers/registry";
 import {
   CODEX_FORWARD_BASE_URL,
   OPENAI_CODEX_PROVIDER_ID,
   isCanonicalOpenAiForwardProvider,
 } from "../providers/openai-tiers";
-import { routeModel, type RouteResult } from "../router";
+import { previewRouteModel, routeModel, type RouteResult } from "../router";
+import { guardFallbackHop, type FallbackAdmission } from "../routing/fallback-policy";
 import { sweepExpiredOnWrite } from "../lib/state-store-sweeper";
 import { codexAccountNamespaceForModel } from "./account-namespace-match";
 import { ACCOUNT_GATED_NATIVE_OPENAI_MODELS, NATIVE_MAIN_DRAIN_SENTINEL_MODELS } from "./catalog/native-models";
 import { MAIN_CODEX_ACCOUNT_ID } from "./main-account";
+import { decodeTomlBasicString } from "./prompt-layers/encoding";
 import {
   getUpstreamHostHealth,
   normalizeUpstreamHostCircuitThreshold,
@@ -157,17 +155,11 @@ export function buildSubagentModelChain(
   return normalizedChain(primary, config, extraFallback);
 }
 
-function quotaThreshold(config: OcxConfig): number {
-  const threshold = config.autoSwitchThreshold ?? 80;
+function quotaThreshold(config: OcxConfig, accountId: string): number {
+  const threshold = getEffectiveCodexAutoSwitchThreshold(config, accountId);
   return threshold > 0 ? threshold : Number.POSITIVE_INFINITY;
 }
 
-/**
- * The account routing would actually use, not just the persisted operator
- * selection: round-robin, fill-first, failover, and priority preemption all
- * move the cursor in memory only, so reading the raw field would check quota
- * against an account this request is not going to touch.
- */
 function activeCodexAccountId(config: OcxConfig): string | null {
   return getEffectiveActiveCodexAccountId(config) ?? null;
 }
@@ -231,9 +223,9 @@ export function isNativeModelQuotaExhausted(
   // Subagent fallback reads the same score, so a stale terminal reading would push
   // subagents off a native model whose window has already reset. Thread the caller's clock
   // rather than letting the scorer read wall time - the two would silently diverge.
-  const usage = computeCodexUsageScore(quota, getPoolAccountPlan(config, resolvedAccountId), now);
+  const usage = computeCodexUsageScore(quota, getPoolAccountPlan(config, resolvedAccountId), now, codexAccountUsesCreditsAfterLimit(config, resolvedAccountId));
   if (usage >= CODEX_UNKNOWN_USAGE_SCORE) return false;
-  return usage >= quotaThreshold(config);
+  return usage >= quotaThreshold(config, resolvedAccountId);
 }
 
 export function isModelHealthBlocked(
@@ -294,7 +286,9 @@ export function isSubagentModelUnavailable(
     // route (canonical openai defaults to pool even when codexAccountMode is omitted).
     if (!candidateAccountId) return true;
     if (isCodexAccountPaused(config, candidateAccountId)) return true;
-    if (!isCodexAccountUsable(config, candidateAccountId, usabilityOptions)) return true;
+    // An account-qualified route is an explicit selector, outside the pool-only policy (#7410).
+    if (!isCodexAccountUsable(config, candidateAccountId, route.codexAccountId !== undefined
+      ? { ...usabilityOptions, explicitAccountSelector: true } : usabilityOptions)) return true;
     if (route.codexAccountId !== undefined) {
       // An account-qualified route is pinned and cannot consume Pool's recovery-probe
       // escape hatch. Honor both account-wide and model-scoped cooldowns so fallback
@@ -326,18 +320,8 @@ export function isSubagentModelUnavailable(
   // null/main-only check is not enough to detect the temporary-drain case.
   if (!accountUnavailable(resolvedAccountId, candidateAccountUsabilityOptions, true)) return false;
 
-  // During a temporary native-main drain, entitlement discovery excludes main to
-  // preserve the credential fence. If no non-main candidate can serve an unqualified
-  // gated model, retain main only as a read-free sentinel: final auth owns the atomic
-  // claim and returns maintenance instead of letting a routed fallback bypass it.
-  //
-  // The predicate is its OWN set, not the account-gated one. The sentinel protects the atomic
-  // main claim during a drain, which has nothing to do with entitlement; it read the gated set
-  // only because the two happened to hold the same slugs. Ungating the flagships (2026-09-04)
-  // would have flipped this false and let a drain silently rewrite the operator's configured
-  // subagent model instead of reporting maintenance -- a different model answering than was
-  // chosen. The set is explicit rather than every supported native, so gpt-5.5 and friends keep
-  // their existing fall-back-and-answer behaviour.
+  // During a temporary native-main drain, entitlement discovery excludes main to preserve the
+  // credential fence.
   const preserveDrainingMainCandidate = route.codexAccountId === undefined
     && candidateAccountUsabilityOptions?.nativeMainSelectionOnly === true
     && NATIVE_MAIN_DRAIN_SENTINEL_MODELS.has(route.modelId);
@@ -367,10 +351,19 @@ export function selectAvailableSubagentModel(
   modelEligibleAccountIdsForModel?: SubagentModelEligibleAccountIds,
   resolvedChain?: readonly string[],
   restrictedRouteEligible?: SubagentFallbackRouteEligibility,
-): { model: string; rewritten: boolean; skipped: string[] } {
+): { model: string; rewritten: boolean; skipped: string[]; unsupported?: ProviderCapabilityError } {
   const chain = resolvedChain ?? normalizedChain(primary, config, extraFallback, trailingFallback);
   const skipped: string[] = [];
   for (const candidate of chain) {
+    // Only inspect candidates we actually reach. A capability refusal is
+    // terminal even when an earlier candidate was skipped for quota.
+    if (unavailableProviders.size) {
+      try { previewRouteModel(config, candidate); }
+      catch (error) {
+        if (error instanceof ProviderCapabilityError) return { model: primary, rewritten: false, skipped, unsupported: error };
+        // Ordinary unavailable candidates retain quota and health fallback.
+      }
+    }
     if (nativeFallbackOnly) {
       const route = tryRouteFallbackModel(config, candidate);
       if (
@@ -461,7 +454,7 @@ export function getSubagentQuotaPrimeStateForTests(): {
   };
 }
 
-function rewriteParsedModel(parsed: OcxParsedRequest, model: string): void {
+export function rewriteParsedModel(parsed: OcxParsedRequest, model: string): void {
   parsed.modelId = model;
   if (parsed._rawBody && typeof parsed._rawBody === "object") {
     (parsed._rawBody as { model?: string }).model = model;
@@ -531,14 +524,6 @@ function subagentQuotaPrimeBlockedByHostCircuit(config: OcxConfig): boolean {
   return getUpstreamHostHealth(key)?.cooldownUntil !== undefined;
 }
 
-/**
- * Per-primary-model fallback chains from opencodex config (#1190).
- *
- * Storing `model_fallback` inside `$CODEX_HOME/agents/*.toml` makes Codex >= 0.146
- * reject the whole role file as an unknown field. The config-keyed map is the
- * supported home for that metadata; keys match the requested primary model id,
- * using the same raw/encoded slug tolerance as the TOML role lookup.
- */
 export function resolveConfiguredModelFallbackForPrimary(
   primary: string,
   config: OcxConfig,
@@ -562,14 +547,8 @@ export function resolveConfiguredModelFallbackForPrimary(
   return entries;
 }
 
-/**
- * Best-effort quota refresh before subagent model selection.
- * Concurrent callers share one in-flight promise. The success TTL is updated only
- * after a successful refresh so failures remain retryable. Errors are swallowed so
- * spawn routing can continue. When the canonical ChatGPT origin is circuit-blocked,
- * cached quota is used instead of sending credential-bearing usage probes to the
- * same origin before the request's final host admission check.
- */
+// Best-effort quota refresh before subagent model selection. Concurrent callers share one in-flight
+// promise.
 export function maybePrimeSubagentQuota(
   config: OcxConfig,
   now = Date.now(),
@@ -588,7 +567,7 @@ export function maybePrimeSubagentQuota(
       if (subagentQuotaPrimeForTests) {
         await subagentQuotaPrimeForTests(config, "subagent-spawn");
       } else {
-        const { primeCodexPoolQuotas } = await import("./auth-api");
+        const { primeCodexPoolQuotas } = await import("./auth-api/pool-mode-gate");
         await primeCodexPoolQuotas(config, "subagent-spawn");
       }
       quotaPrimedAt.set("global", Date.now());
@@ -626,7 +605,8 @@ export function applySubagentModelFallback(
   modelEligibleAccountIdsForModel?: SubagentModelEligibleAccountIds,
   resolvedFallbackChain?: readonly string[] | null,
   restrictedRouteEligible?: SubagentFallbackRouteEligibility,
-): { from?: string; to?: string; skipped?: string[] } | null {
+  admission?: FallbackAdmission,
+): { from?: string; to?: string; skipped?: string[]; refusal?: Response } | null {
   if (!isThreadSpawnRequest(headers)) return null;
   const fallbackChain = resolvedFallbackChain === undefined
     ? resolveSubagentFallbackChain(parsed, config)
@@ -646,15 +626,36 @@ export function applySubagentModelFallback(
     fallbackChain,
     restrictedRouteEligible,
   );
+  if (selection.unsupported) return { refusal: providerCapabilityRefusal(selection.unsupported) };
   if (!selection.rewritten) return selection.skipped.length > 0
     ? { from: parsed.modelId, to: parsed.modelId, skipped: selection.skipped }
     : null;
   const from = parsed.modelId;
+  // OCX-11: the rewrite is a proactive hop away from an unavailable primary. Refused, the spawn
+  // keeps its model and the caller answers with the refusal instead of sending anything.
+  const hop = guardFallbackHop(config, {
+    site: "subagent",
+    route: from,
+    from: fallbackTargetOf(config, from),
+    to: fallbackTargetOf(config, selection.model),
+    trigger: "unavailable",
+    admission,
+    now,
+  });
+  if (!hop.ok) return { from, to: from, skipped: selection.skipped, refusal: hop.response };
+  // The rewrite is this site's admission: the spawn now carries the fallback model.
+  hop.commit();
   rewriteParsedModel(parsed, selection.model);
   return { from, to: selection.model, skipped: selection.skipped };
 }
 
-/** Resolve the effective fallback chain once for one logical spawn request. */
+function fallbackTargetOf(config: OcxConfig, model: string): { provider: string; model: string } {
+  const route = tryRouteFallbackModel(config, model);
+  if (route) return { provider: route.providerName, model: route.modelId };
+  const slash = model.indexOf("/");
+  return slash > 0 ? { provider: model.slice(0, slash), model: model.slice(slash + 1) } : { provider: "", model };
+}
+
 export function resolveSubagentFallbackChain(
   parsed: OcxParsedRequest,
   config: OcxConfig,
@@ -672,7 +673,6 @@ export function resolveSubagentFallbackChain(
   return normalizedChain(parsed.modelId, config, configuredFallback, tomlRoleFallback);
 }
 
-/** Whether the effective fallback chain crosses an account-gated native Pool model. */
 export function subagentFallbackNeedsModelEntitlements(
   fallbackChain: readonly string[] | null,
   config: OcxConfig,
@@ -701,7 +701,6 @@ type TomlScanState = {
   arrayDepth: number;
 };
 
-/** Track TOML strings, comments, and array brackets on one line. */
 function scanTomlLine(line: string, state: TomlScanState): void {
   let i = 0;
   while (i < line.length) {
@@ -736,7 +735,6 @@ function scanTomlLine(line: string, state: TomlScanState): void {
   }
 }
 
-/** Parse a TOML string starting at `start`; returns the decoded value and end offset. */
 function parseTomlStringAt(text: string, start: number): { value: string; end: number } | null {
   const quote = text[start]!;
   const delimiter = quote.repeat(3);
@@ -770,10 +768,14 @@ function findTomlMultilineStringEnd(text: string, from: number, quote: string): 
   const delimiter = quote.repeat(3);
   let index = text.indexOf(delimiter, from);
   while (index !== -1) {
-    if (quote === "'") return index;
     let backslashes = 0;
-    for (let j = index - 1; j >= 0 && text[j] === "\\"; j--) backslashes += 1;
-    if (backslashes % 2 === 0) return index;
+    if (quote === '"') for (let j = index - 1; j >= 0 && text[j] === "\\"; j--) backslashes += 1;
+    if (backslashes % 2 === 0) {
+      // TOML lets one or two quotes sit right before the closing delimiter, so """a""""" ends on its last three.
+      let extra = 0;
+      while (extra < 2 && text[index + 3 + extra] === quote) extra += 1;
+      return index + extra;
+    }
     index = text.indexOf(delimiter, index + 1);
   }
   return -1;
@@ -791,7 +793,6 @@ function isValidTomlArrayTail(text: string, from: number): boolean {
   return false;
 }
 
-/** Parse a TOML string-array value; null when the value is not a well-formed array of strings. */
 function parseTomlStringArrayValue(text: string): string[] | null {
   const values: string[] = [];
   let i = 0;
@@ -886,13 +887,6 @@ export function readCodexAgentModelFallback(role: string, codexHome = CODEX_HOME
   return readAgentModelFallback(file) ?? [];
 }
 
-/**
- * True when the role TOML carries a `model_fallback` key, even an empty array.
- * Presence is what matters for the doctor scan: Codex >= 0.146 rejects the
- * field as unknown and skips the whole role regardless of its value. Uses the
- * same TOML-aware parse as the fallback-reading path, so quoted keys count and
- * text inside string literals does not.
- */
 export function hasCodexAgentModelFallbackField(role: string, codexHome = CODEX_HOME): boolean {
   const file = join(codexHome, "agents", `${role}.toml`);
   if (!existsSync(file)) return false;
@@ -905,8 +899,124 @@ export function hasCodexAgentModelFallbackField(role: string, codexHome = CODEX_
 }
 
 /** Roles whose TOML still carries `model_fallback`, including empty arrays. */
-export function scanCodexAgentRolesWithTomlModelFallback(codexHome = CODEX_HOME): string[] {
-  return listCodexAgentRoles(codexHome).filter(role => hasCodexAgentModelFallbackField(role, codexHome));
+export function scanCodexAgentRolesWithTomlModelFallback(
+  codexHome = CODEX_HOME,
+  onListError?: (cause: unknown) => void,
+): string[] {
+  try {
+    return listCodexAgentRoles(codexHome).filter(role => hasCodexAgentModelFallbackField(role, codexHome));
+  } catch (cause) {
+    onListError?.(cause);
+    return [];
+  }
+}
+
+const TOML_ROOT_KEY = /^\s*(?:([A-Za-z0-9_-]+)|("(?:\\.|[^"\\])*")|'([^'\n]*)')\s*=/;
+const TOML_TABLE_HEADER = /^\s*\[/;
+
+function tomlKeyName(match: RegExpMatchArray): string | undefined {
+  if (match[1] !== undefined) return match[1];
+  if (match[3] !== undefined) return match[3];
+  return decodeTomlBasicString(match[2]!) ?? undefined;
+}
+
+export interface TomlModelKeyLocation {
+  /** Index into `content.split("\n")`; a trailing `\r` stays on the line. */
+  readonly line: number;
+  readonly inRootTable: boolean;
+  /** Column span of the quoted value on `line`; null when it is not a one-line string. */
+  readonly span: { readonly start: number; readonly end: number } | null;
+  readonly value: string | null;
+}
+
+export function locateTomlModelKey(content: string): TomlModelKeyLocation | null {
+  return locateTomlStringKey(content, "model");
+}
+
+/** The same scan for a role's root model_reasoning_effort, which the dashboard edits beside the pin. */
+export function locateTomlReasoningEffortKey(content: string): TomlModelKeyLocation | null {
+  return locateTomlStringKey(content, "model_reasoning_effort");
+}
+
+function locateTomlStringKey(content: string, keyName: string): TomlModelKeyLocation | null {
+  const lines = content.split(/\r?\n/);
+  const state: TomlScanState = { inMultilineString: null, arrayDepth: 0 };
+  let inRootTable = true;
+  let undecodedRootKeyLine: number | null = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (state.inMultilineString) {
+      const end = findTomlMultilineStringEnd(line, 0, state.inMultilineString[0]!);
+      if (end === -1) continue;
+      state.inMultilineString = null;
+      scanTomlLine(line.slice(end + 3), state);
+      continue;
+    }
+    if (state.arrayDepth === 0) {
+      if (TOML_TABLE_HEADER.test(line)) inRootTable = false;
+      const key = line.match(TOML_ROOT_KEY);
+      const name = key ? tomlKeyName(key) : null;
+      if (key && name === undefined && inRootTable) undecodedRootKeyLine ??= i;
+      if (key && name === keyName) {
+        const rest = `${line.slice(key[0].length)}\n${lines.slice(i + 1).join("\n")}`;
+        let at = 0;
+        while (at < rest.length && (rest[at] === " " || rest[at] === "\t")) at += 1;
+        if (rest[at] !== '"' && rest[at] !== "'") return { line: i, inRootTable, span: null, value: null };
+        const parsed = parseTomlStringAt(rest, at);
+        const value = parsed?.value.trim() ?? "";
+        const onLine = parsed !== null && parsed.end <= line.length - key[0].length;
+        return {
+          line: i,
+          inRootTable,
+          span: onLine ? { start: key[0].length + at, end: key[0].length + parsed.end } : null,
+          value: value === "" ? null : value,
+        };
+      }
+    }
+    scanTomlLine(line, state);
+  }
+  // A root key that might spell the wanted key cannot be ruled out, so a writer must not add a second one.
+  return undecodedRootKeyLine === null ? null : { line: undecodedRootKeyLine, inRootTable: true, span: null, value: null };
+}
+
+/** TOML-aware read of the root `model` pin, or null when there is none. */
+function parseTomlModelPin(content: string): string | null {
+  return locateTomlModelKey(content)?.value ?? null;
+}
+
+/** Filename prefix opencodex gives the Claude agents it generates. */
+const OPENCODEX_DERIVED_ROLE_PREFIX = "ocx-";
+
+const OPENCODEX_DERIVED_ROLE_MARKERS = ["generated-by: opencodex", "ocx-route:"] as const;
+
+/** Roles that look opencodex-derived but pin no model, so Codex runs them on the parent model. */
+export function scanOpencodexDerivedCodexAgentRolesWithoutModelPin(
+  codexHome = CODEX_HOME,
+  onListError?: (cause: unknown) => void,
+): string[] {
+  const findings: string[] = [];
+  let roles: string[];
+  try {
+    roles = listCodexAgentRoles(codexHome);
+  } catch (cause) {
+    onListError?.(cause);
+    return [];
+  }
+  for (const role of roles) {
+    let content: string;
+    try {
+      content = readFileSync(join(codexHome, "agents", `${role}.toml`), "utf8");
+    } catch {
+      // An unreadable file is not evidence of a missing pin.
+      continue;
+    }
+    const derived = role.startsWith(OPENCODEX_DERIVED_ROLE_PREFIX)
+      || OPENCODEX_DERIVED_ROLE_MARKERS.some(marker => content.includes(marker));
+    if (!derived) continue;
+    if (parseTomlModelPin(content) !== null) continue;
+    findings.push(role);
+  }
+  return findings.sort();
 }
 
 export function listCodexAgentRoles(codexHome = CODEX_HOME): string[] {

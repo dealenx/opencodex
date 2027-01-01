@@ -1,10 +1,13 @@
+import { isConfigWriteRefusal } from "../config/write-refusal";
 import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { ClientPathError, type ExportModel } from "../clients/config-export";
 import { assertAsideProfileBoundary, guardAsideProfileIO, listAsideProfiles, type AsideProfile } from "../clients/aside-profiles";
+import { detachedConfigSnapshot } from "../config/admitted-identity";
+import { copyPlainData } from "../lib/plain-data";
 import type { OcxConfig } from "../types";
 import { type IntegrationIO } from "./config-io";
-import type { JournalEntry } from "./journal";
+import { pendingOperationKey, type JournalEntry } from "./journal";
 import { IntegrationMutationBusyError, runIntegrationMutationFlight } from "./mutation-flight";
 import { fingerprint } from "./ownership";
 import { createIntegrationStateStore, type IntegrationStateStore } from "./store";
@@ -30,7 +33,7 @@ export class AsideProfileError extends Error {
   }
 }
 
-export type AsideProfilePolicy = NonNullable<OcxConfig["asideProfileSync"]>;
+type AsideProfilePolicy = NonNullable<OcxConfig["asideProfileSync"]>;
 export type AsideProfileWriteOutcome = WriteOutcome & { profileId: number };
 export interface AsideProfileScope {
   profile: AsideProfile;
@@ -46,6 +49,17 @@ export interface AsideProfileContext {
   defaultEnabled: boolean;
   models: () => Promise<readonly ExportModel[]>;
   scopes: Map<number, AsideProfileScope>;
+  /**
+   * The configuration every profile write in this action is built from, copied when the context
+   * was created.
+   *
+   * An Aside mutation checks its confirmation, then awaits the preference write, and only then
+   * builds each profile's write input. The preference write edits the live configuration itself,
+   * so reading it again afterwards guaranteed the document was serialized from a configuration
+   * the check never saw. This copy is taken before the check and carried through every write, so
+   * the two describe the same thing.
+   */
+  boundConfig: OcxConfig;
 }
 
 function storeUnsafe(): never {
@@ -61,7 +75,7 @@ function storeGuard(anchor: string, target: string): () => void {
   const identities = new Map<string, string>();
   const inspect = (path: string, directory: boolean): boolean => {
     try {
-      const stat = lstatSync(path);
+      const stat = lstatSync(path, { bigint: true });
       if (stat.isSymbolicLink() || (directory ? !stat.isDirectory() : !stat.isFile()) || (!directory && stat.nlink > 1)) storeUnsafe();
       if (directory) {
         const identity = `${realpathSync(path)}:${stat.dev}:${stat.ino}`;
@@ -81,7 +95,8 @@ function storeGuard(anchor: string, target: string): () => void {
       path = join(path, part);
       if (!inspect(path, true)) return;
     }
-    for (const name of ["records.json", "journal.jsonl", "maintenance.json"]) inspect(join(root, name), false);
+    const pending = readdirSync(root).filter(name => name.startsWith("pending-aside-") && name.endsWith(".json"));
+    for (const name of ["records.json", "journal.jsonl", "maintenance.json", ...pending]) inspect(join(root, name), false);
     const snapshots = join(root, "snapshots");
     if (!inspect(snapshots, true)) return;
     const aside = join(snapshots, "aside");
@@ -118,6 +133,30 @@ export function asideRootStore(input: AsideProfilesInput): IntegrationStateStore
   return guardedStore(raw, raw.root);
 }
 
+interface AsideProfileStore { profileId: number; store: IntegrationStateStore }
+
+/** Enumerate persisted owners, not desired/current profiles: uninstall must retain orphaned proof. */
+export function listAsideProfileStores(rootStore: IntegrationStateStore): AsideProfileStore[] {
+  return asideProfileStoreOpeners(rootStore).map(open => open());
+}
+
+/** The same stores one by one, for a reader that one it cannot use must not keep from the others. */
+export function asideProfileStoreOpeners(rootStore: IntegrationStateStore): Array<() => AsideProfileStore> {
+  const directory = join(rootStore.root, "aside-profiles");
+  storeGuard(rootStore.root, directory)();
+  let names: string[];
+  try { names = readdirSync(directory); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    return storeUnsafe();
+  }
+  return names.sort().map(name => () => {
+    const profileId = Number(name);
+    if (!Number.isSafeInteger(profileId) || profileId < 0 || String(profileId) !== name) storeUnsafe();
+    return { profileId, store: guardedStore(createIntegrationStateStore(join(directory, name)), rootStore.root) };
+  });
+}
+
 export function assertAsideSnapshotEntry(entry: JournalEntry): void {
   if (!entry || entry.clientId !== "aside" || typeof entry.opId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(entry.opId) || !entry.snapshot
     || !["none", "stored", "expired"].includes(entry.snapshot.kind)
@@ -138,14 +177,36 @@ export function createAsideProfileContext(input: AsideProfilesInput): AsideProfi
   const matched = record?.clientId === "aside" ? profiles.find(profile => profile.configPath === record.configPath) : undefined;
   const pinned = input.config.asideProfileSync?.legacyProfileId;
   const newest = !record && pinned === undefined ? rootStore.listOperations("aside", 1)[0] : undefined;
+  // A first apply that was interrupted has neither a record nor history yet. Its pending file still tells whose store this is.
+  const interrupted = !record && pinned === undefined
+    ? new Set(rootStore.listPendingOperations().filter(file => file.clientId === "aside").map(file => file.key)) : undefined;
   const legacyProfileId = pinned !== undefined ? pinned : record
     ? matched?.id ?? null
-    : profiles.find(profile => profile.configPath === newest?.configPath)?.id ?? null;
+    : (profiles.find(profile => interrupted?.has(pendingOperationKey(profile.configPath)))
+      ?? profiles.find(profile => profile.configPath === newest?.configPath))?.id ?? null;
   let loaded: Promise<readonly ExportModel[]> | undefined;
+  const boundConfig = detachedConfigSnapshot(input.config);
+  if (boundConfig === null) {
+    throw new AsideProfileError("aside_profiles_unavailable", 409, "The proxy configuration could not be captured for this change");
+  }
   return {
     input: { ...input, env: { ...(input.env ?? process.env) } }, profiles, rootStore, legacyProfileId, scopes: new Map(),
     defaultEnabled: input.config.asideProfileSync?.allProfiles ?? Boolean(matched),
-    models: () => loaded ??= Promise.resolve().then(() => typeof input.models === "function" ? input.models() : input.models),
+    /*
+     * Resolved once and copied, so every profile in one action writes the same roster and a
+     * caller editing the model objects it passed cannot change what a checked plan described.
+     * The copy is taken here rather than at each write because the check reads it too.
+     */
+    models: () => loaded ??= Promise.resolve()
+      .then(() => typeof input.models === "function" ? input.models() : input.models)
+      .then(rows => {
+        const copied = copyPlainData([...rows]);
+        if (!copied.ok) {
+          throw new AsideProfileError("aside_profiles_unavailable", 409, "The model roster could not be captured for this change");
+        }
+        return copied.value;
+      }),
+    boundConfig,
   };
 }
 
@@ -160,7 +221,10 @@ export function selectAsideProfiles(ctx: AsideProfileContext, profileId?: number
 }
 
 export function asideProfileEnabled(ctx: AsideProfileContext, id: number): boolean {
-  return ctx.input.config.asideProfileSync?.profiles?.[String(id)] ?? ctx.defaultEnabled;
+  // The bound copy, like every other policy read in this context: the preference write inside an
+  // action edits the live configuration, and a decision taken afterwards would be answering from
+  // a policy the action itself installed.
+  return ctx.boundConfig.asideProfileSync?.profiles?.[String(id)] ?? ctx.defaultEnabled;
 }
 
 export function asideProfileScope(ctx: AsideProfileContext, profile: AsideProfile): AsideProfileScope {
@@ -194,8 +258,8 @@ function resolveScope(ctx: AsideProfileContext, profile: AsideProfile): AsidePro
   }, ctx.profiles);
   const io: IntegrationIO = {
     ...guarded,
-    writeText: (path, text) => { assertBoundary(); guarded.writeText(path, text); },
-    removeFile: path => { assertBoundary(); guarded.removeFile(path); },
+    writeText: (path, text, expected) => { assertBoundary(); guarded.writeText(path, text, expected); },
+    removeFile: (path, expected) => { assertBoundary(); guarded.removeFile(path, expected); },
     mkdirp: path => { assertBoundary(); guarded.mkdirp(path); },
   };
   const scope = { profile, store, io, assertBoundary };
@@ -203,11 +267,11 @@ function resolveScope(ctx: AsideProfileContext, profile: AsideProfile): AsidePro
   return scope;
 }
 
-export async function asideWriteInput(ctx: AsideProfileContext, scope: AsideProfileScope): Promise<IntegrationWriteInput> {
+export async function asideWriteInput(ctx: AsideProfileContext, scope: AsideProfileScope): Promise<IntegrationWriteInput & { clientId: "aside" }> {
   const models = await ctx.models();
   scope.assertBoundary();
   return {
-    clientId: "aside", config: ctx.input.config, models, port: ctx.input.port,
+    clientId: "aside", config: ctx.boundConfig, models, port: ctx.input.port,
     env: ctx.input.env, home: ctx.input.home, store: scope.store, io: scope.io,
     resolvedPaths: { configPath: scope.profile.configPath, detectDir: scope.profile.detectDir },
   };
@@ -228,9 +292,10 @@ export async function persistAsidePolicy(ctx: AsideProfileContext, change?: { en
   } else if (change) policy.profiles![String(change.profileId)] = change.enabled;
   config.asideProfileSync = policy;
   try { await persistConfig(config); }
-  catch {
+  catch (error) {
     if (previous === undefined) delete config.asideProfileSync;
     else config.asideProfileSync = previous;
+    if (isConfigWriteRefusal(error)) throw new AsideProfileError(error.code, 409, error.message);
     throw new AsideProfileError("aside_profile_persist_failed", 500, "Aside profile preferences could not be saved; no profile files were changed");
   }
   ctx.defaultEnabled = policy.allProfiles!;

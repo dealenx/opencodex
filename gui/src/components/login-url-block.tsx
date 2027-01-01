@@ -1,15 +1,19 @@
 import { IconExternal, IconLink } from "../icons";
-import { useT } from "../i18n/shared";
+import { useT } from "../i18n/translation-context";
 import { useCopyFeedback } from "./use-copy-feedback";
+import type { BrowserLaunch } from "../oauth-browser-launch";
 
-/**
- * Recovery affordance for an OAuth waiting state: the proxy already tried to
- * open the browser server-side, so this block only matters once that failed.
- * It exposes the authorization URL as selectable text, copies it, and offers a
- * manual open — the single owner for all three login surfaces (workspace panel,
- * add-provider modal, Codex account modal).
- */
-export function LoginUrlBlock({ url }: { url: string }) {
+/** Whether a login URL is something a browser can be asked to open. */
+function isOpenableUrl(url: string): boolean {
+  try {
+    const protocol = new URL(url).protocol;
+    return protocol === "https:" || protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+export function LoginUrlBlock({ url, openLabel }: { url: string; openLabel?: string }) {
   const t = useT();
   const { outcomeFor, copy } = useCopyFeedback<string>();
 
@@ -22,6 +26,7 @@ export function LoginUrlBlock({ url }: { url: string }) {
     : outcome === "unavailable"
       ? t("prov.linkCopyUnavailable")
       : t("prov.copyLink");
+  const canOpen = isOpenableUrl(url);
 
   return (
     <div className="login-url-block">
@@ -31,9 +36,11 @@ export function LoginUrlBlock({ url }: { url: string }) {
           <IconLink style={{ width: 13, height: 13 }} aria-hidden="true" />
           <span aria-live="polite">{label}</span>
         </button>
-        <a href={url} target="_blank" rel="noreferrer" className="login-url-block-open">
-          <IconExternal style={{ width: 13, height: 13 }} aria-hidden="true" /> {t("prov.didntOpen")}
-        </a>
+        {canOpen && (
+          <a href={url} target="_blank" rel="noreferrer" className="login-url-block-open">
+            <IconExternal style={{ width: 13, height: 13 }} aria-hidden="true" /> {openLabel ?? t("prov.didntOpen")}
+          </a>
+        )}
       </div>
     </div>
   );
@@ -44,6 +51,7 @@ export type LoginHintData = {
   url?: string;
   deviceCode?: string;
   instructions?: string;
+  browserLaunch?: BrowserLaunch;
 };
 
 export type LoginHintPaste = {
@@ -59,22 +67,7 @@ export type LoginHintPaste = {
   onSubmit: () => void;
 };
 
-/**
- * The single renderer for a login in progress, on every surface that can start
- * one: the provider workspace panel, the add-provider modal, and the Codex
- * account modal.
- *
- * It exists because those surfaces each used to render a different subset — one
- * showed the device code but had no paste field, another had the paste field
- * and dropped the device code, and a third showed nothing at all. Which
- * affordances a user gets is a property of the provider's flow, not of which
- * dialog they happened to open.
- *
- * Order is deliberate: the device code first because it is the short thing a
- * human has to type, then the URL, then any provider prose, then the paste
- * fallback for when the browser cannot reach the loopback callback.
- */
-export function LoginHint({ hint, paste }: { hint: LoginHintData; paste?: LoginHintPaste }) {
+export function LoginHint({ hint, paste, providerId }: { hint: LoginHintData; paste?: LoginHintPaste; providerId?: string }) {
   const t = useT();
   const deviceCopy = useCopyFeedback<string>();
 
@@ -90,22 +83,41 @@ export function LoginHint({ hint, paste }: { hint: LoginHintData; paste?: LoginH
     : deviceOutcome === "unavailable"
       ? t("prov.linkCopyUnavailable")
       : t("prov.copyCode");
+  // Nothing tried to open a browser for a device grant or a declined launch, so
+  // the link is labelled as the way in rather than as a recovery.
+  const openLabel = deviceCode || hint.browserLaunch === "skipped" ? t("prov.openSignInPage") : undefined;
+  const copyAndOpen = deviceCode && isOpenableUrl(url)
+    ? () => {
+      deviceCopy.copy(deviceCode, deviceCode);
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+    : null;
 
   return (
     <div className="login-hint">
+      {hint.browserLaunch === "failed" && url && (
+        <div className="notice-warn login-hint-launch-failed" role="status">
+          {t("prov.browserLaunchFailed")}
+        </div>
+      )}
       {deviceCode && (
         <div className="login-hint-device pwi-device-code-wrap">
           <span className="text-label">{t("prov.deviceCode")}</span>
           <code className="login-hint-device-code pwi-device-code">{deviceCode}</code>
-          <button type="button" className="btn btn-primary btn-sm"
+          <button type="button" className={copyAndOpen ? "btn btn-ghost btn-sm" : "btn btn-primary btn-sm"}
             onClick={() => deviceCopy.copy(deviceCode, deviceCode)}>
             <span aria-live="polite">{deviceCopyLabel}</span>
           </button>
+          {copyAndOpen && (
+            <button type="button" className="btn btn-primary btn-sm login-hint-copy-open" onClick={copyAndOpen}>
+              {t("prov.copyCodeAndOpen")}
+            </button>
+          )}
         </div>
       )}
-      <LoginUrlBlock url={url} />
+      <LoginUrlBlock url={url} openLabel={openLabel} />
       {hint.instructions && <div className="muted text-label">{hint.instructions}</div>}
-      {paste && (
+      {paste && !deviceCode && providerId !== "m365-copilot" && (
         <div className="login-hint-paste">
           <div className="muted text-label">{t("prov.pasteRedirectHint")}</div>
           <div className="login-hint-paste-row">

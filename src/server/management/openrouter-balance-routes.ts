@@ -11,6 +11,7 @@
 
 import { jsonResponse } from "../auth-cors";
 import { redactSecretString } from "../../lib/redact";
+import { readQuotaJson, REQUEST_TIMEOUT_MS } from "../../providers/quota-wire";
 import type { ManagementContext } from "./context";
 
 const OPENROUTER_CREDITS_URL = "https://openrouter.ai/api/v1/credits";
@@ -33,9 +34,9 @@ export async function handleOpenRouterBalanceRoutes(
 
   const match = url.pathname.match(/^\/api\/providers\/([^\/]+)\/balance$/);
   if (!match) return null;
-  const providerName = match[1];
-
-  const provider = config.providers?.[providerName];
+  const providerName = match[1]!;
+ 
+  const provider = Object.hasOwn(config.providers, providerName) ? config.providers[providerName] : undefined;
   if (!provider || typeof provider !== "object") {
     return jsonResponse(
       { error: `Provider ${redactSecretString(providerName)} not found` },
@@ -62,13 +63,14 @@ export async function handleOpenRouterBalanceRoutes(
   try {
     res = await fetch(OPENROUTER_CREDITS_URL, {
       headers: { Authorization: `Bearer ${managementKey}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-  } catch (error) {
+  } catch {
     return jsonResponse(
       {
         error: "Failed to reach OpenRouter credits API",
         code: "OPENROUTER_REQUEST_ERROR",
-        message: error instanceof Error ? error.message : String(error),
       },
       502,
       req,
@@ -76,18 +78,12 @@ export async function handleOpenRouterBalanceRoutes(
     );
   }
 
-  const body = await res.json().catch(() => null);
+  const body = await readQuotaJson(res);
   if (!res.ok || !body) {
-    const errorMsg =
-      body && typeof body === "object" && "error" in body
-        ? (body as { error?: { message?: string } }).error?.message ??
-          String(res.status)
-        : String(res.status);
     return jsonResponse(
       {
         error: "OpenRouter credits API error",
         code: "OPENROUTER_API_ERROR",
-        message: errorMsg,
       },
       502,
       req,
@@ -109,7 +105,6 @@ export async function handleOpenRouterBalanceRoutes(
       {
         error: "Unexpected OpenRouter credits response",
         code: "OPENROUTER_BAD_RESPONSE",
-        message: JSON.stringify(body).slice(0, 500),
       },
       502,
       req,

@@ -1,36 +1,44 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from "react";
+import ClaudeInterceptStart from "../components/ClaudeInterceptStart";
+import { useCallback, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import { LANE_PAGE, defaultCollapsedFamilies, laneView, rowStartsOpen } from "./claude-desktop-lane";
 import { makeCollapseStore, toggleInSet } from "./collapse-store";
 import { IconChevron } from "../icons";
-import { EmptyState, Notice } from "../ui";
-import { LOCALES, useI18n, type TFn, type TKey } from "../i18n/shared";
+import { EmptyState, Notice, Select } from "../ui";
+import { LOCALES, useI18n, type TFn, type TKey } from "../i18n/translation-context";
+import { formatContextWindow } from "../intl-formatters";
 import { readJsonIfOk, readJsonOrThrow } from "../fetch-json";
 import { readSessionListCacheEntry, writeSessionListCacheEntry } from "../session-list-cache";
 import { useDataSurface } from "../data-surface";
 import { DataSurfaceSkeleton } from "../components/data-surface";
+import { RetryNotice } from "../components/shared/FeedbackBanner";
+import { withStaleSelectOption } from "../components/shared/model-picker-options";
+import { SettingRow } from "../components/shared/SettingRow";
+import { StatusPill } from "../components/shared/StatusPill";
+import ClaudeFirstPartyBindings from "../components/ClaudeFirstPartyBindings";
+import ClaudeDesktopPicker, { type DesktopPickerStatus } from "../components/ClaudeDesktopPicker";
+import { isDesktopPickerStatus } from "../components/claude-desktop-picker-status";
+import ClaudeDesktopVisibility from "../components/ClaudeDesktopVisibility";
+import {
+  applyPreview, desiredDesktopList, isDesktopVisibility, normalizeVisibility, sameVisibility, visibilityCounts,
+  type AppliedDesktopModel, type DesktopVisibility, type ListedDesktopModel,
+} from "./claude-desktop-visibility";
+import {
+  FAMILIES,
+  assignFamily,
+  effectiveFamilyDefaults,
+  familySize,
+  listedDesktopModels,
+  removableUnavailableRoutes,
+  removalRoutes,
+  removeAssignments,
+  roleListOrder,
+  roleOptions,
+  roleValue,
+  type DesktopProfile,
+  type Family,
+} from "./claude-desktop-roles";
 
-const FAMILIES = ["opus", "fable", "sonnet", "haiku"] as const;
-type Family = typeof FAMILIES[number];
-
-/**
- * Family collapse lives under its own key: the Models page collapses PROVIDERS, and a
- * shared key would make folding "opus" here fold a provider of the same name there.
- */
 const FAMILY_COLLAPSE = makeCollapseStore("ocx.claudeDesktop.collapsedFamilies.v2");
-
-interface Assignment {
-  family: Family;
-  alias: string;
-}
-
-interface DesktopProfile {
-  version: 1;
-  assignments: Record<string, Assignment>;
-  defaults: Record<Family, string | null>;
-  /** Written by the apply route; mirrors OcxClaudeDesktopProfile so a round-trip keeps them. */
-  appliedFingerprint?: string;
-  appliedAt?: string;
-}
 
 interface DesktopModel {
   route: string;
@@ -39,27 +47,86 @@ interface DesktopModel {
   contextWindow?: number;
   effortSupported?: boolean;
   supports1m?: boolean;
-  assignment: Assignment;
+  assignment: DesktopProfile["assignments"][string];
+}
+
+type DesktopMode = "first-party" | "gateway";
+const DESKTOP_MODES: readonly DesktopMode[] = ["first-party", "gateway"];
+
+interface DesktopFirstPartyStatus {
+  applied: boolean;
+  stale: boolean;
+  interceptEnabled: boolean;
+  interceptReason?: string | null;
+  pickerReason?: string | null;
+  pickerFailurePort?: number;
+  interceptRunning: boolean;
+  proxyPort: number;
+  caCertPath: string;
+  picker?: DesktopPickerStatus;
+  /** Desktop picker model id → OpenCodex route. Absent on servers that predate bindings. */
+  modelBindings?: Record<string, string>;
+  /** Common Desktop picker ids offered as add-row suggestions. */
+  pickerSuggestions?: string[];
 }
 
 interface DesktopStatus {
   desiredEnabled: boolean;
+  /** Effective mode: a gateway profile on disk wins; otherwise the saved/default mode. */
+  mode?: DesktopMode;
+  riskWarning?: { code: string; message: string } | null;
+  firstParty?: DesktopFirstPartyStatus;
   applied: boolean;
   appliedAt: string | null;
   stale: boolean;
-  /**
-   * Whether Desktop's _meta.json appliedId actually points at our profile.
-   * Desktop serves only that one, so false means it is ignoring us even when
-   * `applied` (our saved fingerprint) says otherwise. null = undeterminable.
-   */
   activeProfile?: boolean | null;
+  /** The static list Desktop runs now; null/absent when there is none to read. */
+  appliedModels?: AppliedDesktopModel[] | null;
   health: { lastRequestAt: string | null; requestCount: number; errorCount: number };
+}
+
+function isDesktopStatus(value: unknown): value is DesktopStatus {
+  if (typeof value !== "object" || value === null) return false;
+  const v = value as Record<string, unknown>;
+  const health = v.health as Record<string, unknown> | null | undefined;
+  if (v.mode !== undefined && !DESKTOP_MODES.includes(v.mode as DesktopMode)) return false;
+  if (v.riskWarning !== undefined && v.riskWarning !== null) {
+    const warning = v.riskWarning as Record<string, unknown>;
+    if (typeof warning !== "object" || typeof warning.code !== "string" || typeof warning.message !== "string") return false;
+  }
+  if (v.firstParty !== undefined) {
+    const fp = v.firstParty as Record<string, unknown> | null;
+    if (typeof fp !== "object" || fp === null
+      || typeof fp.applied !== "boolean" || typeof fp.stale !== "boolean"
+      || typeof fp.interceptEnabled !== "boolean" || typeof fp.interceptRunning !== "boolean"
+      || typeof fp.proxyPort !== "number" || typeof fp.caCertPath !== "string") return false;
+    if (fp.picker !== undefined && !isDesktopPickerStatus(fp.picker)) return false;
+    if (fp.modelBindings !== undefined) {
+      const mb = fp.modelBindings;
+      if (typeof mb !== "object" || mb === null || Array.isArray(mb)
+        || Object.values(mb).some(route => typeof route !== "string")) return false;
+    }
+    if (fp.pickerSuggestions !== undefined
+      && (!Array.isArray(fp.pickerSuggestions) || fp.pickerSuggestions.some(id => typeof id !== "string"))) return false;
+  }
+  if (v.appliedModels !== undefined && v.appliedModels !== null && (!Array.isArray(v.appliedModels)
+    || v.appliedModels.some(row => typeof row?.name !== "string" || typeof row?.label !== "string"))) return false;
+  return typeof v.desiredEnabled === "boolean"
+    && typeof v.applied === "boolean"
+    && (v.appliedAt === null || typeof v.appliedAt === "string")
+    && typeof v.stale === "boolean"
+    && typeof health === "object" && health !== null
+    && (health.lastRequestAt === null || typeof health.lastRequestAt === "string")
+    && typeof health.requestCount === "number"
+    && typeof health.errorCount === "number";
 }
 
 interface DesktopResponse {
   profile: DesktopProfile;
   models: DesktopModel[];
-  rendered: unknown[];
+  rendered: ListedDesktopModel[];
+  /** Absent on servers that predate #7702; null lists every model. */
+  visibility?: DesktopVisibility | null;
   port: number;
 }
 
@@ -113,17 +180,25 @@ function errorMessage(value: unknown, fallback: string): string {
   return fallback;
 }
 
-function formatContextWindow(value: number | undefined, t: TFn): string | null {
-  if (!value) return null;
-  // 1 MiB and above is a whole "1M": providers report 2^20 (1048576), and
-  // 1048576 / 1e6 = 1.048576 reads as a bug.
-  if (value >= 1_048_576) return t("claudeDesktop.contextM", { n: Math.round(value / 1_048_576) });
-  return value >= 1_000_000
-    ? t("claudeDesktop.contextM", { n: value / 1_000_000 })
-    : t("claudeDesktop.contextK", { n: Math.round(value / 1_000) });
+/** Stands in for the route inside the translated template so the status text can be split out. */
+const ROUTE_SLOT = "\u2063route\u2063";
+
+function UnavailableRouteLabel({ route, t }: { route: string; t: TFn }) {
+  const [before = "", after = ""] = t("claudeDesktop.roles.unavailableOption", { route: ROUTE_SLOT }).split(ROUTE_SLOT);
+  return (
+    <span className="claude-role-option">
+      {before && <span className="claude-role-option__status">{before}</span>}
+      <span className="claude-role-option__route">{route}</span>
+      {after && <span className="claude-role-option__status">{after}</span>}
+    </span>
+  );
 }
 
 type CachedDesktop = { data: DesktopResponse; profile: DesktopProfile };
+
+function responseVisibility(data: DesktopResponse | null | undefined): DesktopVisibility | null {
+  return isDesktopVisibility(data?.visibility) ? normalizeVisibility(data.visibility) : null;
+}
 
 function readDesktopCache(cacheKey: string): CachedDesktop | null {
   return readSessionListCacheEntry<CachedDesktop>(cacheKey)?.data ?? null;
@@ -151,12 +226,9 @@ function seedDesktop(cacheKey: string) {
 export default function ClaudeDesktop({
   apiBase,
   active = true,
-  onPortChange,
 }: {
   apiBase: string;
   active?: boolean;
-  /** Keeps the Claude page intro subtitle in sync once /api/claude-desktop settles (port or failure). */
-  onPortChange?: (port: number | null) => void;
 }) {
   const { t, locale } = useI18n();
   const localeTag = LOCALES.find(l => l.code === locale)?.htmlLang;
@@ -166,6 +238,9 @@ export default function ClaudeDesktop({
   const [draftProfile, setProfile] = useState<DesktopProfile | null>(() => cached.profile);
   const [savedDraftProfile, setSavedProfile] = useState<DesktopProfile | null>(() => cached.savedProfile);
   const [draftDestinations, setDestinations] = useState<Record<string, Family>>(() => cached.destinations);
+  // Desktop list membership (#7702). undefined = no draft yet, follow the loaded response.
+  const [draftVisibility, setVisibility] = useState<DesktopVisibility | null | undefined>(undefined);
+  const [savedDraftVisibility, setSavedVisibility] = useState<DesktopVisibility | null | undefined>(undefined);
   const [message, setMessage] = useState<{ tone: "ok" | "err" | "warn"; text: string } | null>(null);
   const [announcement, setAnnouncement] = useState("");
   const [pending, setPending] = useState<PendingAction>(null);
@@ -182,6 +257,11 @@ export default function ClaudeDesktop({
   // a family's fold is a durable preference, but which single model you were inspecting
   // is not, and restoring five open rows on reload would rebuild the wall this removes.
   const [openRows, setOpenRows] = useState<Record<string, boolean>>({});
+  // The Advanced disclosure is view state only.
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  // The mode the user wants the next apply to use. null = follow whatever /status reports
+  // (gateway by default), so a page load never silently changes an existing install.
+  const [chosenMode, setChosenMode] = useState<DesktopMode | null>(null);
   const importRef = useRef<HTMLInputElement>(null);
   const fetchDesktop = useCallback(async (signal: AbortSignal): Promise<CachedDesktop> => {
     const response = await fetch(`${apiBase}/api/claude-desktop`, { signal });
@@ -199,6 +279,8 @@ export default function ClaudeDesktop({
     // the established save→reload contract without synchronizing resource data in an effect.
     setProfile(normalized);
     setSavedProfile(cloneProfile(normalized));
+    setVisibility(responseVisibility(payload));
+    setSavedVisibility(responseVisibility(payload));
     setDestinations(Object.fromEntries(payload.models.map(model => [model.route, normalized.assignments[model.route]?.family ?? "opus"])));
     // Fold empty families on load, but only while the user has no stored preference.
     // Doing it here rather than per render means a later move or import can never
@@ -210,7 +292,7 @@ export default function ClaudeDesktop({
     }
     writeSessionListCacheEntry(cacheKey, next);
     return next;
-  }, [apiBase, cacheKey, t, setDestinations, setProfile, setSavedProfile]);
+  }, [apiBase, cacheKey, t, setDestinations, setProfile, setSavedProfile, setVisibility, setSavedVisibility]);
 
   const desktopResource = useDataSurface<CachedDesktop>(
     resourceKey,
@@ -234,76 +316,88 @@ export default function ClaudeDesktop({
     : {} as Record<string, Family>;
   const destinations = Object.keys(draftDestinations).length > 0 ? draftDestinations : resourceDestinations;
 
-  useEffect(() => {
-    if (!onPortChange) return;
-    if (typeof data?.port === "number") {
-      onPortChange(data.port);
-      return;
-    }
-    // Cold failure with no port: stop the parent subtitle from claiming "Loading…" forever.
-    if (loadState.kind === "failed-cold") onPortChange(null);
-  }, [data?.port, loadState.kind, onPortChange]);
-
+  const visibility = draftVisibility === undefined ? responseVisibility(data) : draftVisibility;
+  const savedVisibility = savedDraftVisibility === undefined ? responseVisibility(data) : savedDraftVisibility;
   const dirty = useMemo(
-    () => profile !== null && savedProfile !== null && JSON.stringify(profile) !== JSON.stringify(savedProfile),
-    [profile, savedProfile],
+    () => (profile !== null && savedProfile !== null && JSON.stringify(profile) !== JSON.stringify(savedProfile))
+      || !sameVisibility(visibility, savedVisibility),
+    [profile, savedProfile, visibility, savedVisibility],
   );
+
+  // #8165: an unavailable route the draft no longer assigns is gone from every list at once,
+  // before the save reloads the server's model list without it.
+  const models = useMemo(() => (data && profile ? listedDesktopModels(data.models, profile) : []), [data, profile]);
 
   const modelsByFamily = useMemo(() => {
     const grouped = Object.fromEntries(FAMILIES.map(family => [family, [] as DesktopModel[]])) as Record<Family, DesktopModel[]>;
-    if (!data || !profile) return grouped;
-    for (const model of data.models) grouped[profile.assignments[model.route]?.family ?? "opus"].push(model);
+    if (!profile) return grouped;
+    for (const model of models) grouped[profile.assignments[model.route]?.family ?? "opus"].push(model);
     return grouped;
-  }, [data, profile]);
+  }, [models, profile]);
 
-  const effectiveDefaults = useMemo(() => {
-    const result = {} as Record<Family, string | null>;
-    for (const family of FAMILIES) {
-      const active = modelsByFamily[family].filter(model => model.available).map(model => model.route).sort();
-      const stored = profile?.defaults[family] ?? null;
-      result[family] = stored && active.includes(stored) ? stored : (active[0] ?? null);
-    }
-    return result;
-  }, [modelsByFamily, profile]);
+  const effectiveDefaults = useMemo(
+    () => profile
+      ? effectiveFamilyDefaults(models, profile)
+      : { opus: null, fable: null, sonnet: null, haiku: null } as Record<Family, string | null>,
+    [models, profile],
+  );
 
   // The status poll is a separate resource: visibility pauses it without unmounting the
   // profile editor, which keeps its drafts intact across Code/Desktop tab switches.
   const statusCacheKey = `ocx.claude-desktop.status.v1:${apiBase}`;
   const statusResourceKey = `claude-desktop-status:${apiBase}`;
   const cachedStatusEntry = readSessionListCacheEntry<DesktopStatus>(statusCacheKey);
+  const cachedStatus = cachedStatusEntry && isDesktopStatus(cachedStatusEntry.data)
+    ? cachedStatusEntry.data
+    : null;
   const statusResource = useDataSurface<DesktopStatus>(
     statusResourceKey,
     [apiBase],
     async (signal) => {
       const response = await fetch(`${apiBase}/api/claude-desktop/status`, { signal });
-      const next = await readJsonIfOk<DesktopStatus>(response);
-      if (!next) throw new Error("Claude Desktop status unavailable");
+      const next = await readJsonIfOk<unknown>(response);
+      if (!isDesktopStatus(next)) throw new Error("Claude Desktop status unavailable");
       writeSessionListCacheEntry(statusCacheKey, next);
       return next;
     },
     // Polled, so no staleAfterMs: the cadence already keeps it fresh.
-    { isEmpty: () => false, pollMs: 5000, enabled: active, initialData: cachedStatusEntry?.data ?? undefined },
+    { isEmpty: () => false, pollMs: 5000, enabled: active, initialData: cachedStatus ?? undefined },
   );
   const statusState = statusResource.state;
-  const status = statusState.data ?? cachedStatusEntry?.data ?? null;
+  const status = statusState.data ?? cachedStatus;
   const statusFailed = statusState.showError;
+  const modeKnown = status !== null;
+  const modePickable = modeKnown || statusFailed;
+  const effectiveMode: DesktopMode = status?.mode ?? "gateway";
+  const selectedMode: DesktopMode = chosenMode ?? effectiveMode;
+  const modeDirty = modeKnown && selectedMode !== effectiveMode;
 
-  const moveModel = (route: string, family: Family) => {
-    if (!profile || profile.assignments[route]?.family === family) return;
-    setProfile(current => {
-      if (!current) return current;
-      const previous = current.assignments[route];
-      if (!previous || previous.family === family) return current;
-      const assignments = { ...current.assignments, [route]: { ...previous, family } };
-      const defaults = { ...current.defaults };
-      if (defaults[previous.family] === route) {
-        defaults[previous.family] = Object.keys(assignments)
-          .filter(key => key !== route && assignments[key].family === previous.family)
-          .sort()[0] ?? null;
-      }
-      if (defaults[family] === null) defaults[family] = route;
-      return { ...current, assignments, defaults };
-    });
+  // Post-PUT mirror: the bindings endpoint returns the full map, so the card renders
+  // it immediately instead of waiting on the 5s status poll. A status payload whose
+  // bindings differ (another writer, or the poll confirming the save) retakes ownership.
+  const statusBindings = status?.firstParty?.modelBindings;
+  const statusBindingsJson = statusBindings ? JSON.stringify(statusBindings) : null;
+  const [bindingsOverride, setBindingsOverride] = useState<Record<string, string> | null>(null);
+  const [seenBindingsJson, setSeenBindingsJson] = useState(statusBindingsJson);
+  if (seenBindingsJson !== statusBindingsJson) {
+    setSeenBindingsJson(statusBindingsJson);
+    setBindingsOverride(null);
+  }
+  const firstPartyBindings = bindingsOverride ?? statusBindings ?? {};
+  const pickerSuggestions = useMemo(() => status?.firstParty?.pickerSuggestions ?? [], [status]);
+
+  /** Drop unavailable assignments from the draft; Save writes it through the existing profile PUT. */
+  const removeUnavailable = (routes: string[]) => {
+    if (!profile || routes.length === 0) return;
+    const removed = removalRoutes(profile, routes, data?.models ?? []);
+    setProfile(current => current && removeAssignments(current, routes, data?.models ?? []));
+    setAnnouncement(t("claudeDesktop.removedUnavailable", { n: removed.length }));
+  };
+
+  const moveModel = (route: string, family: Family, makeDefault = false) => {
+    if (!profile) return;
+    if (!makeDefault && profile.assignments[route]?.family === family) return;
+    setProfile(current => current && assignFamily(current, route, family, makeDefault));
     setDestinations(current => ({ ...current, [route]: family }));
     setAnnouncement(t("claudeDesktop.moved", { route, family: t(FAMILY_KEYS[family]) }));
   };
@@ -324,14 +418,19 @@ export default function ClaudeDesktop({
       const response = await fetch(`${apiBase}/api/claude-desktop`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ profile }),
+        body: JSON.stringify({ profile, visibility: normalizeVisibility(visibility) }),
       });
       await readJsonOrThrow<{ error?: string }>(response, t("claudeDesktop.saveFailed"));
       setSavedProfile(cloneProfile(profile));
+      setSavedVisibility(normalizeVisibility(visibility));
 
       if (applyAfter) {
         setPending("apply");
-        const applyResponse = await fetch(`${apiBase}/api/claude-desktop/apply`, { method: "POST" });
+        const applyResponse = await fetch(`${apiBase}/api/claude-desktop/apply`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: selectedMode }),
+        });
         const applyBody = await readJsonOrThrow<{ error?: string; saved?: boolean; warning?: string }>(
           applyResponse,
           t("claudeDesktop.applyFailed"),
@@ -346,6 +445,7 @@ export default function ClaudeDesktop({
           setMessage({ tone: "ok", text: t("claudeDesktop.savedApplied") });
           setAnnouncement(t("claudeDesktop.savedAppliedAnnounce"));
         }
+        setChosenMode(null);
       } else {
         setMessage({ tone: "ok", text: t("claudeDesktop.saved") });
         setAnnouncement(t("claudeDesktop.savedAnnounce"));
@@ -404,24 +504,81 @@ export default function ClaudeDesktop({
   if (loadState.kind === "failed-cold") {
     const reason = loadState.error instanceof Error ? loadState.error.message : t("claudeDesktop.loadFail");
     return (
-      <div className="claude-desktop-error">
-        <Notice tone="err">{reason}</Notice>
-        <button type="button" className="btn btn-ghost" onClick={() => desktopResource.refresh()}>{t("claudeDesktop.retry")}</button>
-      </div>
+      <RetryNotice
+        className="claude-desktop-error"
+        message={reason}
+        onRetry={() => desktopResource.refresh()}
+        retryLabel={t("claudeDesktop.retry")}
+        inline={false}
+      />
     );
   }
   if (!data || !profile) return null;
 
+  const defaultRoute = roleValue(profile, effectiveDefaults, "opus");
+  const quickRoute = roleValue(profile, effectiveDefaults, "haiku");
+  const modelByRoute = new Map(models.map(model => [model.route, model]));
+  /** Options for one role: available models minus the other role's route, plus a stored choice that went unavailable. */
+  const roleSelectOptions = (value: string, exclude: string, allowUnset: boolean) => {
+    const baseOptions = withStaleSelectOption(
+      roleOptions(models, exclude || null).map(model => ({ value: model.route, label: model.label })),
+      value,
+      {
+        placement: "prepend",
+        formatLabel: route => {
+          const stale = modelByRoute.get(route);
+          return stale?.available === false || !stale ? <UnavailableRouteLabel route={route} t={t} /> : route;
+        },
+      },
+    );
+    if (allowUnset) return [{ value: "", label: t("claudeDesktop.roles.unset") }, ...baseOptions];
+    if (!value) return [{ value: "", label: t("claudeDesktop.roles.pick") }, ...baseOptions];
+    return baseOptions;
+  };
+  /** The full text of a role's current choice, for the trigger's tooltip when it is truncated. */
+  const roleTitle = (value: string): string | undefined => {
+    if (!value) return undefined;
+    const model = modelByRoute.get(value);
+    return model?.available ? model.label : t("claudeDesktop.roles.unavailableOption", { route: value });
+  };
+  const listed = roleListOrder(models, defaultRoute || null, quickRoute || null);
+  const removable = removableUnavailableRoutes(models, profile);
+  const haikuEmpty = familySize(models, profile, "haiku") === 0;
+  const noneVisible = visibilityCounts(models, visibility).selected === 0 && models.some(model => model.available);
+  // Saved but not yet written: Desktop's list differs from what the saved selection produces.
+  const savedPreview = Array.isArray(data.rendered) ? applyPreview(desiredDesktopList(data.rendered, savedVisibility), status?.appliedModels ?? null) : null;
+  const pendingApply = effectiveMode === "gateway" && !!savedPreview && (savedPreview.added.length > 0 || savedPreview.removed.length > 0);
+
   return (
     <>
-      {/* Title/subtitle live on Claude.tsx above the Code/Desktop strip. */}
       <div className="claude-desktop-toolbar">
-        <div className="claude-profile-tools">
-          <input ref={importRef} type="file" accept="application/json,.json" hidden onChange={event => void importProfile(event)} />
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => importRef.current?.click()}>{t("claudeDesktop.importJson")}</button>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={exportProfile}>{t("claudeDesktop.exportJson")}</button>
-        </div>
+        <p className="claude-panel-lead">{t("claudeDesktop.subtitle", { port: data.port })}</p>
       </div>
+
+      <fieldset className="claude-mode-picker" disabled={pending !== null || !modePickable}>
+        <legend>{t("claudeDesktop.mode.legend")}</legend>
+        {DESKTOP_MODES.map(mode => (
+          <label key={mode} className={`claude-mode-option${modePickable && selectedMode === mode ? " active" : ""}`}>
+            <input
+              type="radio"
+              name="claude-desktop-mode"
+              value={mode}
+              checked={modePickable && selectedMode === mode}
+              onChange={() => setChosenMode(mode)}
+            />
+            <span className="claude-mode-title">
+              {mode === "first-party" ? t("claudeDesktop.mode.firstParty") : t("claudeDesktop.mode.gateway")}
+              {mode === "gateway" && <span className="claude-mode-default">{t("claudeDesktop.mode.defaultBadge")}</span>}
+              {modeKnown && effectiveMode === mode && <span className="claude-mode-current">{t("claudeDesktop.mode.current")}</span>}
+            </span>
+            <span className="claude-mode-hint">
+              {mode === "first-party" ? t("claudeDesktop.mode.firstPartyHint") : t("claudeDesktop.mode.gatewayHint")}
+            </span>
+          </label>
+        ))}
+        {selectedMode === "first-party" && <p className="claude-mode-risk" role="note">{t("claudeDesktop.mode.firstPartyRisk")}</p>}
+        {modeDirty && <span className="claude-mode-switch-note">{t("claudeDesktop.mode.switchNote")}</span>}
+      </fieldset>
 
       {/* Always mount the bar (pending strut when status is still cold) so a late /status
           response cannot insert a full row under the title and shove the lanes down. */}
@@ -433,9 +590,9 @@ export default function ClaudeDesktop({
               ? "pending"
               : !status.desiredEnabled
                 ? "not-applied"
-              : status.activeProfile === false
+              : effectiveMode === "gateway" && status.activeProfile === false
                 ? "not-applied"
-                : status.stale
+                : status.stale || (status.applied && pendingApply)
                   ? "stale"
                   : status.applied
                     ? "applied"
@@ -443,9 +600,10 @@ export default function ClaudeDesktop({
         }`}
         aria-busy={(!status && !statusFailed) || undefined}
       >
-        <span className="claude-status-dot" />
+        <span className="claude-status-dot" aria-hidden="true" />
         {/* Desktop serving another profile outranks content drift: stale config that is
-            read still works, a config that is never read does not. */}
+            read still works, a config that is never read does not. First-party never
+            writes a Desktop profile, so that check only applies in gateway mode. */}
         <span>
           {statusFailed && !status
             ? t("claudeDesktop.loadFail")
@@ -453,14 +611,23 @@ export default function ClaudeDesktop({
               ? t("claudeDesktop.loading")
               : !status.desiredEnabled
                 ? t("claudeDesktop.status.disabled")
-              : status.activeProfile === false
+              : effectiveMode === "gateway" && status.activeProfile === false
                 ? t("claudeDesktop.status.notActiveProfile")
                 : status.stale
                   ? t("claudeDesktop.status.stale")
+                  : status.applied && pendingApply
+                    ? t("claudeDesktop.status.pendingApply")
                   : status.applied
-                    ? t("claudeDesktop.status.applied")
+                    ? effectiveMode === "first-party" ? t("claudeDesktop.status.appliedFirstParty") : t("claudeDesktop.status.applied")
                     : t("claudeDesktop.status.notApplied")}
         </span>
+        {status?.firstParty && effectiveMode === "first-party" && status.desiredEnabled && (
+          <span className="claude-status-health">
+            {status.firstParty.interceptRunning
+              ? t("claudeDesktop.firstParty.proxyRunning", { port: status.firstParty.proxyPort })
+              : <ClaudeInterceptStart apiBase={apiBase} reason={status.firstParty.interceptReason} port={status.firstParty.proxyPort} onStarted={() => statusResource.refresh()} />}
+          </span>
+        )}
         {status?.health.lastRequestAt && (
           <span className="claude-status-health">
             {t("claudeDesktop.health.lastRequest")}:{" "}
@@ -472,29 +639,178 @@ export default function ClaudeDesktop({
             {t("claudeDesktop.health.stats", { count: status.health.requestCount, errors: status.health.errorCount })}
           </span>
         )}
+        {/* One row for both answers: whether Desktop runs the profile, and whether the
+            profile on screen is saved. The actions stay with the state they change. */}
+        <span className="claude-status-actions">
+          <span className={`claude-dirty${dirty ? " active" : ""}`}>{dirty ? t("claudeDesktop.unsaved") : t("claudeDesktop.upToDate")}</span>
+          <span className="claude-save-actions">
+            <button type="button" className="btn btn-ghost btn-sm" disabled={!dirty || noneVisible || pending !== null} onClick={() => void save(false)}>
+              {pending === "save" ? t("claudeDesktop.saving") : t("common.save")}
+            </button>
+            <button type="button" className="btn btn-primary btn-sm" disabled={noneVisible || pending !== null} onClick={() => void save(true)}>
+              {pending === "apply" ? t("claudeDesktop.applying") : pending === "save" ? t("claudeDesktop.saving") : status?.desiredEnabled === false ? t("claudeDesktop.enableApply") : modeDirty ? t("claudeDesktop.switchModeApply") : t("claudeDesktop.saveApply")}
+            </button>
+          </span>
+        </span>
       </div>
+      {status?.riskWarning && selectedMode !== "first-party" && <p className="claude-mode-risk" role="note">{t("claudeDesktop.mode.firstPartyRisk")}</p>}
 
       <div className="sr-only" aria-live="polite" aria-atomic="true">{announcement}</div>
       {message && <Notice tone={message.tone}>{message.text}</Notice>}
       {loadState.showError && <Notice tone="err">{t("claudeDesktop.loadFail")}</Notice>}
       {statusFailed && status && <Notice tone="err">{t("claudeDesktop.loadFail")}</Notice>}
 
-      <div className="claude-profile-bar">
-        <span className={`claude-dirty${dirty ? " active" : ""}`}>{dirty ? t("claudeDesktop.unsaved") : t("claudeDesktop.upToDate")}</span>
-        <div className="claude-save-actions">
-          <button type="button" className="btn btn-ghost" disabled={!dirty || pending !== null} onClick={() => void save(false)}>
-            {pending === "save" ? t("claudeDesktop.saving") : t("common.save")}
-          </button>
-          <button type="button" className="btn btn-primary" disabled={pending !== null} onClick={() => void save(true)}>
-            {pending === "apply" ? t("claudeDesktop.applying") : pending === "save" ? t("claudeDesktop.saving") : status?.desiredEnabled === false ? t("claudeDesktop.enableApply") : t("claudeDesktop.saveApply")}
-          </button>
-        </div>
-      </div>
+      {effectiveMode === "first-party" && (
+        status?.firstParty?.picker && (
+          <ClaudeDesktopPicker
+            key={`${status.firstParty.picker.reason}:${status.firstParty.picker.desired}:${status.firstParty.picker.effective}:${status.firstParty.picker.models}:${status.firstParty.picker.hint ?? ""}`}
+            apiBase={apiBase}
+            picker={status.firstParty.picker}
+            pickerReason={status.firstParty.pickerReason}
+            pickerFailurePort={status.firstParty.pickerFailurePort}
+            onUpdated={() => void statusResource.refresh()}
+          />
+        )
+      )}
 
-      {data.models.length === 0 && (
+      {effectiveMode === "first-party" && (
+        <ClaudeFirstPartyBindings
+          apiBase={apiBase}
+          bindings={firstPartyBindings}
+          suggestions={pickerSuggestions}
+          models={models}
+          onSaved={next => {
+            setBindingsOverride(next);
+            void statusResource.refresh();
+          }}
+        />
+      )}
+
+      {models.length === 0 && (
         <EmptyState title={t("claudeDesktop.emptyTitle")}>{t("claudeDesktop.emptyHint")}</EmptyState>
       )}
 
+      {models.length > 0 && (
+        <section className="card claude-desktop-roles" aria-labelledby="claude-desktop-roles-title">
+          <h3 className="claude-desktop-section-title" id="claude-desktop-roles-title">{t("claudeDesktop.roles.title")}</h3>
+          {effectiveMode === "first-party" && <p className="claude-desktop-roles-scope">{t("claudeDesktop.roles.gatewayScope")}</p>}
+          <SettingRow
+            variant="legacy"
+            label={t("claudeDesktop.roles.default")}
+            hint={t("claudeDesktop.roles.defaultDesc")}
+            control={
+              <Select
+                value={defaultRoute}
+                options={roleSelectOptions(defaultRoute, quickRoute, false)}
+                onChange={route => { if (route) moveModel(route, "opus", true); }}
+                label={t("claudeDesktop.roles.default")}
+                title={roleTitle(defaultRoute)}
+                disabled={pending !== null}
+                style={{ minWidth: 240 }}
+                align="right"
+                portal
+              />
+            }
+          />
+          <SettingRow
+            variant="legacy"
+            label={t("claudeDesktop.roles.quick")}
+            hint={t("claudeDesktop.roles.quickDesc")}
+            control={
+              <Select
+                value={quickRoute}
+                options={roleSelectOptions(quickRoute, defaultRoute, haikuEmpty)}
+                onChange={route => { if (route) moveModel(route, "haiku", true); }}
+                label={t("claudeDesktop.roles.quick")}
+                title={roleTitle(quickRoute)}
+                disabled={pending !== null}
+                style={{ minWidth: 240 }}
+                align="right"
+                portal
+              />
+            }
+          />
+        </section>
+      )}
+
+      {/* Always mounted: Import/Export must stay reachable with an empty catalog, as they were in the toolbar. */}
+      <section className="claude-desktop-list" aria-labelledby="claude-desktop-list-title">
+          <div className="claude-desktop-list-head">
+            <h3 className="claude-desktop-section-title" id="claude-desktop-list-title">
+              {t("claudeDesktop.roles.listTitle")}
+              <span className="count">{models.length}</span>
+            </h3>
+            <div className="claude-profile-tools">
+              <input ref={importRef} type="file" accept="application/json,.json" hidden onChange={event => void importProfile(event)} />
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => importRef.current?.click()}>{t("claudeDesktop.importJson")}</button>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={exportProfile}>{t("claudeDesktop.exportJson")}</button>
+              {removable.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={pending !== null}
+                  onClick={() => removeUnavailable(removable)}
+                >
+                  {t("claudeDesktop.removeAllUnavailable", { n: removable.length })}
+                </button>
+              )}
+            </div>
+          </div>
+          {models.length > 0 && <p className="claude-desktop-list-hint">{t("claudeDesktop.roles.listHint")}</p>}
+          {models.length > 0 && (
+            <ClaudeDesktopVisibility
+              models={listed}
+              visibility={visibility}
+              onChange={setVisibility}
+              rendered={Array.isArray(data.rendered) ? data.rendered : []}
+              appliedModels={effectiveMode === "gateway" ? status?.appliedModels ?? null : null}
+              disabled={pending !== null}
+              badges={model => {
+                const context = formatContextWindow(model.contextWindow, t);
+                return (
+                  <>
+                    {model.route === defaultRoute && <span className="claude-row-default">{t("claudeDesktop.defaultBadge")}</span>}
+                    {model.route === quickRoute && <span className="claude-row-default claude-row-quick">{t("claudeDesktop.roles.quickBadge")}</span>}
+                    {context && <span className="claude-model-context">{context}</span>}
+                    {model.supports1m === true && <span className="claude-1m-chip">{t("claudeDesktop.supports1m")}</span>}
+                    {!model.available && <StatusPill surface="legacy" tone="muted">{t("claudeDesktop.unavailable")}</StatusPill>}
+                  </>
+                );
+              }}
+            />
+          )}
+      </section>
+
+      {/* The family lanes stay mounted while folded: drag, move, search and per-family defaults
+          keep working, and the summary carries every warning so nothing actionable hides. */}
+      <details
+        className="claude-desktop-advanced"
+        open={advancedOpen}
+        onToggle={event => setAdvancedOpen((event.currentTarget as HTMLDetailsElement).open)}
+      >
+        <summary>
+          <span className="claude-desktop-advanced-title">
+            <IconChevron className="ocx-chevron" width={14} height={14} aria-hidden="true" style={{ transform: advancedOpen ? "rotate(90deg)" : "none" }} />
+            {t("claudeDesktop.advanced.title")}
+          </span>
+          <span className="claude-desktop-advanced-chips">
+            {FAMILIES.map(family => {
+              const count = modelsByFamily[family].length;
+              const stored = profile.defaults[family];
+              const shown = effectiveDefaults[family];
+              return (
+                <span key={family} className="claude-desktop-advanced-chip">
+                  <b>{t(FAMILY_KEYS[family])}</b>
+                  {shown ? <code title={shown}>{shown}</code> : <span>{t("claudeDesktop.advanced.empty")}</span>}
+                  {count > 0 && <span className="claude-desktop-advanced-count">{count}</span>}
+                  {count > 0 && stored === null && <span className="claude-default-needed">{t("claudeDesktop.chooseDefault")}</span>}
+                  {shown && stored !== null && shown !== stored && <span className="claude-default-needed">{t("claudeDesktop.temporaryDefault")}</span>}
+                </span>
+              );
+            })}
+          </span>
+        </summary>
+        <p className="claude-desktop-advanced-desc">{t("claudeDesktop.advanced.desc")}</p>
       <div className="ocx-group-stack" aria-label={t("claudeDesktop.assignmentsLabel")}>
         {FAMILIES.map(family => {
           // Render-only narrowing: the lane header, effectiveDefaults and every assignment keep
@@ -520,7 +836,7 @@ export default function ClaudeDesktop({
                   type="button"
                   className="ocx-group-toggle"
                   aria-expanded={!isCollapsed}
-                  aria-controls={`claude-lane-body-${family}`}
+                  aria-controls={!isCollapsed ? `claude-lane-body-${family}` : undefined}
                   onClick={() => toggleFamily(family)}
                 >
                   <IconChevron
@@ -553,7 +869,7 @@ export default function ClaudeDesktop({
                 className="input claude-lane-search"
                 type="search"
                 placeholder={t("models.search")}
-                aria-label={t("models.search")}
+                aria-label={`${t("models.search")} — ${t(FAMILY_KEYS[family])}`}
                 value={laneSearch[family] ?? ""}
                 onChange={event => {
                   const next = event.target.value;
@@ -589,7 +905,7 @@ export default function ClaudeDesktop({
                       type="button"
                       className="claude-model-summary"
                       aria-expanded={rowOpen}
-                      aria-controls={`claude-model-body-${model.route}`}
+                      aria-controls={rowOpen ? `claude-model-body-${model.route}` : undefined}
                       onClick={() => setOpenRows(current => ({ ...current, [model.route]: !rowOpen }))}
                     >
                       <IconChevron
@@ -616,9 +932,9 @@ export default function ClaudeDesktop({
                       {profile.defaults[family] === model.route && (
                         <span className="claude-row-default">{t("claudeDesktop.defaultBadge")}</span>
                       )}
-                      <span className={`badge ${model.available ? "badge-green" : "badge-muted"}`}>
+                      <StatusPill surface="legacy" tone={model.available ? "ok" : "muted"}>
                         {model.available ? t("claudeDesktop.available") : t("claudeDesktop.unavailable")}
-                      </span>
+                      </StatusPill>
                     </button>
 
                     {rowOpen && (
@@ -643,17 +959,40 @@ export default function ClaudeDesktop({
                       {t("claudeDesktop.useAsDefault", { family: t(FAMILY_KEYS[family]) })}
                     </label>
 
+                    {!model.available && assignment && (
+                      <div className="claude-remove-row">
+                        <span className="claude-remove-hint">
+                          {(() => {
+                            // A tier's default must be available, so removing the default of a tier
+                            // with no available member also clears the tier's other stale routes.
+                            const others = removalRoutes(profile, [model.route], models).length - 1;
+                            return others > 0
+                              ? t("claudeDesktop.removeUnavailableTierHint", { n: others })
+                              : t("claudeDesktop.removeUnavailableHint");
+                          })()}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          disabled={pending !== null}
+                          onClick={() => removeUnavailable([model.route])}
+                        >
+                          {t("claudeDesktop.removeUnavailable")}
+                        </button>
+                      </div>
+                    )}
+
                     <div className="claude-move-row">
                       <label htmlFor={`move-${model.route}`}>{t("claudeDesktop.moveTo")}</label>
-                      <select
+                      <Select
                         id={`move-${model.route}`}
-                        className="input"
+                        fullWidth
+                        triggerClassName="h-[34px] py-1"
                         value={destination}
                         disabled={!model.available}
-                        onChange={event => setDestinations(current => ({ ...current, [model.route]: event.target.value as Family }))}
-                      >
-                        {FAMILIES.map(option => <option key={option} value={option}>{t(FAMILY_KEYS[option])}</option>)}
-                      </select>
+                        onChange={next => setDestinations(current => ({ ...current, [model.route]: next as Family }))}
+                        options={FAMILIES.map(option => ({ value: option, label: t(FAMILY_KEYS[option]) }))}
+                      />
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
@@ -684,6 +1023,7 @@ export default function ClaudeDesktop({
           );
         })}
       </div>
+      </details>
     </>
   );
 }

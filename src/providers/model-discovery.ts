@@ -1,5 +1,8 @@
+import { extractWorkBuddyModels } from "./workbuddy-models";
 import type { OcxProviderConfig } from "../types";
+import { providerSkipsInvalidModelRows } from "./model-discovery-config";
 import {
+  CODEX_ROSTER_DISCOVERY_CLIENT_VERSION,
   isValidModelDiscoveryModelId,
   MODEL_DISCOVERY_MAX_MODEL_ID_LENGTH,
   MODEL_DISCOVERY_MAX_MODELS,
@@ -9,7 +12,6 @@ export {
   isValidModelDiscoveryModelId,
   MODEL_DISCOVERY_MAX_MODEL_ID_LENGTH,
   MODEL_DISCOVERY_MAX_MODELS,
-  MODEL_DISCOVERY_MAX_RESPONSE_BYTES,
 } from "./model-discovery-limits";
 import {
   getProviderRegistryEntry,
@@ -23,11 +25,22 @@ import {
 
 const MODEL_DISCOVERY_MAX_FILTER_VALUES = 256;
 const MODEL_DISCOVERY_MAX_FILTER_STRING_LENGTH = 1_024;
+const TRAILING_SLASHES = /\/+$/;
+const TRAILING_MODELS = /\/models$/;
+
+const CODEX_CATALOG_SPEC: ProviderModelDiscoverySpec = {
+  query: { client_version: CODEX_ROSTER_DISCOVERY_CLIENT_VERSION },
+  envelopeKey: "models",
+  idField: "slug",
+};
 
 export interface ResolvedProviderModelDiscovery {
+  profile?: "codex-catalog";
   spec?: ProviderModelDiscoverySpec;
   maxResponseBytes: number;
   maxModels: number;
+  /** Operator opt-in `providers.<name>.modelDiscovery.skipInvalidRows`; absent means strict. */
+  skipInvalidRows?: true;
 }
 
 export type ProviderModelsApiItem = Record<string, unknown> & { id: string };
@@ -38,17 +51,24 @@ export type ModelDiscoveryResponseFailure =
   | "invalid_shape"
   | "too_many_models";
 
-export type BoundedDiscoveryJsonResult =
+type BoundedDiscoveryJsonResult =
   | { ok: true; value: unknown }
   | { ok: false; reason: "response_too_large" | "invalid_json" };
 
 export type ProviderModelItemsResult =
-  | { ok: true; items: ProviderModelsApiItem[]; rawCount: number }
-  | { ok: false; reason: "invalid_shape" | "too_many_models" };
+  | { ok: true; items: ProviderModelsApiItem[]; rawCount: number; skippedInvalidRows?: number }
+  | { ok: false; reason: "invalid_shape" | "too_many_models"; diagnostic?: string };
 
-export type ModelEnvelopeRowsResult =
+type ModelEnvelopeRowsResult =
   | { ok: true; rows: unknown[] }
   | { ok: false; reason: "invalid_shape" | "too_many_models" };
+
+/** Build the default OpenAI-compatible model-discovery URL from a configured baseUrl. */
+export function providerModelsUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(TRAILING_SLASHES, "");
+  const withoutEndpoint = trimmed.replace(TRAILING_MODELS, "");
+  return `${withoutEndpoint}/models`;
+}
 
 function positiveIntegerAtMost(value: number | undefined, hardLimit: number): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return hardLimit;
@@ -62,6 +82,8 @@ function discoveryPredicateError(predicate: ProviderModelDiscoveryPredicate): st
   if (predicate.path.some(segment => typeof segment !== "string" || !segment.trim() || segment.length > 64)) {
     return "predicate path segments must be nonblank strings up to 64 characters";
   }
+  // One projection is sufficient for providers[].id and avoids combinatorial traversal.
+  if (predicate.path.filter(segment => segment === "*").length > 1) return "predicate path may contain at most one array projection";
   const values = "equalsAny" in predicate
     ? predicate.equalsAny
     : "containsAny" in predicate
@@ -113,6 +135,14 @@ export function providerModelDiscoverySpecError(spec: ProviderModelDiscoverySpec
   if (queryEntries.some(([key, value]) => !key.trim() || key.length > 128 || typeof value !== "string" || value.length > 512)) {
     return "discovery query keys/values exceed their bounds";
   }
+  for (const [field, value] of [
+    ["envelopeKey", spec.envelopeKey],
+    ["idField", spec.idField],
+  ] as const) {
+    if (value !== undefined && (
+      typeof value !== "string" || !value || value !== value.trim() || value.length > 128
+    )) return `${field} must be a nonblank field name up to 128 characters`;
+  }
   for (const [field, value, hardLimit] of [
     ["maxResponseBytes", spec.maxResponseBytes, MODEL_DISCOVERY_MAX_RESPONSE_BYTES],
     ["maxModels", spec.maxModels, MODEL_DISCOVERY_MAX_MODELS],
@@ -121,7 +151,7 @@ export function providerModelDiscoverySpecError(spec: ProviderModelDiscoverySpec
       return `${field} must be a positive integer no greater than ${hardLimit}`;
     }
   }
-  for (const [group, predicates] of Object.entries(spec.filter ?? {})) {
+  for (const [group, predicates] of Object.entries({ ...spec.filter, ...(spec.preferFirst === undefined ? {} : { preferFirst: spec.preferFirst }) })) {
     if (!Array.isArray(predicates) || predicates.length === 0 || predicates.length > 32) {
       return `${group} must contain 1-32 predicates`;
     }
@@ -135,21 +165,25 @@ export function providerModelDiscoverySpecError(spec: ProviderModelDiscoverySpec
 
 export function resolveProviderModelDiscovery(
   providerName: string,
-  provider: Pick<OcxProviderConfig, "baseUrl" | "adapter"> & Partial<Pick<OcxProviderConfig, "authMode">>,
+  provider: Pick<OcxProviderConfig, "baseUrl" | "adapter"> & Partial<Pick<OcxProviderConfig, "authMode" | "modelDiscovery">>,
 ): ResolvedProviderModelDiscovery {
-  // The dashboard permits a canonical preset to be saved under a different name. Recover its
-  // registry-owned discovery policy by transport in that case. The destination helper is limited
-  // to exact fixed-key baseUrl + adapter matches, so custom endpoints, OAuth rows, templates, and
-  // overridable destinations cannot acquire another provider's discovery URL or filter.
+  // The dashboard permits a canonical preset to be saved under a different name.
   const namedEntry = getProviderRegistryEntry(providerName);
   const entry = namedEntry
     ? (providerMatchesRegistryTransport(providerName, provider) ? namedEntry : undefined)
     : registryEntryForProviderDestination(provider);
-  const spec = entry?.modelDiscovery;
+  const codexCatalog = !namedEntry && !entry && provider.modelDiscovery?.profile === "codex-catalog"
+    && provider.authMode !== "oauth" && provider.authMode !== "forward"
+    && ["openai-chat", "openai-responses", "anthropic"].includes(provider.adapter)
+    && /^https?:\/\//i.test(provider.baseUrl.trim());
+  const spec = codexCatalog ? CODEX_CATALOG_SPEC : entry?.modelDiscovery;
   return {
+    ...(codexCatalog ? { profile: "codex-catalog" as const } : {}),
     ...(spec ? { spec } : {}),
     maxResponseBytes: positiveIntegerAtMost(spec?.maxResponseBytes, MODEL_DISCOVERY_MAX_RESPONSE_BYTES),
     maxModels: positiveIntegerAtMost(spec?.maxModels, MODEL_DISCOVERY_MAX_MODELS),
+    // Operator configuration, never registry policy: the registry cannot relax row validation.
+    ...(providerSkipsInvalidModelRows(provider) ? { skipInvalidRows: true as const } : {}),
   };
 }
 
@@ -159,30 +193,8 @@ function appendDiscoveryQuery(url: URL, query: Readonly<Record<string, string>> 
 }
 
 /**
- * Whether a model-discovery request URL is a registry-owned fixed discovery
- * URL — the canonical-URL proof for the transparent fake-IP (Clash/Surge/
- * Mihomo TUN) exception in provider-outbound.
- *
- * The proof is on the FINAL URL, not the provider name: an OAuth/forward name
- * matches any baseUrl by design (`providerMatchesRegistryTransport` returns
- * true regardless of destination), while the bearer is pinned to the registry
- * destination independently in `buildModelsRequest`. Comparing the fetched URL
- * against registry spec URLs keeps a renamed custom row fetching an
- * attacker-controlled URL from gaining the exception.
- *
- * Both spec shapes are covered: an absolute `url` spec matches its own URL
- * (plus the spec's fixed query), and a `path` spec matches the URL it resolves
- * to against the registry's own baseUrl (plus the spec's fixed query) — so the
- * `commandcode` key preset's `path: "models"` proves the same
- * `https://api.commandcode.ai/provider/v1/models` string the `command-code`
- * OAuth `url` spec proves, and the `nebius` `path: "models"` plus
- * `query: { verbose: "true" }` proves
- * `https://api.tokenfactory.nebius.com/v1/models?verbose=true`.
- *
- * Registry-owned fixed query parameters are canonical only on EXACT match:
- * a missing, changed, or additional parameter is not canonical, so `?token=`
- * smuggling on the right origin+path stays rejected. Fragments are never
- * canonical.
+ * Whether a model-discovery request URL is a registry-owned fixed discovery URL — the canonical-URL
+ * proof for the transparent fake-IP (Clash/Surge/ Mihomo TUN) exception in provider-outbound.
  */
 export function isRegistryModelDiscoveryUrl(providerName: string, url: string): boolean {
   const entry = getProviderRegistryEntry(providerName);
@@ -208,11 +220,9 @@ export function isRegistryModelDiscoveryUrl(providerName: string, url: string): 
       && candidate.pathname.replace(/\/+$/, "") === expected.pathname.replace(/\/+$/, "")
       && candidate.search === expected.search;
   };
-  // One shared construction with `resolveProviderModelDiscoveryUrl` below: the
-  // absolute `url` form carries the spec's fixed query (if any), and the `path`
-  // form resolves against the REGISTRY's own baseUrl (never a configured one)
-  // before appending the spec's fixed query. The candidate's own query must
-  // equal the registry-owned query exactly — no subset/superset matching.
+  // One shared construction with `resolveProviderModelDiscoveryUrl` below: the absolute `url` form
+  // carries the spec's fixed query (if any), and the `path` form resolves against the REGISTRY's own
+  // baseUrl (never a configured one) before appending the spec's fixed query.
   if ("url" in spec && spec.url) {
     try {
       return sameUrl(appendDiscoveryQuery(new URL(spec.url), spec.query).toString());
@@ -234,10 +244,10 @@ export function isRegistryModelDiscoveryUrl(providerName: string, url: string): 
   return false;
 }
 
-/** Apply a registry-owned URL/path/query policy to the adapter's normal discovery endpoint. */
+/** Apply the resolved URL/path/query policy to the adapter's normal discovery endpoint. */
 export function resolveProviderModelDiscoveryUrl(
   providerName: string,
-  configuredProvider: Pick<OcxProviderConfig, "baseUrl" | "adapter"> & Partial<Pick<OcxProviderConfig, "authMode">>,
+  configuredProvider: Parameters<typeof resolveProviderModelDiscovery>[1],
   effectiveBaseUrl: string,
   defaultUrl: string,
 ): string {
@@ -325,12 +335,17 @@ export async function readBoundedDiscoveryJson(
 }
 
 function valueAtPath(item: Record<string, unknown>, path: readonly string[]): unknown {
-  let current: unknown = item;
-  for (const segment of path) {
+  const visit = (current: unknown, index: number): unknown => {
+    if (index === path.length) return current;
+    const segment = path[index];
+    if (segment === "*") {
+      if (!Array.isArray(current)) return undefined;
+      return current.slice(0, MODEL_DISCOVERY_MAX_FILTER_VALUES).map(value => visit(value, index + 1));
+    }
     if (current === null || typeof current !== "object" || Array.isArray(current)) return undefined;
-    current = (current as Record<string, unknown>)[segment];
-  }
-  return current;
+    return visit((current as Record<string, unknown>)[segment!], index + 1);
+  };
+  return visit(item, 0);
 }
 
 function comparableScalar(value: unknown, caseInsensitive: boolean): ProviderModelDiscoveryScalar | undefined {
@@ -378,7 +393,7 @@ function predicateMatches(item: ProviderModelsApiItem, predicate: ProviderModelD
   )));
 }
 
-export function providerModelMatchesDiscoveryFilter(
+function providerModelMatchesDiscoveryFilter(
   item: ProviderModelsApiItem,
   filter: ProviderModelDiscoveryFilter | undefined,
 ): boolean {
@@ -406,36 +421,8 @@ export function extractModelEnvelopeRows(
   return { ok: true, rows };
 }
 
-/** Validate, bound, deduplicate, and declaratively filter OpenAI `{data:[...]}` or top-level arrays (Together `#617`). */
-/**
- * Metadata a sibling `models[]` array may contribute to an ALREADY-ADMITTED
- * `data[]` row (#1797).
- *
- * llama.cpp serves a dual-envelope body: an Ollama-style `models[]` array
- * carrying `capabilities` alongside the OpenAI-style `data[]` array carrying
- * `meta`, so the two halves of one model's metadata never meet and a server
- * that truthfully advertises "multimodal" produced an image-blind row.
- *
- * Two boundaries make this safe, and both were added after review found the
- * first attempt unsound:
- *
- * 1. It runs AFTER admission filtering. Enriching first let a sibling supply
- *    the exact field a provider filter requires — reproduced against the real
- *    Chutes policy, where a row lacking `supported_features: ["tools"]` was
- *    admitted once a same-id sibling provided it. Enrichment may change what is
- *    KNOWN about a model, never WHICH models are published.
- * 2. Only the capability keys #1797 needs are copied. A blanket "fill every
- *    absent key" made the untrusted `models[]` array a way into any field the
- *    pipeline consumes.
- *
- *    The list deliberately EXCLUDES `supported_features` and `features`, even
- *    though both are capability-shaped: they are the two keys real provider
- *    filters test (`registry.ts:1591` requires `supported_features` to contain
- *    "tools"; `registry.ts:1883` tests `features.tool_use`). Ordering already
- *    prevents a sibling from flipping an admission verdict, but a key that is
- *    both enrichable and filter-relevant is one refactor away from becoming a
- *    bypass again. #1797 does not need them.
- */
+/** Validate, bound, deduplicate, and filter the declared envelope or a top-level array (Together `#617`). */
+/** Metadata a sibling `models[]` array may contribute to an ALREADY-ADMITTED `data[]` row. */
 const SIBLING_ENRICHABLE_KEYS = new Set(["capabilities", "modalities", "input_modalities"]);
 
 type SiblingIndex = Map<string, Record<string, unknown> | null>;
@@ -477,49 +464,80 @@ function plainObject(value: unknown): Record<string, unknown> | null {
     ? value as Record<string, unknown>
     : null;
 }
+
+/** Why one envelope row cannot become a model, phrased without any row content. */
+function invalidRowReason(raw: unknown, idField: string): string | undefined {
+  const row = plainObject(raw);
+  if (!row) return "is not an object";
+  const id = row[idField];
+  if (isValidModelDiscoveryModelId(id)) return undefined;
+  return typeof id !== "string" ? "has a non-string id" : !id.trim() ? "has an empty id" : "has an invalid id";
+}
+
+/** Strict discovery rejects a listing with any invalid row; `skipInvalidRows` drops those rows instead. */
 export function extractProviderModelItems(
   value: unknown,
   discovery: ResolvedProviderModelDiscovery,
 ): ProviderModelItemsResult {
   const limit = positiveIntegerAtMost(discovery.maxModels, MODEL_DISCOVERY_MAX_MODELS);
+  if (discovery.spec?.format === "workbuddy") return extractWorkBuddyModels(value, limit);
   let data: unknown[];
   let siblings: SiblingIndex | null = null;
-  if (Array.isArray(value)) {
-    // Together-style top-level /models arrays. Catalog discovery must not treat a stray
-    // `models` key on openai-chat responses as valid — only `data` envelopes or top-level arrays.
+  if (Array.isArray(value) && !discovery.profile) {
+    // Together-style top-level /models arrays. The default contract must not treat a stray
+    // `models` key on openai-chat responses as valid; only a provider spec may opt into it.
     if (value.length > limit) return { ok: false, reason: "too_many_models" };
     data = value;
   } else {
-    const envelope = extractModelEnvelopeRows(value, discovery.maxModels, ["data"]);
+    const envelopeKey = discovery.spec?.envelopeKey ?? "data";
+    const envelope = extractModelEnvelopeRows(value, discovery.maxModels, [envelopeKey]);
     if (!envelope.ok) return envelope;
     data = envelope.rows;
-    siblings = buildSiblingIndex(value, limit);
+    siblings = envelopeKey === "data" ? buildSiblingIndex(value, limit) : null;
   }
 
   const items: ProviderModelsApiItem[] = [];
+  const preferred: ProviderModelsApiItem[] = [];
   const seen = new Set<string>();
-  for (const raw of data) {
-    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-      return { ok: false, reason: "invalid_shape" };
+  const idField = discovery.spec?.idField ?? "id";
+  const skipInvalidRows = discovery.skipInvalidRows === true;
+  let invalidRows = 0;
+  let firstInvalid = "";
+  for (const [index, raw] of data.entries()) {
+    const invalid = invalidRowReason(raw, idField);
+    if (invalid !== undefined) {
+      if (invalidRows === 0) firstInvalid = `row ${index} ${invalid}`;
+      invalidRows += 1;
+      continue;
     }
-    const id = (raw as { id?: unknown }).id;
-    if (!isValidModelDiscoveryModelId(id)) return { ok: false, reason: "invalid_shape" };
+    // A strict listing is already rejected; keep scanning only to count the invalid rows.
+    if (invalidRows > 0 && !skipInvalidRows) continue;
+    const row = raw as Record<string, unknown>;
+    const id = row[idField] as string;
     const prefix = discovery.spec?.stripIdPrefix;
     let finalId = id;
     if (prefix && finalId.startsWith(prefix)) {
       finalId = finalId.slice(prefix.length);
       if (!isValidModelDiscoveryModelId(finalId)) continue;
     }
-    const item = finalId === id ? raw as ProviderModelsApiItem : { ...(raw as ProviderModelsApiItem), id: finalId };
-    // Admission is decided on the ORIGINAL `data[]` row, before any sibling
-    // enrichment. Merging first let a `models[]` entry supply the very field a
-    // provider filter requires — reproduced against the real Chutes policy,
-    // where a row lacking `supported_features: ["tools"]` was admitted once a
-    // same-id sibling provided it. Enrichment must never change WHICH models
-    // are published, only what is known about an already-admitted one.
+    const item = discovery.profile === "codex-catalog"
+      ? { id: finalId, context_window: row.context_window }
+      : finalId === id && idField === "id" ? row as ProviderModelsApiItem : { ...row, id: finalId };
+    // Admission is decided on the ORIGINAL `data[]` row, before any sibling enrichment.
     if (!providerModelMatchesDiscoveryFilter(item, discovery.spec?.filter) || seen.has(finalId)) continue;
     seen.add(finalId);
-    items.push(siblings ? enrichAdmittedModel(item, siblings) : item);
+    // Preference, like admission, must not be supplied by sibling enrichment.
+    const target = discovery.spec?.preferFirst?.some(predicate => predicateMatches(raw as ProviderModelsApiItem, predicate))
+      ? preferred : items;
+    target.push(siblings ? enrichAdmittedModel(item, siblings) : item);
   }
-  return { ok: true, items, rawCount: data.length };
+  if (invalidRows > 0 && (!skipInvalidRows || items.length + preferred.length === 0)) {
+    return { ok: false, reason: "invalid_shape", diagnostic: `${firstInvalid}; ${invalidRows} of ${data.length} rows invalid` };
+  }
+  return {
+    ok: true,
+    items: [...preferred, ...items],
+    rawCount: data.length,
+    ...(invalidRows > 0 ? { skippedInvalidRows: invalidRows } : {}),
+  };
 }

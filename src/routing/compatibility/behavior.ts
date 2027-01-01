@@ -2,8 +2,10 @@ import { modelRecordValue } from "../../reasoning-effort";
 import { modelInList } from "../../types";
 import type { OcxConfig, OcxProviderConfig } from "../../types";
 import { PROVIDER_REGISTRY } from "../../providers/registry";
+import type { InboundWire } from "../../providers/registry";
 import { fastPolicyForModel, serviceTierSupportFromPolicy } from "../../providers/service-tier";
 import { resolveProviderAuthTransport } from "../../providers/fastwire";
+import { defaultAnthropicCacheRetention } from "../../adapters/anthropic/cache-retention";
 import { localFingerprint } from "../../lab/digest";
 import type { LabBehaviorSource, LabBehaviorValues } from "../../lab/live/types";
 
@@ -14,6 +16,7 @@ export function upstreamProtocolForAdapter(adapter: string): string {
     case "openai-chat":
     case "command-code":
     case "cursor":
+    case "devin":
     case "azure":
     case "azure-openai":
     case "kiro":
@@ -23,6 +26,12 @@ export function upstreamProtocolForAdapter(adapter: string): string {
       return "anthropic-messages";
     case "google":
       return "google-generate";
+    case "agy-acp":
+    case "codex-app-server":
+    case "cursor-acp":
+    case "grok-acp":
+    case "vibe-acp":
+      return "agent-client-protocol";
     default:
       return "openai-responses";
   }
@@ -31,7 +40,7 @@ export function upstreamProtocolForAdapter(adapter: string): string {
 export function surfaceForProtocols(inboundProtocol: string, upstreamProtocol: string): string {
   if (inboundProtocol === "anthropic-messages") return "anthropic-messages-http";
   if (upstreamProtocol === "anthropic-messages") return "responses-http";
-  if (upstreamProtocol === "openai-chat") return "responses-sse";
+  if (upstreamProtocol === "openai-chat" || upstreamProtocol === "agent-client-protocol") return "responses-sse";
   return "responses-http";
 }
 
@@ -39,56 +48,17 @@ function behaviorRow(source: LabBehaviorSource, value: unknown) {
   return { source, value };
 }
 
-/**
- * Membership for the provider's `no*Models`-style lists.
- *
- * Delegates to modelInList so the report matches the wire: every runtime gate these
- * rows describe (openai-chat's sampling/reasoning/tool-choice gates, reasoning-effort's
- * noReasoningModels) matches through modelInList, which also accepts a bare entry for a
- * tagged id. ollama-cloud serves `gpt-oss:120b` and lists the bare `gpt-oss`, so an
- * exact-only check here reported "temperature is sent" on a request that omits it.
- */
+/** Membership for the provider's `no*Models`-style lists. */
 function includesModel(list: string[] | undefined, modelId: string): boolean {
   return modelInList(list, modelId);
 }
 
-/**
- * Per-model override lookup for the nine family-aware report rows.
- *
- * Delegates to modelRecordValue so the report reads these maps the way the
- * runtime does -- own properties only, then the pre-colon family, then a
- * case-folded key. A bare index disagreed on all three: it missed the
- * `gpt-oss` entry ollama-cloud's `gpt-oss:120b` actually resolves, missed a
- * differently-cased key, and walked the prototype chain, so a routed model id
- * of `constructor`/`toString` yielded an Object.prototype function. That last
- * one made buildBehaviorFingerprintV1 throw ("unsupported value type
- * function"); the caller catches it (`src/routing/compatibility/subject.ts:125`)
- * and returns no route, so the subject is silently dropped -- and the linker
- * contract says implementations do not throw.
- *
- * Not every override map belongs here. `modelPreferHostedTools` and
- * `modelOpenRouterRouting` are exact-own at runtime and go through
- * `exactOwnValue` below; widening those to the family would be this same bug
- * with the sign flipped.
- */
+/** Per-model override lookup for the nine family-aware report rows. */
 function modelValue<T>(map: Record<string, T> | undefined, modelId: string): T | undefined {
   return modelRecordValue(map, modelId);
 }
 
-/**
- * Exact, own-property lookup for the two maps the runtime resolves that way.
- *
- * `modelPreferHostedTools` and `modelOpenRouterRouting` are deliberately exact: the
- * adapter reads the first through `hasOwnProperty`
- * (`src/adapters/openai-responses.ts:1001`) and the second through `Object.hasOwn`
- * (`src/providers/openrouter-routing.ts:89`), and the type documents the first as
- * "Exact-model hosted tools" (`src/types.ts:1584`). Sending them through
- * `modelRecordValue` would make the report say a `gpt-oss` entry applies to
- * `gpt-oss:120b` when the adapter will never apply it -- the same divergence this
- * file exists to remove, pointed the other way. A bare index is not the answer
- * either: it walks the prototype chain, which is the bug `modelValue` just fixed.
- * Neither existing primitive is right for these two, so this is the third one.
- */
+/** Exact, own-property lookup for the two maps the runtime resolves that way. */
 function exactOwnValue<T>(map: Record<string, T> | undefined, modelId: string): T | undefined {
   return map !== undefined && Object.hasOwn(map, modelId) ? map[modelId] : undefined;
 }
@@ -110,19 +80,14 @@ function effectiveOpenRouterRouting(effective: OcxProviderConfig, modelId: strin
   return exactOwnValue(effective.modelOpenRouterRouting, modelId) ?? effective.openRouterRouting;
 }
 
-/**
- * Production behavior resolver for route-subject fingerprinting.
- *
- * The caller supplies the already-resolved effective provider config. This is
- * deliberately the same effective config used for routeContext identity so a
- * model wire override cannot disagree with the behavior fingerprint.
- */
+/** Production behavior resolver for route-subject fingerprinting. */
 export function resolveProductionBehaviorValues(
   config: OcxConfig,
   providerName: string,
   modelId: string,
   effective: OcxProviderConfig,
   installationSalt: Uint8Array | string,
+  wire?: { inbound: InboundWire; adapter: string },
 ): LabBehaviorValues | null {
   const provider = config.providers[providerName];
   if (!provider || provider.disabled === true) return null;
@@ -141,12 +106,13 @@ export function resolveProductionBehaviorValues(
   const project = typeof effective.project === "string" && effective.project ? effective.project : null;
   const location = typeof effective.location === "string" && effective.location ? effective.location : null;
   const nativeLocalExec = effective.nativeLocalExec === "on" || effective.unsafeAllowNativeLocalExec === true;
-  const fastPolicy = fastPolicyForModel(effective, modelId, providerName, "responses", provider);
+  const fastPolicy = fastPolicyForModel(effective, modelId, providerName, wire?.inbound, provider, wire?.adapter);
 
   const values: LabBehaviorValues = {
     "wire.adapter": behaviorRow("provider_config", adapter),
     "wire.upstreamProtocol": behaviorRow("provider_config", upstreamProtocol),
     "wire.responsesPath": behaviorRow("provider_config", effective.responsesPath ?? null),
+    "wire.chatCompletionsPath": behaviorRow("provider_config", effective.chatCompletionsPath ?? null),
     "wire.commandCodeVersion": behaviorRow("provider_config", effective.commandCodeVersion ?? null),
     "wire.modelSuffixMode": behaviorRow(
       "provider_config",
@@ -198,6 +164,8 @@ export function resolveProductionBehaviorValues(
         : reasoningEfforts.length > 0 || Boolean(registryEntry?.reasoningEfforts),
     ),
     "reasoning.efforts": behaviorRow("provider_config", reasoningEfforts),
+    // Whether the configured ladder above is what the WIRE uses, or only what the catalog advertises.
+    "reasoning.effortsAuthoritative": behaviorRow("provider_config", effective.modelReasoningEffortsAuthoritative === true),
     "reasoning.defaultEffort": behaviorRow("provider_config", defaultReasoningEffort),
     "reasoning.effortMap": behaviorRow("provider_config", reasoningEffortMap),
     "reasoning.wireFormat": behaviorRow("provider_config", effective.reasoningWireFormat ?? null),
@@ -207,6 +175,9 @@ export function resolveProductionBehaviorValues(
     }),
     "reasoning.replayMode": behaviorRow("provider_config", {
       preserveResponses: effective.preserveResponsesReasoningContent === true,
+      // Dropping replayed reasoning items changes the continuation body, so two routes that
+      // disagree about it are not the same compatibility subject and must not share evidence.
+      dropResponses: effective.dropResponsesReasoningItems === true,
       preserveContent: includesModel(effective.preserveReasoningContentModels, modelId),
       placeholder: includesModel(effective.requiresReasoningPlaceholderModels, modelId),
     }),
@@ -226,7 +197,9 @@ export function resolveProductionBehaviorValues(
     }),
     "tools.builtinNameEscaping": behaviorRow("provider_config", effective.escapeBuiltinToolNames === true),
     "cache.forwarding": behaviorRow("provider_config", effective.promptCacheKey === true),
-    "cache.retention": behaviorRow("global_config", config.cacheRetention ?? "short"),
+    // The wire TTL, not just the setting: an omitted value means 1h on first-party Anthropic.
+    "cache.retention": behaviorRow("global_config", config.cacheRetention
+      ?? (adapter === "anthropic" ? defaultAnthropicCacheRetention(effective) : "short")),
     "anthropic.eofPolicy": behaviorRow("provider_config", effective.anthropicEofTolerance === true ? "tolerant" : "strict"),
     "openai-chat.eofPolicy": behaviorRow("provider_config", effective.openaiChatEofTolerance === true ? "tolerant" : "strict"),
     "google.mode": behaviorRow("provider_config", effective.googleMode ?? null),

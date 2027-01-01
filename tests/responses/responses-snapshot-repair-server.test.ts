@@ -4,17 +4,26 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
-import { handleResponses } from "../../src/server/responses";
+import { handleOwnedResponses as handleResponses } from "../helpers/response-replay-owner";
 import { isEagerRelaySseResponse } from "../../src/server/relay";
-import { createGrokResponsesControlFrameBlockRewrite } from "../../src/server/grok-responses-control-frame";
+import {
+  createGrokResponsesControlFrameBlockRewrite,
+  createGrokResponsesTimestampBlockRewrite,
+} from "../../src/server/grok-responses-control-frame";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+
+// Case-local, never file-wide: the other rows start a real server that takes the same lease.
+let releaseSpendHome: (() => void) | undefined;
+const takeSpendHome = (): void => { releaseSpendHome ??= acquireOwnedSpendHome(); };
 
 setDefaultTimeout(30_000);
 
 const originalFetch = globalThis.fetch;
 let TEST_DIR = "";
+const previousHome = process.env.OPENCODEX_HOME;
 let isolated: IsolatedCodexHome;
 
 const SPARSE_EVENTS = [
@@ -65,20 +74,23 @@ const GROK_CONTROL_FRAME_EVENTS = [
     rate_limits: { primary: { used_percent: 12, window_minutes: 60, reset_at: 123 } },
   },
   { type: "codex.response.metadata", headers: { "x-models-etag": "fixture" } },
+  { type: "response.metadata", metadata: { type: "safety_buffering" } },
+  { type: "keepalive" },
   { type: "response.created", response: { id: "resp_control" } },
   { type: "response.completed", response: { id: "resp_control", status: "completed", output: [] } },
 ];
 
 function sparseSseBody(
-  events: readonly Record<string, unknown>[] = SPARSE_EVENTS,
+  events: readonly (Record<string, unknown> | string)[] = SPARSE_EVENTS,
   includeEventNames = false,
 ): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
     start(controller) {
       const encoder = new TextEncoder();
       for (const event of events) {
-        const eventLine = includeEventNames ? `event: ${event.type}\n` : "";
-        controller.enqueue(encoder.encode(`${eventLine}data: ${JSON.stringify(event)}\n\n`));
+        const eventLine = includeEventNames && typeof event !== "string" ? `event: ${event.type}\n` : "";
+        const payload = typeof event === "string" ? event : JSON.stringify(event);
+        controller.enqueue(encoder.encode(`${eventLine}data: ${payload}\n\n`));
       }
       controller.enqueue(encoder.encode("data: [DONE]\n\n"));
       controller.close();
@@ -88,7 +100,7 @@ function sparseSseBody(
 
 function stubSparseGateway(
   origin: string,
-  events: readonly Record<string, unknown>[] = SPARSE_EVENTS,
+  events: readonly (Record<string, unknown> | string)[] = SPARSE_EVENTS,
   includeEventNames = false,
 ): void {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -114,12 +126,16 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+  else process.env.OPENCODEX_HOME = previousHome;
+  releaseSpendHome?.();
+  releaseSpendHome = undefined;
   globalThis.fetch = originalFetch;
   await isolated.restore();
   removeTreeWithRetry(TEST_DIR);
 });
 
-for (const controlType of ["codex.rate_limits", "codex.response.metadata"]) {
+for (const controlType of ["codex.rate_limits", "codex.response.metadata", "response.metadata", "keepalive"]) {
   describe(`Grok control frame ${controlType}`, () => {
     test.each(["{}", "not-json"])("filters an event-only discriminator with payload %s", payload => {
       const rewrite = createGrokResponsesControlFrameBlockRewrite();
@@ -174,6 +190,59 @@ for (const controlType of ["codex.rate_limits", "codex.response.metadata"]) {
   });
 }
 
+test("Grok receives integer response timestamps from Responses streams", () => {
+  const block = "event: response.created\ndata: { \"type\": \"response.created\", \"response\": {\"id\":\"resp_float_timestamp\",\"created_at\":1789740485.0}, \"unrelated\": 9007199254740993 }";
+  expect(createGrokResponsesTimestampBlockRewrite()(block)).toEqual([
+    "event: response.created\ndata: { \"type\": \"response.created\", \"response\": {\"id\":\"resp_float_timestamp\",\"created_at\":1789740485}, \"unrelated\": 9007199254740993 }",
+  ]);
+});
+
+test("Grok normalizes timestamps in JSON split across data fields", () => {
+  const block = [
+    "event: response.created",
+    'data: {"type":"response.created","response":{"id":"resp_split",',
+    'data: "created_at":1789740485.0},"unrelated":9007199254740993}',
+    "id: split",
+  ].join("\r\n");
+  expect(createGrokResponsesTimestampBlockRewrite()(block)).toEqual([[
+    "event: response.created",
+    'data: {"type":"response.created","response":{"id":"resp_split",',
+    'data: "created_at":1789740485},"unrelated":9007199254740993}',
+    "id: split",
+  ].join("\r\n")]);
+});
+
+test("Grok leaves an unrelated same-valued floating timestamp unchanged", () => {
+  const block = 'data: {"type":"response.created","response":{"created_at":1789740485},"metadata":{"created_at":1789740485.0}}';
+  expect(createGrokResponsesTimestampBlockRewrite()(block)).toEqual([block]);
+});
+
+test("Grok normalizes only the direct timestamp when a nested timestamp shares its value", () => {
+  const block = 'data: {"type":"response.created","response":{"created_at":1789740485.0,"metadata":{"created_at":1789740485.0}}}';
+  expect(createGrokResponsesTimestampBlockRewrite()(block)).toEqual([
+    'data: {"type":"response.created","response":{"created_at":1789740485,"metadata":{"created_at":1789740485.0}}}',
+  ]);
+});
+
+test.each([
+  "data: not-json",
+  "data: {\"type\":\"response.output_text.delta\",\"delta\":\"1789740485.0\"}",
+  "data: {\"type\":\"response.created\",\"response\":{\"created_at\":1789740485}}",
+  "data: {\"type\":\"response.created\",\"response\":{\"created_at\":1789740485.5}}",
+  "data: {\"type\":\"response.created\",\"response\":{\"created_at\":-1.0}}",
+  "data: {\"type\":\"response.created\",\"response\":{\"created_at\":9007199254740992.0}}",
+  "data: {\"type\":\"response.created\",\"response\":{\"created_at\":1789740485},\"text\":\"\\\"created_at\\\":1789740485.0\"}",
+])("Grok timestamp normalization preserves unsupported payload %s", block => {
+  expect(createGrokResponsesTimestampBlockRewrite()(block)).toEqual([block]);
+});
+
+test("Grok receives an integer completed_at timestamp", () => {
+  const block = 'data: {"type":"response.completed","response":{"created_at":1789740485,"completed_at":1789740486.0}}';
+  expect(createGrokResponsesTimestampBlockRewrite()(block)).toEqual([
+    'data: {"type":"response.completed","response":{"created_at":1789740485,"completed_at":1789740486}}',
+  ]);
+});
+
 describe("responsesSnapshotRepair through /v1/responses", () => {
   test.skipIf(process.platform !== "darwin")(
     "Darwin eager-relay applies snapshot repair inline before bytes reach the client",
@@ -195,6 +264,9 @@ describe("responsesSnapshotRepair through /v1/responses", () => {
         },
       } as OcxConfig;
 
+      // This row calls the handler directly instead of going through the server the other rows
+      // start, so it takes the writer lease itself. Dropped in the file's own teardown.
+      takeSpendHome();
       const response = await handleResponses(
         new Request("http://localhost/v1/responses", {
           method: "POST",
@@ -397,9 +469,14 @@ describe("responsesSnapshotRepair through /v1/responses", () => {
       await server.stop(true);
     }
   });
-  test.each([true, false])("the Grok marker filters Codex control frames at the client boundary (event names: %s)", async includeEventNames => {
+  test.each([true, false])("the Grok marker filters unsupported control frames at the client boundary (event names: %s)", async includeEventNames => {
     const gateway = "https://grok-control-frame.example.test";
-    stubSparseGateway(gateway, GROK_CONTROL_FRAME_EVENTS, includeEventNames);
+    const floatTimestampEvent = '{"type":"response.created","response":{"id":"resp_float_timestamp","created_at":1789740485.0}}';
+    stubSparseGateway(gateway, [
+      ...GROK_CONTROL_FRAME_EVENTS.slice(0, -1),
+      floatTimestampEvent,
+      GROK_CONTROL_FRAME_EVENTS.at(-1)!,
+    ], includeEventNames);
     saveConfig({
       port: 0,
       defaultProvider: "sparse",
@@ -428,14 +505,22 @@ describe("responsesSnapshotRepair through /v1/responses", () => {
       expect(grokResponse.status).toBe(200);
       const grokText = await grokResponse.text();
       expect(grokText).not.toContain("codex.rate_limits");
-      expect(grokText).not.toContain("codex.response.metadata");
+      expect(grokText).not.toContain('"type":"codex.response.metadata"');
+      expect(grokText).not.toContain('"type":"response.metadata"');
+      expect(grokText).not.toContain('"type":"keepalive"');
+      expect(grokText).not.toContain("event: response.metadata");
+      expect(grokText).not.toContain("event: keepalive");
       expect(grokText).toContain('"type":"response.completed"');
+      expect(grokText).toContain('"created_at":1789740485}');
 
       const ordinaryResponse = await request(false);
       expect(ordinaryResponse.status).toBe(200);
       const ordinaryText = await ordinaryResponse.text();
       expect(ordinaryText).toContain("codex.rate_limits");
-      expect(ordinaryText).toContain("codex.response.metadata");
+      expect(ordinaryText).toContain('"type":"codex.response.metadata"');
+      expect(ordinaryText).toContain('"type":"response.metadata"');
+      expect(ordinaryText).toContain('"type":"keepalive"');
+      expect(ordinaryText).toContain('"created_at":1789740485.0}');
     } finally {
       await server.stop(true);
     }
@@ -444,6 +529,8 @@ describe("responsesSnapshotRepair through /v1/responses", () => {
 
 test("sparse JSON completion inference precedes function repair in client output and replay", async () => {
   const expected = '{"cell_id":"4","yield_time_ms":120000}';
+  // Dispatches directly rather than through a server, so it takes the lease itself.
+  takeSpendHome();
   const item = { type: "function_call", id: "fc_sparse_wait", call_id: "call_sparse_wait", name: "wait", arguments: '{"cell_id":4,"yield_time_ms":120000.0}' };
   let responseId = `resp_sparse_${crypto.randomUUID()}`;
   let capturedInput: Array<Record<string, unknown>> = [];

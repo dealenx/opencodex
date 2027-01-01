@@ -22,7 +22,7 @@ export type LabBehaviorSource =
   | "adapter_default"
   | "lab_forced";
 
-export interface LabBehaviorValue {
+interface LabBehaviorValue {
   source: LabBehaviorSource;
   value: unknown;
 }
@@ -89,6 +89,11 @@ export type TransportErrorCode =
   | "output_byte_limit"
   | "output_token_limit"
   | "tool_call_limit"
+  // The peer answered, and the answer cannot be read: a content coding this transport cannot
+  // undo, or coded bytes that did not decode. Neither is a timeout, a budget, or a fault of
+  // the harness, so none of those codes describes it and every one of them would send an
+  // operator looking in the wrong place.
+  | "unreadable_response"
   | "artifact_byte_limit"
   | "memory_limit"
   | "child_process_limit"
@@ -110,9 +115,6 @@ export interface LabTransportResponse {
   body: string;
 }
 
-export type TransportRequest = LabTransportRequest;
-export type TransportResponse = LabTransportResponse;
-
 export interface LabTransport {
   request(req: LabTransportRequest): Promise<LabTransportResponse>;
 }
@@ -126,7 +128,7 @@ export interface LabCredentialLeaseV1 {
   consume(): void;
 }
 
-export interface LabPinnedAddress {
+interface LabPinnedAddress {
   address: string;
   family: 4 | 6;
 }
@@ -141,7 +143,7 @@ export type LabPinnedSender = (
   limits: LiveRunConfig,
 ) => Promise<LabTransportResponse>;
 
-export interface LabRouteExecutorInput {
+interface LabRouteExecutorInput {
   routeContext: LabRouteContext;
   destination: LabDestinationV1;
   routeSubject: RouteSubjectV1;
@@ -171,7 +173,7 @@ export const REQUIRED_LAB_SANDBOX_BOUNDARIES = [
   "child_process_limit",
   "artifact_budget",
 ] as const;
-export type LabSandboxBoundary = typeof REQUIRED_LAB_SANDBOX_BOUNDARIES[number];
+type LabSandboxBoundary = typeof REQUIRED_LAB_SANDBOX_BOUNDARIES[number];
 
 /** Opaque host-issued capability; runtime trust is established outside Lab. */
 export interface TrustedLabRouteExecutor {

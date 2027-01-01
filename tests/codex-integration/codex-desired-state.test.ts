@@ -23,6 +23,7 @@ import {
   shouldSyncGrokOnStart,
   syncCodexOnStartIfEnabled,
 } from "../../src/codex/desired-state";
+import { createReadinessGate } from "../../src/server/readiness";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -46,12 +47,6 @@ afterEach(() => {
 });
 
 describe("absence means ON", () => {
-  /**
-   * Three different configs, one meaning. A user who never touched a switch, a
-   * config written by a binary that predates this field, and an explicit `true`
-   * are the same state — and none of them may read as "turned off". Only an
-   * explicit `false` is OFF.
-   */
   const onCases: { name: string; config: OcxConfig }[] = [
     { name: "no clientIntegrations at all", config: baseConfig() },
     { name: "an empty clientIntegrations object", config: { ...baseConfig(), clientIntegrations: {} } },
@@ -194,12 +189,8 @@ describe("the startup gate", () => {
   });
 
   test("the hub role never syncs its host's client configs on start", () => {
-    // First clisu-oracle dogfood boot: runtimeRole=hub ran the full local client
-    // sync, marked /readyz failed on provider-discovery noise, and rewrote
-    // ~/.grok/config.toml on a machine that is a SERVER for other machines.
     expect(shouldSyncCodexOnStart({ ...baseConfig(), runtimeRole: "hub" })).toBe(false);
     expect(shouldSyncGrokOnStart({ ...baseConfig(), runtimeRole: "hub" })).toBe(false);
-    // client/standalone roles keep today's behavior.
     expect(shouldSyncCodexOnStart({ ...baseConfig(), runtimeRole: "standalone" })).toBe(true);
     expect(shouldSyncGrokOnStart({ ...baseConfig(), runtimeRole: "standalone" })).toBe(true);
   });
@@ -252,11 +243,6 @@ describe("the startup gate", () => {
     expect(ports).toEqual([43210]);
   });
 
-  /**
-   * The swallow stays, and is asserted rather than assumed. A provider fetch
-   * failing at startup must not stop the proxy from coming up — swallowing a
-   * failure to APPLY is tolerable, swallowing the user's DECISION was not.
-   */
   test("a sync failure is swallowed so startup continues, and still reports that it ran", async () => {
     const ran = await syncCodexOnStartIfEnabled(
       10100,
@@ -264,9 +250,28 @@ describe("the startup gate", () => {
       async () => { throw new Error("provider unreachable"); },
     );
     expect(ran.ran).toBe(true);
-    // #1046: a failed sync reports no writes, so the caller does not warn.
     expect(ran.catalogWritten).toBe(false);
     expect(ran.cacheSynced).toBe(false);
+  });
+
+  test("a catalog-sync warning leaves the gate ready; only ok=false fails it", async () => {
+    const degraded = createReadinessGate();
+    await syncCodexOnStartIfEnabled(
+      10100,
+      {},
+      async () => ({ ok: true, warning: "catalog sync skipped: no Codex catalog source found." }),
+      degraded,
+    );
+    expect(degraded.getStatus()).toBe("ready");
+
+    const refused = createReadinessGate();
+    await syncCodexOnStartIfEnabled(
+      10100,
+      {},
+      async () => ({ ok: false }),
+      refused,
+    );
+    expect(refused.getStatus()).toBe("failed");
   });
 });
 

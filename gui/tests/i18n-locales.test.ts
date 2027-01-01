@@ -1,12 +1,15 @@
 import { describe, expect, test } from "bun:test";
+import { domainExportName, LOCALE_DOMAINS } from "../../scripts/lib/i18n-domains";
 import {
   DICTS,
   LOCALES,
   localeDisplayName,
   detectInitial,
-} from "../src/i18n/shared";
+} from "../src/i18n/translation-context";
 import { en } from "../src/i18n/en";
 import { formatUptime } from "../src/formatUptime";
+import { readLocaleModules } from "./helpers/locale-modules";
+import { statusCodeInfo } from "../src/status-codes";
 
 describe("i18n locale contracts", () => {
   test("LOCALES and DICTS contain exactly the same locales", () => {
@@ -20,6 +23,16 @@ describe("i18n locale contracts", () => {
       expect(locale.htmlLang.length).toBeGreaterThan(0);
       expect("name" in locale).toBe(false);
     }
+  });
+
+  test("Vietnamese locale is registered", () => {
+    expect(LOCALES.some(locale => locale.code === "vi")).toBe(true);
+    expect(DICTS.vi["lang.nativeName"]).toBe("Tiếng Việt");
+  });
+
+  test("Brazilian Portuguese locale is registered", () => {
+    expect(LOCALES.find(locale => locale.code === "pt")?.htmlLang).toBe("pt-BR");
+    expect(DICTS.pt["lang.nativeName"]).toBe("Português");
   });
 
   test("every locale has a catalog-backed display name", () => {
@@ -75,13 +88,29 @@ describe("i18n locale contracts", () => {
     expect(mismatches).toEqual([]);
   });
 
+  test("stored-key reveal notice preserves pairing and trusted Tailscale authorization", () => {
+    const key = "api.key.revealDenied";
+    const missingTailscale = LOCALES
+      .filter(({ code }) => !DICTS[code][key].includes("Tailscale"))
+      .map(({ code }) => code);
+
+    expect(missingTailscale).toEqual([]);
+    expect(en[key]).toContain("operator-authorized session");
+    expect(en[key]).toContain("Pair this browser");
+    expect(en[key]).toContain("trusted Tailscale identity");
+  });
+
   test("locale source files contain no duplicate dictionary keys", async () => {
     const duplicates: string[] = [];
+    const englishKeys: string[] = [];
+    for (const domain of Object.keys(LOCALE_DOMAINS)) {
+      const module = await import(`../src/i18n/locales/en/${domain}.ts`);
+      englishKeys.push(...Object.keys(module[domainExportName(domain)]));
+    }
+    englishKeys.sort();
 
     for (const { code } of LOCALES) {
-      const text = await Bun.file(
-        new URL(`../src/i18n/${code}.ts`, import.meta.url),
-      ).text();
+      const text = await readLocaleModules(code);
 
       const keyRe = /^\s*"([^"]+)":/gm;
       const seen = new Set<string>();
@@ -95,6 +124,8 @@ describe("i18n locale contracts", () => {
           seen.add(key);
         }
       }
+
+      expect([...seen].sort(), code).toEqual(englishKeys);
     }
 
     expect(duplicates).toEqual([]);
@@ -222,4 +253,57 @@ describe("i18n locale contracts", () => {
       }
     }
   });
+});
+
+test("Turkish connection and usage scope copy never falls back to English", () => {
+  // Key parity alone missed the English copies originally shipped on these surfaces.
+  // These namespaces contain interface prose, not model IDs or product names.
+  const keys = (Object.keys(en) as (keyof typeof en)[]).filter(key =>
+    key.startsWith("connection.")
+    || key.startsWith("usage.source.")
+    || key.startsWith("usage.scope.")
+    || key === "usage.hubOffline",
+  );
+  expect(keys.length).toBeGreaterThan(0);
+  const untranslated = keys.filter(key => DICTS.tr[key] === en[key]);
+  expect(untranslated).toEqual([]);
+});
+
+test("Turkish request pacing describes spacing requests rather than accelerating them", () => {
+  expect(DICTS.tr["pws.completion.request_pacing"]).toContain("İstek aralığı");
+  expect(DICTS.tr["pws.completion.request_pacing"]).not.toContain("hızlandırma");
+});
+
+test("Portuguese status, reference time, home navigation and Remote Link roles retain their meaning", () => {
+  expect(DICTS.pt["pws.allSystemsOk"]).toBe("Tudo funcionando normalmente");
+  expect(DICTS.pt["lab.col.asOf"]).toBe("Data de referência");
+  expect(DICTS.pt["nav.goHome"]).toBe("Ir para o painel");
+  for (const key of ["compactionRouting.comboWarning", "compactionRouting.comboWarningScoped"] as const) {
+    expect(DICTS.pt[key]).toContain("um ou mais provedores de destino podem receber a conversa");
+    expect(DICTS.pt[key]).toContain("pode repetir");
+  }
+  for (const prefix of ["link", "remoteLink"] as const) {
+    expect(DICTS.pt[`${prefix}.role.home`]).toBe("Home");
+    expect(DICTS.pt[`${prefix}.role.child`]).toBe("Child");
+  }
+  for (const value of Object.values(DICTS.pt)) expect(value).not.toMatch(/\\["']/);
+});
+
+test("statusCodeInfo returns localized specific and generic HTTP errors for all 12 locales and regional tags", () => {
+  expect(statusCodeInfo(200, "en")).toBeNull();
+  for (const { code, htmlLang } of LOCALES) {
+    for (const tag of [code, htmlLang]) {
+      expect(statusCodeInfo(401, tag)?.label.trim().length, `${tag}:401`).toBeGreaterThan(0);
+      expect(statusCodeInfo(418, tag)?.label.trim().length, `${tag}:418`).toBeGreaterThan(0);
+      expect(statusCodeInfo(599, tag)?.label.trim().length, `${tag}:599`).toBeGreaterThan(0);
+      if (code !== "en") {
+        expect(statusCodeInfo(401, tag)?.label, `${tag}:401`).not.toBe(statusCodeInfo(401, "en")?.label);
+        expect(statusCodeInfo(599, tag)?.label, `${tag}:599`).not.toBe(statusCodeInfo(599, "en")?.label);
+      }
+    }
+  }
+  expect(statusCodeInfo(401, "es-MX")?.label).toBe(statusCodeInfo(401, "es")?.label);
+  expect(statusCodeInfo(401, "fr-CA")?.label).toBe(statusCodeInfo(401, "fr")?.label);
+  expect(statusCodeInfo(401, "zh-HK")?.label).toBe(statusCodeInfo(401, "zh-TW")?.label);
+  expect(statusCodeInfo(401, "de-AT")?.label).toBe(statusCodeInfo(401, "de")?.label);
 });

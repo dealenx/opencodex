@@ -1,5 +1,6 @@
 import type { AdapterRequest, IncomingMeta, ProviderAdapter } from "./base";
 import { randomUUID } from "node:crypto";
+import { OLLAMA_LATE_ATTRIBUTION_LIMIT_MESSAGE } from "./ollama-late-attribution";
 import type {
   AdapterEvent,
   OcxAssistantMessage,
@@ -17,7 +18,7 @@ import {
   namespacedToolName,
   toolChoiceToolPredicate,
 } from "../types";
-import { configuredReasoningEfforts, isReasoningEffortOmitted, mapReasoningEffort, modelRecordValue, reasoningEffortMapFor } from "../reasoning-effort";
+import { configuredReasoningEfforts, isNewReasoningLevel, isReasoningEffortOmitted, mapReasoningEffort, modelRecordValue, reasoningEffortMapFor } from "../reasoning-effort";
 import {
   readBoundedResponseBytes,
 } from "../lib/bounded-body";
@@ -30,7 +31,10 @@ import {
   type TranslatorBudget,
 } from "../lib/translator-budget";
 import { redactSecretString, SENSITIVE_KEY_PATTERN } from "../lib/redact";
+import { stripBracketedModelSuffix } from "../lib/model-suffix";
+import { isProviderHeaderReference, resolveProviderHeaderValue } from "../providers/provider-header-resolve";
 import { parseDataUrl } from "./image";
+import { jsonStringPartsUtf8Bytes, jsonUtf8Bytes } from "../lib/json-byte-size";
 import {
   ollamaNativeChatUrl,
   ollamaNativeEndpointKind,
@@ -71,16 +75,17 @@ interface PendingToolCall {
   namespace?: string;
   wireName: string;
   order: number;
-  result?: OcxMessage & { role: "toolResult" };
+  results: Array<OcxMessage & { role: "toolResult" }>;
 }
 
 interface PendingToolBatch {
   calls: PendingToolCall[];
   byId: Map<string, PendingToolCall>;
+  unresolvedCount: number;
 }
 
 interface NativeStreamToolCall {
-  key: string;
+  fallbackKey: string;
   budgetKey: string;
   order: number;
   name: string;
@@ -88,6 +93,7 @@ interface NativeStreamToolCall {
   nativeIndex?: number;
   arguments: Record<string, unknown>;
   argumentBytes: number;
+  metadataBytes: number;
 }
 
 interface NativeStreamState {
@@ -106,6 +112,22 @@ type NativeReadResult = { done: false; value: Uint8Array } | { done: true; value
 
 const NATIVE_THINK_VALUES = new Set(["low", "medium", "high", "max"]);
 const NATIVE_TOOL_ID_MAX_LENGTH = 256;
+const NATIVE_TOOL_NAME_MAX_BYTES = 1024;
+const NATIVE_MAX_PENDING_TOOL_CALLS = 128;
+const NATIVE_MAX_LATE_ATTRIBUTION_BYTES = 256 * 1024;
+export { OLLAMA_LATE_ATTRIBUTION_LIMIT_MESSAGE };
+
+/** The late-attribution budget refusal, reporting the full limit rather than the bytes left. */
+export class OllamaLateAttributionBudgetError extends TranslatorBudgetExceededError {
+  readonly publicMessage = OLLAMA_LATE_ATTRIBUTION_LIMIT_MESSAGE;
+
+  constructor() {
+    super("request_copies", NATIVE_MAX_LATE_ATTRIBUTION_BYTES);
+    this.name = "OllamaLateAttributionBudgetError";
+  }
+}
+// Account for the retained Map key and call bookkeeping in addition to the provider's name.
+const NATIVE_TOOL_CALL_BOOKKEEPING_BYTES = 128;
 const NATIVE_TOOL_ID_CONTROL = /[\u0000-\u001f\u007f]/u;
 
 function isRecord(value: unknown): value is JsonRecord {
@@ -116,12 +138,8 @@ function isFiniteNonNegativeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-/**
- * Provider-owned call ids are carried into the client-visible Responses call_id field, so never
- * expose malformed or unbounded strings. A duplicate native id is treated like an unusable id:
- * Ollama is allowed to omit ids or repeat them across requests, while the OCX history contract
- * requires one stable, globally unique pairing key.
- */
+// Provider-owned call ids are carried into the client-visible Responses call_id field, so never expose
+// malformed or unbounded strings.
 function validNativeToolCallId(value: unknown): string | undefined {
   if (
     typeof value !== "string"
@@ -211,11 +229,7 @@ function translationBudgetEvent(usage?: OcxUsage): Extract<AdapterEvent, { type:
 }
 
 function wireModelId(provider: OcxProviderConfig, modelId: string): string {
-  if (!provider.modelSuffixBracketStrip) return modelId;
-  const end = modelId.trimEnd();
-  if (!end.endsWith("]")) return modelId;
-  const start = end.lastIndexOf("[");
-  return start > 0 ? end.slice(0, start) : modelId;
+  return provider.modelSuffixBracketStrip ? stripBracketedModelSuffix(modelId) : modelId;
 }
 
 function assertObjectArguments(value: unknown, label: string): Record<string, unknown> {
@@ -262,6 +276,13 @@ function contentToNative(
       text += part.text;
       continue;
     }
+    // No Ollama document carrier: keep the marker rather than falling through to the image
+    // branch below, which would read a nonexistent imageUrl.
+    if (part.type === "document") {
+      text += part.text;
+      continue;
+    }
+    if (part.type === "audio") throw new Error(`ollama-native cannot send audio content in ${label}`);
     // Ollama's native /api/chat message shape carries `images: string[]` and has no video
     // counterpart, so a video part is refused rather than silently dropped or mis-sent as an image.
     if (part.type === "video") throw new Error(`ollama-native cannot send video content in ${label}`);
@@ -300,56 +321,119 @@ function buildNativeMessages(
     messages.push({ role: "system", content: system });
   }
 
-  // A request-boundary adapter is a fresh object in production. Reserve every id already
-  // present in the parsed history before the next provider response is translated, so a provider
-  // id reused on a later request cannot become a duplicate OCX call_id. The set is deliberately
-  // owned by this adapter/request lifecycle rather than process-global state.
+  // A request-boundary adapter is a fresh object in production.
   reservedToolCallIds.clear();
   let pending: PendingToolBatch | undefined;
+  const issuedCalls = new Map<string, PendingToolCall>();
+  let lateAttributionBytes = 0;
+  // Codex records mid-turn injections (a PostToolUse hook verdict, a context notice) between an assistant
+  // tool call and that call's own tool result.
+  let deferred: OllamaNativeMessage[] = [];
 
+  /** Emit held conversation messages in their recorded arrival order after settlement. */
+  const releaseDeferred = (): void => {
+    if (deferred.length === 0) return;
+    messages.push(...deferred);
+    deferred = [];
+  };
+
+  /** Settle the open batch with genuine results or unknown markers, then release deferred messages. */
   const flushPending = (): void => {
     if (!pending) return;
     for (const call of pending.calls) {
-      if (!call.result) {
-        throw new Error(`ollama-native tool call ${call.id} is missing its tool result; refusing interrupted replay`);
+      if (call.results.length === 0) {
+        // No result was available when this batch settled. A later notification is carried
+        // separately, not used to invent an outcome at this earlier conversation boundary.
+        messages.push({
+          role: "tool",
+          tool_call_id: call.id,
+          tool_name: call.wireName,
+          // Same marker text as the chat adapter (openai-chat/messages.ts), so both adapters read
+          // the same in an operator's log. The name is this wire's flattened tool name, which is
+          // what the assistant turn above it carries.
+          content: `[ocx] no tool result was recorded for "${call.wireName}"; execution status unknown — do not treat this as success, failure, or user-provided input.`,
+        });
+        continue;
       }
-    }
-    for (const call of pending.calls) {
-      const result = call.result!;
-      const translated = contentToNative(result.content, "tool result");
+      // A code-mode cell can yield, then notify repeatedly. Join once at settlement rather
+      // than repeatedly copying an ever-growing result, and never mutate the source history.
+      const fragments = call.results.map(result => ({
+        ...contentToNative(result.content, "tool result"), isError: result.isError,
+      }));
+      const images = fragments.flatMap(fragment => fragment.images ?? []);
       messages.push({
         role: "tool",
         tool_call_id: call.id,
         tool_name: call.wireName,
-        content: translated.content,
-        ...(translated.images ? { images: translated.images } : {}),
+        content: fragments.map(fragment => `${fragment.isError ? "ERROR: " : ""}${fragment.content}`).join("\n"),
+        ...(images.length ? { images } : {}),
       });
     }
     pending = undefined;
+    releaseDeferred();
   };
 
   for (const message of parsed.context.messages) {
     if (message.role === "toolResult") {
-      if (!pending) {
-        throw new Error(`ollama-native orphan tool result ${message.toolCallId || "<missing-id>"}`);
-      }
-      const call = pending.byId.get(message.toolCallId);
+      const call = issuedCalls.get(message.toolCallId);
       if (!call) {
-        throw new Error(`ollama-native tool result ${message.toolCallId || "<missing-id>"} has no originating call`);
-      }
-      if (call.result) {
-        throw new Error(`ollama-native duplicate tool result for ${message.toolCallId}`);
+        throw new Error(pending
+          ? `ollama-native tool result ${message.toolCallId || "<missing-id>"} has no originating call`
+          : `ollama-native orphan tool result ${message.toolCallId || "<missing-id>"}`);
       }
       if (call.name !== message.toolName || call.namespace !== message.toolNamespace) {
         throw new Error(`ollama-native tool result ${message.toolCallId} names the wrong originating tool`);
       }
-      call.result = message;
+      if (pending?.byId.has(call.id)) {
+        if (call.results.length === 0) pending.unresolvedCount--;
+        call.results.push(message);
+      } else {
+        // Reopening a settled batch would split a later call/result pair.
+        const attribution = ['[ocx] additional output for previously issued tool "',
+          call.wireName, '" (', call.id, '):\n', message.isError ? "ERROR: " : ""];
+        try {
+          lateAttributionBytes += jsonStringPartsUtf8Bytes(attribution, NATIVE_MAX_LATE_ATTRIBUTION_BYTES - lateAttributionBytes);
+        } catch (error) {
+          if (error instanceof TranslatorBudgetExceededError) throw new OllamaLateAttributionBudgetError();
+          throw error;
+        }
+        const translated = contentToNative(message.content, "late tool result");
+        const late: OllamaNativeMessage = { role: "user",
+          content: attribution.join("") + translated.content,
+          ...(translated.images ? { images: translated.images } : {}),
+        };
+        if (pending) deferred.push(late);
+        else messages.push(late);
+      }
       continue;
     }
 
-    // Native Ollama requires the whole assistant tool-call turn followed by its tool results.  A
-    // new conversational message is a hard boundary; unresolved calls are never fabricated.
-    if (pending) flushPending();
+    // Native Ollama requires the whole assistant tool-call turn followed by its tool results.
+    if (pending) {
+      if (message.role === "user" || message.role === "developer") {
+        const translated = message.role === "user"
+          ? contentToNative(message.content, "user")
+          : contentToNative(message.content, "developer", false);
+        deferred.push(message.role === "user"
+          ? { role: "user", content: translated.content, ...(translated.images ? { images: translated.images } : {}) }
+          : { role: "system", content: translated.content });
+        continue;
+      }
+      if (message.role === "assistant" && pending.unresolvedCount > 0) {
+        const extracted = assistantTextThinkingAndCalls(message);
+        if (extracted.calls.length === 0) {
+          // Commentary can follow the call items but precede their recorded results.
+          // Keep the batch open and release its text/thinking after the actual results.
+          deferred.push({
+            role: "assistant",
+            content: extracted.content,
+            ...(extracted.thinking ? { thinking: extracted.thinking } : {}),
+          });
+          continue;
+        }
+      }
+      flushPending();
+    }
 
     switch (message.role) {
       case "user": {
@@ -382,8 +466,10 @@ function buildNativeMessages(
             namespace: call.namespace,
             wireName,
             order: index,
+            results: [],
           };
           wireCalls.push(pendingCall);
+          issuedCalls.set(call.id, pendingCall);
           return {
             type: "function" as const,
             id: call.id,
@@ -398,7 +484,11 @@ function buildNativeMessages(
         };
         messages.push(native);
         if (wireCalls.length > 0) {
-          pending = { calls: wireCalls, byId: new Map(wireCalls.map(call => [call.id, call])) };
+          pending = {
+            calls: wireCalls,
+            byId: new Map(wireCalls.map(call => [call.id, call])),
+            unresolvedCount: wireCalls.length,
+          };
         }
         break;
       }
@@ -446,18 +536,14 @@ function buildNativeTools(parsed: OcxParsedRequest): OllamaNativeTool[] | undefi
 function nativeThink(
   provider: OcxProviderConfig,
   parsed: OcxParsedRequest,
-): false | true | "low" | "medium" | "high" | "max" | undefined {
+): boolean | string | undefined {
   const requested = parsed.options.reasoning;
   // The Responses parser leaves reasoning undefined when the caller made no reasoning decision.
   // Ollama distinguishes an omitted think field from think:false; preserve that distinction.
   if (requested === undefined) return undefined;
-  // An explicit `__omit__` wire mapping (issue #2356) is an intentional decision to send NO
-  // reasoning field. mapReasoningEffort() collapses the sentinel to `undefined`, and the
-  // `?? requested` fallback below would then re-emit the requested label — defeating the
-  // sentinel. Upstream consults only the BOUNDARY spelling (`ultra` → `max`) and states raw
-  // ultra must never influence the provider wire, so only wireMap[boundary] can authorize an
-  // omission. The explicit mapping is checked before the native `none`/noReasoning fallbacks so
-  // it stays authoritative over them.
+  // An explicit `__omit__` wire mapping is an intentional decision to send NO reasoning field.
+  // mapReasoningEffort() collapses the sentinel to `undefined`, and the `?? requested` fallback below
+  // would then re-emit the requested label — defeating the sentinel.
   const wireMap = reasoningEffortMapFor(provider, parsed.modelId);
   if (wireMap) {
     const boundary = requested === "ultra" ? "max" : requested;
@@ -475,14 +561,12 @@ function nativeThink(
     if (value === "xhigh" || value === "ultra") value = "max";
     if (value === "enabled" || value === "adaptive" || value === "true") return true;
     if (value === "disabled" || value === "false") return false;
-    if (NATIVE_THINK_VALUES.has(value)) return value as "low" | "medium" | "high" | "max";
+    if (NATIVE_THINK_VALUES.has(value)) return value;
+    // A new level the model lists goes out as written; Ollama takes level names here.
+    if (value === requested && isNewReasoningLevel(value)) return value;
     throw new Error(`ollama-native does not support reasoning level "${redactSecretString(value)}"`);
   }
-  // mapReasoningEffort() returned undefined. For an ordinary Codex label against a declared
-  // non-empty ladder this can ONLY be an authoritative post-clamp `__omit__` sentinel (the
-  // clamp resolved the requested effort onto a rung whose wire mapping is the sentinel) —
-  // honour it; never resurrect the raw requested label. Native boolean aliases have no
-  // mapping at all, so their raw passthrough stays isolated here.
+  // mapReasoningEffort() returned undefined.
   const supported = configuredReasoningEfforts(provider, parsed.modelId);
   const ordinaryLabel = requested === "minimal" || requested === "low" || requested === "medium"
     || requested === "high" || requested === "xhigh" || requested === "ultra"
@@ -492,7 +576,7 @@ function nativeThink(
   if (value === "minimal") value = "low";
   if (value === "enabled" || value === "adaptive" || value === "true") return true;
   if (value === "disabled" || value === "false") return false;
-  if (NATIVE_THINK_VALUES.has(value)) return value as "low" | "medium" | "high" | "max";
+  if (NATIVE_THINK_VALUES.has(value)) return value;
   throw new Error(`ollama-native does not support reasoning level "${redactSecretString(value)}"`);
 }
 
@@ -502,12 +586,8 @@ function nativeFormat(
 ): "json" | Record<string, unknown> | undefined {
   const format = parsed.options.textFormat;
   if (!format) return undefined;
-  // Ollama's own documentation states "Ollama's Cloud currently does not support structured
-  // outputs" (docs/capabilities/structured-outputs.mdx). Cloud does not reject `format`: it
-  // returns 200 and ignores the constraint, so sending it would turn an output-shape contract
-  // into unconstrained prose the caller believes is schema-valid. Refuse the contract instead,
-  // the same call Kiro makes for a wire that cannot enforce it. Local and custom self-hosted
-  // Ollama keep the native `format` mapping, which their contract does honour.
+  // Ollama's own documentation states "Ollama's Cloud currently does not support structured outputs"
+  // (docs/capabilities/structured-outputs.mdx).
   if (endpointKind === "cloud") {
     throw new Error("ollama-native does not support structured output on Ollama Cloud");
   }
@@ -523,16 +603,15 @@ function usageFromNative(value: JsonRecord | undefined): OcxUsage | undefined {
   if (!value) return undefined;
   const input = isFiniteNonNegativeInteger(value.prompt_eval_count) ? value.prompt_eval_count : undefined;
   const output = isFiniteNonNegativeInteger(value.eval_count) ? value.eval_count : undefined;
-  // Ollama native reports KV-prefix cache hits as a separate counter; without it the
-  // client and cost overlay see full-price input even on a cache hit.
-  const cachedInput = isFiniteNonNegativeInteger(value.prompt_eval_cached_count)
-    ? value.prompt_eval_cached_count
-    : undefined;
-  if (input === undefined && output === undefined && cachedInput === undefined) return undefined;
+  if (input === undefined && output === undefined) return undefined;
+  // Ollama reports prompt_eval_cached_count as the cached subset of prompt_eval_count (api/types.go; its
+  // CLI prints prompt_eval_count - cached as the uncached share), which is OCX's cache-read convention.
+  const cached = input !== undefined && isFiniteNonNegativeInteger(value.prompt_eval_cached_count)
+    && value.prompt_eval_cached_count <= input ? value.prompt_eval_cached_count : undefined;
   return {
     inputTokens: input ?? 0,
     outputTokens: output ?? 0,
-    ...(cachedInput !== undefined ? { cachedInputTokens: cachedInput } : {}),
+    ...(cached !== undefined ? { cachedInputTokens: cached, cacheReadInputTokens: cached } : {}),
   };
 }
 
@@ -560,6 +639,7 @@ function nativeMessageEvents(message: JsonRecord, state: NativeStreamState, budg
   }
   if (message.tool_calls !== undefined) {
     if (!Array.isArray(message.tool_calls)) throw new Error("ollama-native response tool_calls was not an array");
+    const frameCalls = new Map<NativeStreamToolCall, string | undefined>();
     for (let position = 0; position < message.tool_calls.length; position++) {
       const rawCall = message.tool_calls[position];
       if (!isRecord(rawCall) || !isRecord(rawCall.function)) {
@@ -567,41 +647,64 @@ function nativeMessageEvents(message: JsonRecord, state: NativeStreamState, budg
       }
       const fn = rawCall.function;
       if (typeof fn.name !== "string" || !fn.name.trim()) throw new Error("ollama-native response tool call had no name");
+      const nameBytes = new TextEncoder().encode(fn.name).byteLength;
+      if (nameBytes > NATIVE_TOOL_NAME_MAX_BYTES) {
+        throw new Error(`ollama-native response tool call name exceeded ${NATIVE_TOOL_NAME_MAX_BYTES} bytes`);
+      }
       const args = assertObjectArguments(fn.arguments, "response tool call");
       const index = isFiniteNonNegativeInteger(fn.index) ? fn.index : undefined;
       const nativeId = validNativeToolCallId(rawCall.id);
-      const key = index === undefined ? `position:${position}` : `index:${index}`;
-      // Tool-call identity is explicitly keyed by the provider index when supplied: a later
-      // frame for the same index updates that call's arguments, while a distinct index creates a
-      // second call. This narrow tool-call compatibility rule is independent from text/thinking
-      // semantics, where every non-empty native field is an appended partial delta.
-      const existing = state.toolCalls.get(key);
+      const fallbackKey = index === undefined ? `position:${position}` : `index:${index}`;
+      // Native ids distinguish calls even when Ollama repeats index zero. Index/position are
+      // fallback identities only; within one frame only entries sharing an id may update a call.
+      // An id arriving for a call first seen without one still adopts that call by its fallback.
+      const available = (call: NativeStreamToolCall) =>
+        !frameCalls.has(call) || (nativeId !== undefined && frameCalls.get(call) === nativeId);
+      const calls = [...state.toolCalls.values()];
+      const existing = (nativeId ? calls.find(call => call.nativeId === nativeId && available(call)) : undefined)
+        ?? calls.find(call => call.fallbackKey === fallbackKey
+          && (!nativeId || !call.nativeId) && available(call));
       if (!existing && !state.allowParallelToolCalls && state.toolCalls.size > 0) {
         throw new Error("ollama-native provider emitted parallel tool calls while parallelToolCalls:false was requested");
       }
+      if (!existing && state.toolCalls.size >= NATIVE_MAX_PENDING_TOOL_CALLS) {
+        throw new Error(`ollama-native response exceeded ${NATIVE_MAX_PENDING_TOOL_CALLS} pending tool calls`);
+      }
       if (existing) {
-        if (existing.name !== fn.name) throw new Error("ollama-native response reused a tool-call index for another function");
-        if (nativeId && existing.nativeId && nativeId !== existing.nativeId) {
-          throw new Error("ollama-native response changed a tool-call id for an existing index");
-        }
+        if (existing.name !== fn.name) throw new Error("ollama-native response reused a tool-call identity for another function");
         if (!existing.nativeId && nativeId) existing.nativeId = nativeId;
         replaceNativeToolArguments(existing, args, budget);
+        frameCalls.set(existing, nativeId);
       } else {
         const call: NativeStreamToolCall = {
-          key,
-          budgetKey: `ollama-native:${key}`,
+          fallbackKey,
+          budgetKey: `ollama-native:${state.nextToolOrder}`,
           order: state.nextToolOrder++,
           name: fn.name,
           ...(nativeId ? { nativeId } : {}),
           ...(index !== undefined ? { nativeIndex: index } : {}),
           arguments: args,
           argumentBytes: 0,
+          metadataBytes: 0,
         };
         budget.openCall(call.budgetKey);
         try {
+          const metadataBytes = nameBytes + NATIVE_TOOL_CALL_BOOKKEEPING_BYTES;
+          // Name and bookkeeping are retained call metadata, not arguments: charging them to the
+          // call's budget key would consume the per-call argument allowance. Keep them on the
+          // shared retained budget and release them when the call closes.
+          budget.chargeRetained(metadataBytes, {
+            kind: "tool_args",
+          });
+          call.metadataBytes = metadataBytes;
           replaceNativeToolArguments(call, args, budget);
-          state.toolCalls.set(key, call);
+          state.toolCalls.set(call.budgetKey, call);
+          frameCalls.set(call, nativeId);
         } catch (error) {
+          if (call.metadataBytes > 0) {
+            budget.releaseRetained(call.metadataBytes, { kind: "tool_args" });
+            call.metadataBytes = 0;
+          }
           budget.closeCall(call.budgetKey);
           throw error;
         }
@@ -656,7 +759,13 @@ function replaceNativeToolArguments(
 }
 
 function releaseNativeStateBuffers(state: NativeStreamState, budget: TranslatorBudget): void {
-  for (const call of state.toolCalls.values()) budget.closeCall(call.budgetKey);
+  for (const call of state.toolCalls.values()) {
+    if (call.metadataBytes > 0) {
+      budget.releaseRetained(call.metadataBytes, { kind: "tool_args" });
+      call.metadataBytes = 0;
+    }
+    budget.closeCall(call.budgetKey);
+  }
 }
 
 function nativeBodyMessage(value: unknown): JsonRecord {
@@ -683,10 +792,7 @@ function nativeEventsFromResponsePayload(
     terminalError: false,
     allowParallelToolCalls,
   };
-  // Same terminal contract as the NDJSON path — enforced BEFORE any actionable emission. The
-  // complete payload is already in memory and known invalid, so partial text and tool calls from
-  // it are suppressed along with the terminal: a truncated upstream reply must never be
-  // mistaken for a finished turn, and tool calls parsed out of one must never execute.
+  // Same terminal contract as the NDJSON path — enforced BEFORE any actionable emission.
   if (payload.done !== true) {
     state.terminalError = true;
     const reason = payload.done === undefined
@@ -754,9 +860,10 @@ function buildHeaders(
   // A copied provider row can carry credential headers even when apiKey is empty, and a
   // key-optional custom row would otherwise ship them to a plaintext remote. Detect them with
   // the shared credential-bearing name authority instead of a narrower local list.
-  const credentialHeaders = Object.keys(provider.headers ?? {}).filter(key =>
-    SENSITIVE_KEY_PATTERN.test(key.trim()),
-  );
+  // An environment reference carries a secret under any header name.
+  const credentialHeaders = Object.entries(provider.headers ?? {}).filter(([key, value]) =>
+    SENSITIVE_KEY_PATTERN.test(key.trim()) || isProviderHeaderReference(value),
+  ).map(([key]) => key);
   if (plaintextRemote && (hasApiKey || credentialHeaders.length > 0)) {
     throw new Error(
       "ollama-native refuses to send credentials over plaintext non-loopback HTTP"
@@ -774,10 +881,13 @@ function buildHeaders(
   // handling is case-insensitive and leaves exactly ONE effective credential spelling on the wire.
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (!local && hasCredential) headers.Authorization = `Bearer ${provider.apiKey!.trim()}`;
-  for (const [key, value] of Object.entries(provider.headers ?? {})) {
+  for (const [key, configured] of Object.entries(provider.headers ?? {})) {
     // Loopback/local targets get no credentials at all — not even ones the row already carried —
     // so a shared provider object cannot leak a shared credential to a local endpoint.
-    if (local && SENSITIVE_KEY_PATTERN.test(key.trim())) continue;
+    // An environment reference is a credential whatever its header name.
+    if (local && (SENSITIVE_KEY_PATTERN.test(key.trim()) || isProviderHeaderReference(configured))) continue;
+    const value = resolveProviderHeaderValue(configured);
+    if (value === undefined) continue;
     const lower = key.toLowerCase();
     for (const existing of Object.keys(headers)) {
       if (existing.toLowerCase() === lower && existing !== key) delete headers[existing];
@@ -913,7 +1023,6 @@ async function* parseOllamaNativeStream(
   }
   const reader = response.body.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: true });
-  const encoder = new TextEncoder();
   const state = streamState(allowParallelToolCalls);
   const issuedIds = issuedToolCallIds ?? new Set<string>();
   let buffer = "";
@@ -922,15 +1031,16 @@ async function* parseOllamaNativeStream(
 
   const ingest = function* (text: string): Generator<AdapterEvent> {
     if (!text) return;
+    const hasNewline = text.includes("\n");
     buffer += text;
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-    // The safety bound applies to the genuinely retained residual — the incomplete NDJSON record
-    // still being assembled — and to each complete record below. It must never depend on the
-    // transport read size (one read may carry many valid records) nor transiently charge
-    // old + replacement together. On a ceiling violation the old reservation is left in place so
-    // the generator's finally releases exactly what is held.
-    const residualBytes = encoder.encode(buffer).byteLength;
+    // After draining, the carry contains no newline. Only new text can complete a record.
+    const lines = hasNewline ? buffer.split("\n") : [];
+    if (hasNewline) buffer = lines.pop() ?? "";
+    // The safety bound applies to the genuinely retained residual — the incomplete NDJSON record still
+    // being assembled — and to each complete record below.
+    const residualBytes = hasNewline
+      ? Buffer.byteLength(buffer, "utf8")
+      : bufferBytes + Buffer.byteLength(text, "utf8");
     if (residualBytes > TRANSLATOR_MAX_SSE_EVENT_BYTES) {
       throw new TranslatorBudgetExceededError("live_transient", TRANSLATOR_MAX_SSE_EVENT_BYTES);
     }
@@ -939,7 +1049,7 @@ async function* parseOllamaNativeStream(
 
     for (const rawLine of lines) {
       const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-      const lineBytes = encoder.encode(line).byteLength;
+      const lineBytes = Buffer.byteLength(line, "utf8");
       if (lineBytes > TRANSLATOR_MAX_SSE_EVENT_BYTES) {
         throw new TranslatorBudgetExceededError("live_transient", TRANSLATOR_MAX_SSE_EVENT_BYTES);
       }
@@ -974,7 +1084,7 @@ async function* parseOllamaNativeStream(
       yield* ingest(decoder.decode());
     if (!state.terminal && buffer.length > 0) {
       const rawLine = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
-      const lineBytes = encoder.encode(rawLine).byteLength;
+      const lineBytes = Buffer.byteLength(rawLine, "utf8");
       if (lineBytes > TRANSLATOR_MAX_SSE_EVENT_BYTES) throw new TranslatorBudgetExceededError("live_transient", TRANSLATOR_MAX_SSE_EVENT_BYTES);
       try {
         // The EOF record keeps its residual charge while it is parsed and consumed — releasing it

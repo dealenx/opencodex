@@ -1,22 +1,11 @@
-/**
- * SEC-02 regression: provider-controlled assertion text must not reach
- * persisted Lab evidence with network or account identifiers intact.
- *
- * These are activation tests, not coverage tests. Each end-to-end case drives a
- * real failing assertion through a real event constructor and asserts on the
- * persisted bytes, because a green suite does not demonstrate that a sanitizer
- * fired. Plan: devlog/_fin/260810_release_train_and_triage/040_sec02_remediation.md
- */
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync} from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import {
-  loadLiveCaseAuthority,
-  observationFromConformanceResult,
-  observationFromLiveResult,
-  runLiveScenario,
-} from "../../src/lab";
+import { loadLiveCaseAuthority } from "../../src/lab/live/manifest";
+import { observationFromConformanceResult } from "../../src/lab/observe/from-conformance";
+import { observationFromLiveResult } from "../../src/lab/observe/from-live";
+import { runLiveScenario } from "../../src/lab/live/executor";
 import { discoverScenarios, loadCaseAuthority } from "../../src/lab/conformance/manifest";
 import { runScenario } from "../../src/lab/conformance/executor";
 import { sanitizeDiagnostic, truncateUtf8 } from "../../src/lab/artifacts/sanitize";
@@ -28,6 +17,7 @@ import type { NormalizedObservation } from "../../src/lab/conformance/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const HOMES: string[] = [];
+const previousHome = process.env.OPENCODEX_HOME;
 function tempHome(): string {
   const dir = join(tmpdir(), `ocx-lab-sanitize-${process.pid}-${Math.random().toString(16).slice(2)}`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -38,7 +28,8 @@ afterEach(() => {
   for (const dir of HOMES.splice(0)) {
     try { removeTreeWithRetry(dir); } catch { /* ignore */ }
   }
-  delete process.env.OPENCODEX_HOME;
+  if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+  else process.env.OPENCODEX_HOME = previousHome;
 });
 
 function behavior(adapter: string, upstreamProtocol: string): LabBehaviorValues {
@@ -132,11 +123,9 @@ describe("SEC-02 sanitizer boundary", () => {
     // as a whole, leaking the address.
     expect(sanitizeDiagnostic("connect to 2001:db8::1.")).toBe("connect to [ip].");
     expect(sanitizeDiagnostic("failed contacting ::ffff:192.0.2.128.")).toBe("failed contacting [ip].");
-    // `\b` does not fire between `_` and a digit.
     expect(sanitizeDiagnostic("x_203.0.113.7")).toBe("x_[ip]");
     // `\b` stops at the first dot, which left `[host].internal` naming the host.
     expect(sanitizeDiagnostic("host=db_prod.internal")).toBe("host=[host]");
-    // A retained URL path still carries account identifiers past the host rewrite.
     expect(sanitizeDiagnostic("https://api.example.com/users/550e8400-e29b-41d4-a716-446655440000"))
       .toBe("https://[host]/users/[account]");
     expect(sanitizeDiagnostic("https://api.example.com/orgs/acct_1A2b3C4d5E"))
@@ -152,7 +141,6 @@ describe("SEC-02 sanitizer boundary", () => {
     // A punycode TLD contains hyphens; a letters-only final label stopped at
     // the first one and left the rest of the host visible.
     expect(sanitizeDiagnostic("xn--e1afmkfd.xn--p1ai")).toBe("[host]");
-    // A percent-encoded identifier is still an identifier.
     expect(sanitizeDiagnostic("https://h.example/u/550E8400%2De29b%2D41d4%2Da716%2D446655440000"))
       .toBe("https://[host]/u/[account]");
   });
@@ -197,11 +185,6 @@ describe("SEC-02 sanitizer boundary", () => {
     // `userID` is at least as common as `userId` in provider payloads.
     expect(sanitizeDiagnostic("provider rejected request: userID=abc123def"))
       .toBe("provider rejected request: userID=[account]");
-    // `\b` fires between a letter and `-`, so these previously produced
-    // `[email]--p1ai` and `[account]-prod`: redacted-looking output with the
-    // tail still readable.
-    // Address assembled at runtime so the repository privacy scanner does not
-    // read the fixture itself as a real address; the sanitizer sees one string.
     const punycodeAddress = ["ops", "@", "xn--e1afmkfd.xn--p1ai"].join("");
     expect(sanitizeDiagnostic(punycodeAddress)).toBe("[email]");
     expect(sanitizeDiagnostic("acct_abcdef-prod")).toBe("[account]");
@@ -214,13 +197,16 @@ describe("SEC-02 sanitizer boundary", () => {
       .toBe("dial tcp [host]:443: connect: refused");
     expect(sanitizeDiagnostic("upstream api.us-east-1 unavailable"))
       .toBe("upstream [host] unavailable");
+    for (const host of ["internal.service1", "db.prod1", "api.v2"]) {
+      expect(sanitizeDiagnostic(`upstream ${host} unavailable`))
+        .toBe("upstream [host] unavailable");
+    }
     // Without such a marker they survive — a recorded limit, asserted so it
     // cannot drift silently in either direction.
     expect(sanitizeDiagnostic("db.prod-1")).toBe("db.prod-1");
   });
 
   test("the network-context grammar covers real syntax without eating prose", () => {
-    // Separator and quoting variants a provider actually emits.
     expect(sanitizeDiagnostic("connect to db.prod-1 failed")).toBe("connect to [host] failed");
     expect(sanitizeDiagnostic("host: db.prod-1")).toBe("host: [host]");
     expect(sanitizeDiagnostic("ENOTFOUND db-primary")).toBe("ENOTFOUND [host]");
@@ -232,14 +218,15 @@ describe("SEC-02 sanitizer boundary", () => {
   });
 
   test("marker confidence decides how much context is trusted", () => {
-    // STRONG markers — resolver and socket errors, `host=`, `connect to` —
-    // name a destination by construction, so even a bare word is a host.
+    // STRONG resolver and socket markers name a destination by construction,
+    // so even a bare word is a host.
     expect(sanitizeDiagnostic("dial tcp localhost:11434: connect: refused"))
       .toBe("dial tcp [host]:11434: connect: refused");
     expect(sanitizeDiagnostic("getaddrinfo ENOTFOUND redis")).toBe("getaddrinfo ENOTFOUND [host]");
-    // `connect to` was demoted to a weak marker: it reads as English too often
-    // (`Unable to connect to your account`). Without a port it no longer
-    // licenses a bare name — a documented limit, asserted below.
+    // Even a destination spelled like the marker resolves to the tail token.
+    expect(sanitizeDiagnostic("host host")).toBe("host [host]");
+    // `connect to` reads as English too often to license a bare word on its own
+    // (`Unable to connect to your account`); a failure term disambiguates it.
     // WEAK markers appear in prose, so a dotted namespace after one survives.
     expect(sanitizeDiagnostic("upstream provider.metric.p95 exceeded"))
       .toBe("upstream provider.metric.p95 exceeded");
@@ -290,18 +277,69 @@ describe("SEC-02 sanitizer boundary", () => {
       .toBe("Unable to connect to [host] on port 443: timed out");
     expect(sanitizeDiagnostic("connect to gateway port 8080 failed"))
       .toBe("connect to [host] port 8080 failed");
+    expect(sanitizeDiagnostic("connect to connect:443 refused"))
+      .toBe("connect to [host]:443 refused");
   });
 
-  test("natural-language connect-to prose is left alone", () => {
+  test("socket errors redact bare single-label destinations", () => {
+    expect(sanitizeDiagnostic("ECONNREFUSED redis")).toBe("ECONNREFUSED [host]");
+    expect(sanitizeDiagnostic("ETIMEDOUT gateway")).toBe("ETIMEDOUT [host]");
+    expect(sanitizeDiagnostic("EHOSTUNREACH backend")).toBe("EHOSTUNREACH [host]");
+    expect(sanitizeDiagnostic("dial tcp redis")).toBe("dial tcp [host]");
+    // `lookup` is the one mid-message position proven to carry the name: Go
+    // writes `dial tcp: lookup <name>: <reason>`.
+    expect(sanitizeDiagnostic("dial tcp: lookup redis")).toBe("dial tcp: lookup [host]");
+    expect(sanitizeDiagnostic("dial tcp: lookup redis: no such host"))
+      .toBe("dial tcp: lookup [host]: no such host");
+    // A sentence-final period rides with the token: it must not defeat host
+    // classification, and it stays outside the mask.
+    expect(sanitizeDiagnostic("ECONNREFUSED redis.")).toBe("ECONNREFUSED [host].");
+    expect(sanitizeDiagnostic("dial tcp db.prod1.")).toBe("dial tcp [host].");
+  });
+
+  test("timeout and socket prose after a marker survives", () => {
+    // A bare name is licensed only where the grammar proves it is the
+    // destination. Connective prose after a socket marker is not a host:
+    // redacting it destroys the diagnostic and hides nothing.
+    expect(sanitizeDiagnostic("ETIMEDOUT while waiting for response"))
+      .toBe("ETIMEDOUT while waiting for response");
+    expect(sanitizeDiagnostic("ETIMEDOUT operation timed out"))
+      .toBe("ETIMEDOUT operation timed out");
+    expect(sanitizeDiagnostic("ECONNREFUSED connection refused"))
+      .toBe("ECONNREFUSED connection refused");
+  });
+
+  test("direct resolver destinations stay masked before explanatory prose", () => {
+    expect(sanitizeDiagnostic("getaddrinfo ENOTFOUND redis: no such host"))
+      .toBe("getaddrinfo ENOTFOUND [host]: no such host");
+    expect(sanitizeDiagnostic("ENOTFOUND redis failed"))
+      .toBe("ENOTFOUND [host] failed");
+    expect(sanitizeDiagnostic("EAI_AGAIN redis temporary failure"))
+      .toBe("EAI_AGAIN [host] temporary failure");
+    expect(sanitizeDiagnostic("host=redis unavailable"))
+      .toBe("host=[host] unavailable");
+    expect(sanitizeDiagnostic("ENOTFOUND while waiting for response"))
+      .toBe("ENOTFOUND while waiting for response");
+  });
+
+  test("connect-to prose survives while real failures still redact", () => {
     // `connect to` reads as English far more often than as a destination, so
     // it no longer licenses a bare word. The cost is that `connect to gateway`
     // is not redacted; that limit is documented and asserted here so it cannot
     // change silently.
+    // A following failure term still supplies network context for a bare
+    // destination, so connective prose survives while real failures redact.
     expect(sanitizeDiagnostic("Unable to connect to your account. Please retry."))
       .toBe("Unable to connect to your account. Please retry.");
     expect(sanitizeDiagnostic("failed to connect to the upstream service"))
       .toBe("failed to connect to the upstream service");
-    expect(sanitizeDiagnostic("connect to gateway failed")).toBe("connect to gateway failed");
+    expect(sanitizeDiagnostic("connect to gateway failed")).toBe("connect to [host] failed");
+    expect(sanitizeDiagnostic("connecting to redis timed out")).toBe("connecting to [host] timed out");
+    // A destination that repeats the marker word is still the thing redacted:
+    // replacing across the whole match took the marker's `connect` instead.
+    expect(sanitizeDiagnostic("connect to connect failed")).toBe("connect to [host] failed");
+    expect(sanitizeDiagnostic("connecting to connecting timed out"))
+      .toBe("connecting to [host] timed out");
   });
 
   test("an internationalized domain does not preserve the address", () => {
@@ -347,7 +385,6 @@ describe("SEC-02 sanitizer boundary", () => {
     for (const value of ["provider.metric.p95", "client.api.v2-rc1"]) {
       expect(sanitizeDiagnostic(value), value).toBe(value);
     }
-    // Real hosts, including punycode, still go.
     expect(sanitizeDiagnostic("internal.corp.example")).toBe("[host]");
     expect(sanitizeDiagnostic("xn--e1afmkfd.xn--p1ai")).toBe("[host]");
   });

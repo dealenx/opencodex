@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { Buffer } from "node:buffer";
 import type { ResponsesTerminalRepairPolicy } from "../../src/providers/registry";
 import { relaySseWithFailedTail } from "../../src/server/relay";
 import {
@@ -230,6 +231,64 @@ async function repairClosedText(text: string): Promise<{ output: string; cancell
 }
 
 describe("DeepSeek Responses terminal repair", () => {
+  test.each(["fragmented", "coalesced"] as const)("bounds byte-measurement work for %s frames", async shape => {
+    const delta = sse({ type: "response.output_text.delta", delta: "é한😀" + "x".repeat(shape === "fragmented" ? 64 * 1024 : 32) });
+    const wire = delta.repeat(shape === "fragmented" ? 1 : 1024)
+      + sse({ type: "response.completed", response: { status: "completed", output: [] } }) + "data: [DONE]\n\n";
+    const bytes = encoder.encode(wire);
+    const chunkSize = shape === "fragmented" ? 256 : bytes.length;
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let offset = 0; offset < bytes.length; offset += chunkSize) controller.enqueue(bytes.subarray(offset, offset + chunkSize));
+        controller.close();
+      },
+    });
+    const budget = createTestTranslatorBudget();
+    const encode = TextEncoder.prototype.encode;
+    const byteLength = Buffer.byteLength;
+    let measuredChars = 0;
+    const encoding = spyOn(TextEncoder.prototype, "encode").mockImplementation(function (input = "") {
+      measuredChars += input.length;
+      return Reflect.apply(encode, this, [input]);
+    });
+    const measuring = spyOn(Buffer, "byteLength").mockImplementation(function (input, encoding) {
+      if (typeof input === "string") measuredChars += input.length;
+      return Reflect.apply(byteLength, this, [input, encoding]);
+    });
+    let output: string;
+    try {
+      output = await readAll(relayResponsesSseWithTerminalRepair(source, new AbortController(), POLICY, budget, new ManualScheduler()));
+    } finally {
+      encoding.mockRestore();
+      measuring.mockRestore();
+    }
+    expect(output).toBe(wire);
+    expect(budget.snapshot().currentBytes).toBe(0);
+    expect(measuredChars).toBeLessThanOrEqual(6 * wire.length);
+  });
+
+  test.each([0, -1])("preserves Unicode overlap admission at the byte limit %i", async adjustment => {
+    const wire = sse({ type: "response.completed", response: { status: "completed", text: "é한😀" } });
+    const bytes = encoder.encode(wire);
+    const split = bytes.indexOf(0xc3) + 1;
+    const prefixBytes = split - 1; // The first UTF-8 byte of é stays inside TextDecoder.
+    const otherBytes = 17;
+    const budget = createTestTranslatorBudget({ maxTurnBytes: otherBytes + prefixBytes + bytes.length + adjustment });
+    budget.chargeRetained(otherBytes, { kind: "retained_collectors" });
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes.subarray(0, split));
+        controller.enqueue(bytes.subarray(split));
+        controller.close();
+      },
+    });
+    const output = readAll(relayResponsesSseWithTerminalRepair(source, new AbortController(), POLICY, budget, new ManualScheduler()));
+    if (adjustment === 0) expect(await output).toBe(wire);
+    else await expect(output).rejects.toMatchObject({ code: "translation_buffer_limit" });
+    expect(budget.snapshot().currentBytes).toBe(otherBytes);
+    budget.releaseRetained(otherBytes, { kind: "retained_collectors" });
+  });
+
   test("a healthy stream with a real terminal is relayed byte-identical", async () => {
     const lifecycle = capturedToolCallLifecycle();
     const terminal = sse({
@@ -348,6 +407,72 @@ describe("DeepSeek Responses terminal repair", () => {
     expect(output).toContain('"type":"response.output_item.done"');
     expect(terminalTypes(output)).toEqual(["response.incomplete"]);
     expect(output).not.toContain('"type":"response.completed"');
+  });
+
+  test("a delayed delimiter LF preserves terminal-less completion and upstream bytes", async () => {
+    for (const delimiter of ["\r\n\r\n", "\r\r\n", "\n\r\n"]) {
+      const input = completedMessageLifecycle().slice(0, -2) + delimiter;
+      const outputs: string[] = [];
+      for (const chunks of [[input], [input.slice(0, -1), "", "\n"]]) {
+        const source = controlledSource();
+        const budget = createTestTranslatorBudget();
+        const scheduler = new ManualScheduler();
+        const result = readAll(relayResponsesSseWithTerminalRepair(
+          source.stream, new AbortController(), POLICY, budget, scheduler,
+        ));
+        for (const chunk of chunks) source.push(chunk);
+        source.close();
+        const output = await result;
+        expect(output.startsWith(input)).toBe(true);
+        expect(terminalTypes(output)).toEqual(["response.completed"]);
+        expect(budget.snapshot().currentBytes).toBe(0);
+        expect(scheduler.pending()).toBe(0);
+        outputs.push(output);
+      }
+      expect(outputs[1]).toBe(outputs[0]);
+    }
+  });
+
+  test("delayed LF consumes only one byte and keeps ordinary suffixes tainted", async () => {
+    const prefix = completedMessageLifecycle().slice(0, -2) + "\r\n\r";
+    for (const suffix of ["", "x", "\n\n", "\ndata: unfinished"]) {
+      const source = controlledSource();
+      const budget = createTestTranslatorBudget();
+      const scheduler = new ManualScheduler();
+      const result = readAll(relayResponsesSseWithTerminalRepair(
+        source.stream, new AbortController(), POLICY, budget, scheduler,
+      ));
+      source.push(prefix);
+      source.push(suffix);
+      source.close();
+      const output = await result;
+      expect(output.startsWith(prefix + suffix)).toBe(true);
+      expect(terminalTypes(output)).toEqual([suffix ? "response.incomplete" : "response.completed"]);
+      expect(budget.snapshot().currentBytes).toBe(0);
+      expect(scheduler.pending()).toBe(0);
+    }
+  });
+
+  test("CRLF split at every byte preserves a real terminal and releases resources", async () => {
+    const input = (completedMessageLifecycle("你好") + sse({
+      type: "response.completed", response: { id: "resp_message", status: "completed" }, sequence_number: 3,
+    })).replaceAll("\n", "\r\n");
+    const bytes = encoder.encode(input);
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    });
+    const budget = createTestTranslatorBudget();
+    const scheduler = new ManualScheduler();
+    const output = await readAll(relayResponsesSseWithTerminalRepair(
+      source, new AbortController(), POLICY, budget, scheduler,
+    ));
+    expect(output).toBe(input);
+    expect(terminalTypes(output)).toEqual(["response.completed"]);
+    expect(budget.snapshot().currentBytes).toBe(0);
+    expect(scheduler.pending()).toBe(0);
   });
 
   test("unframed terminal-like suffixes stay tainted and cannot outrank incomplete", async () => {
@@ -597,7 +722,6 @@ describe("DeepSeek Responses terminal repair", () => {
     );
 
     await settle();
-    // One chunk may be prefetched by each Web Stream layer; continuous read-ahead must stop there.
     expect(pulls).toBeLessThanOrEqual(2);
     await repaired.cancel("test cleanup");
   });

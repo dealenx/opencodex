@@ -1,0 +1,111 @@
+import type { AttemptRecoveryKind, RequestFailureCause, RequestFailureStage } from "../usage/telemetry-contract";
+import { causeForRecoveryKind } from "./request-failure-model";
+import { classifyRequestOutcome, type RequestOutcomeFacts } from "../usage/request-outcome";
+
+/**
+ * What the recorder knows about one finished exchange at the single seam every request passes.
+ *
+ * Deliberately the same narrow set {@link RequestOutcomeFacts} reads, plus the four observation
+ * facts a stage needs. A field that could carry a provider name, a model, an account or upstream
+ * text is absent by construction rather than by review.
+ */
+export interface RequestFailureFacts extends RequestOutcomeFacts {
+  readonly transportPhase?: "pre_headers" | "mid_stream" | "terminal_sse" | undefined;
+  /** Where the status and message came from: an origin response, or a tail this proxy wrote. */
+  readonly terminalSource?: "upstream" | "synthetic" | undefined;
+  /** True when the upstream stream died after its head was committed. */
+  readonly streamAborted?: boolean | undefined;
+  /** True once any output-bearing event reached the caller; `firstOutputMs` is the usual source. */
+  readonly outputObserved?: boolean | undefined;
+  /** True once a tool call or other externally visible effect was relayed to the caller. */
+  readonly sideEffectObserved?: boolean | undefined;
+  /** True when this proxy answered the turn itself and issued no upstream request. */
+  readonly locallyAnswered?: boolean | undefined;
+  readonly recoveryKinds?: readonly AttemptRecoveryKind[] | undefined;
+  /** A cause the CALLER proved, which the status alone cannot reconstruct. */
+  readonly causeHint?: RequestFailureCause | undefined;
+}
+
+/** How far the caller's view of the exchange got. */
+export function deriveRequestFailureStage(facts: RequestFailureFacts): RequestFailureStage {
+  if (facts.terminalStatus === "completed" && facts.outputObserved === true) return "terminal";
+  if (facts.sideEffectObserved === true) return "side-effect";
+  if (facts.outputObserved === true) return "semantic-output";
+  if (facts.terminalStatus !== undefined
+    || facts.closeReason === "terminal"
+    || facts.transportPhase === "mid_stream"
+    || facts.transportPhase === "terminal_sse") return "protocol-prelude";
+  if (facts.status >= 100) return "headers-only";
+  return "pre-header";
+}
+
+/** The two recovery kinds that name a 4xx the status alone cannot tell apart. */
+const STATUS_CONFIRMED_RECOVERY_KINDS: Readonly<Partial<Record<AttemptRecoveryKind, number>>> = Object.freeze({
+  "opaque-blob-rejection": 400,
+  "reasoning-effort-downgrade": 400,
+  "anthropic-fast-downgrade": 400,
+});
+
+function refinedFourHundredCause(
+  facts: RequestFailureFacts,
+): RequestFailureCause | undefined {
+  const last = facts.recoveryKinds?.at(-1);
+  if (last === undefined) return undefined;
+  const confirmedStatus = STATUS_CONFIRMED_RECOVERY_KINDS[last];
+  return confirmedStatus === facts.status ? causeForRecoveryKind(last) : undefined;
+}
+
+/** Why the request failed. */
+export function deriveRequestFailureCause(facts: RequestFailureFacts): RequestFailureCause | undefined {
+  const outcome = classifyRequestOutcome(facts);
+  if (outcome === "completed" || outcome === "incomplete") return undefined;
+  if (outcome === "aborted") return "client-cancelled";
+  if (facts.locallyAnswered === true) return "local-refusal";
+  // A cause the finalizer proved outranks anything reconstructed from the status.
+  if (facts.causeHint !== undefined) return facts.causeHint;
+
+  const status = facts.status;
+  // Transport evidence outranks the numeric status, because a stream that died mid-flight is
+  // reported as a SYNTHETIC 502 -- a tail this proxy wrote, not an answer the origin gave. Read
+  // in status order that 502 becomes `upstream-fault`, which claims the origin answered when it
+  // did not. Both causes refuse an automatic resend, so this is an accuracy fix rather than a
+  // safety one, but a label an operator cannot trust is a label they stop reading.
+  if (facts.streamAborted === true
+    || (facts.terminalSource === "synthetic"
+      && (facts.transportPhase === "mid_stream" || facts.transportPhase === "terminal_sse"))) {
+    return "transport-ambiguous";
+  }
+  // A 2xx head that carried a failed terminal: the origin ran the turn and said it failed. With
+  // no output relayed the useful distinction is that nothing usable came back at all.
+  if (status >= 100 && status < 400) {
+    return facts.outputObserved === true ? "upstream-fault" : "empty-output";
+  }
+  if (status === 401) return "credential-rejected";
+  if (status === 403) return "credential-rejected";
+  // Payment required. Waiting out a retry window does not help; the account has to change.
+  if (status === 402) return "quota-exhausted";
+  if (status === 413) return "payload-too-large";
+  if (status === 429) return "rate-limit";
+  if (status === 451) return "policy-refusal";
+  if (status === 503) return "upstream-declined";
+  if (status >= 500) return "upstream-fault";
+  if (status >= 400) return refinedFourHundredCause(facts) ?? "payload-rejected";
+  // No response head at all, and nothing proved the bytes never left. `transport-ambiguous` is
+  // the honest answer for an unknown execution state, and it is the safe one: it refuses an
+  // automatic resend where `transport-unsent` would permit one. `transport-unsent` is reachable
+  // only through `causeHint`, from a site that classified a pre-connect failure and can prove it.
+  return "transport-ambiguous";
+}
+
+interface RequestFailureAttribution {
+  stage: RequestFailureStage;
+  cause?: RequestFailureCause;
+}
+
+export function deriveRequestFailureAttribution(
+  facts: RequestFailureFacts,
+): RequestFailureAttribution | undefined {
+  if (classifyRequestOutcome(facts) === "completed") return undefined;
+  const cause = deriveRequestFailureCause(facts);
+  return { stage: deriveRequestFailureStage(facts), ...(cause ? { cause } : {}) };
+}

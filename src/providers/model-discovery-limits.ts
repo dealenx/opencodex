@@ -1,3 +1,6 @@
+/** Client version the discovery-only roster request claims. */
+export const CODEX_ROSTER_DISCOVERY_CLIENT_VERSION = "99.0.0";
+
 /** Hard process-wide limits shared by all live model-discovery parsers. */
 export const MODEL_DISCOVERY_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 export const MODEL_DISCOVERY_MAX_MODELS = 2_000;
@@ -13,4 +16,9 @@ export function isValidModelDiscoveryModelId(value: unknown): value is string {
     && normalized === value
     && normalized.length <= MODEL_DISCOVERY_MAX_MODEL_ID_LENGTH
     && !MODEL_DISCOVERY_MODEL_ID_CONTROL_CHARS.test(normalized);
+}
+
+/** A preference identifies a concrete GPT model; program grants come from the selected credential's roster. */
+export function isConcreteCodexDaybreakModelId(value: unknown): value is string {
+  return isValidModelDiscoveryModelId(value) && /^gpt-\d+(?:[.-][a-z0-9]+)*$/.test(value) && !value.endsWith("-latest");
 }

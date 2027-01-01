@@ -1,14 +1,23 @@
-/**
- * Pure view-model helpers for the Combos workspace.
- * No network — transforms GET /api/combos rows into rail groups + attention.
- */
-
+import { normalizeJevQuotaTiers } from "../../src/combos/jev-quota-config";
+import { type ComboPolicies, comboPolicyPatch, invalidReprobe, parseComboPolicies } from "./combo-policies";
 import { SUPPORTED_NATIVE_OPENAI_SLUGS } from "../../src/codex/catalog/native-models";
-import type { TKey } from "./i18n/shared";
+import { PROVIDER_QUOTA_MAX_AGE_MS } from "../../src/providers/quota-types";
+import { normalizeJevSessionPin, type JevSessionPinConfig } from "../../src/combos/jev-session-pin-config";
+import { isComboSpeedTiers, type OcxComboSpeedTier } from "../../src/types/combo-speed-tier";
+import { isJevCostTier, type JevCostTier } from "../../src/combos/jev-decision-contract";
+import type { TKey } from "./i18n/translation-context";
+import {
+  CANONICAL_JEV_DECISION_PROVIDER,
+  JEV_DECISION_TIMEOUT_MAX_MS,
+  JEV_DECISION_TIMEOUT_MIN_MS,
+  type JevDecisionIssue,
+  type JevDecisionRow,
+  jevDecisionRowIssue,
+  jevDecisionMethod,
+  jevDecisionModelForbidden,
+} from "./jev-decision-service";
 
-export { SUPPORTED_NATIVE_OPENAI_SLUGS };
-
-export type ComboStrategy = "failover" | "round-robin" | "random" | "least-used" | "reset-window";
+export type ComboStrategy = "failover" | "round-robin" | "random" | "least-used" | "reset-window" | "jev";
 export type ComboEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 
 export const COMBO_EFFORTS: ComboEffort[] = ["low", "medium", "high", "xhigh", "max", "ultra"];
@@ -19,6 +28,7 @@ export const COMBO_STRATEGIES: readonly ComboStrategy[] = [
   "random",
   "least-used",
   "reset-window",
+  "jev",
 ] as const;
 
 export const COMBO_STRATEGY_LABEL_KEYS: Record<ComboStrategy, TKey> = {
@@ -27,6 +37,7 @@ export const COMBO_STRATEGY_LABEL_KEYS: Record<ComboStrategy, TKey> = {
   random: "cws.strategy.random",
   "least-used": "cws.strategy.leastUsed",
   "reset-window": "cws.strategy.resetWindow",
+  jev: "cws.strategy.jev",
 };
 
 export const COMBO_STRATEGY_HINT_KEYS: Record<ComboStrategy, TKey> = {
@@ -35,6 +46,7 @@ export const COMBO_STRATEGY_HINT_KEYS: Record<ComboStrategy, TKey> = {
   random: "cws.strategy.randomHint",
   "least-used": "cws.strategy.leastUsedHint",
   "reset-window": "cws.strategy.resetWindowHint",
+  jev: "cws.strategy.jevHint",
 };
 
 export const COMBO_TARGETS_HINT_KEYS: Record<ComboStrategy, TKey> = {
@@ -43,14 +55,20 @@ export const COMBO_TARGETS_HINT_KEYS: Record<ComboStrategy, TKey> = {
   random: "cws.targets.randomHint",
   "least-used": "cws.targets.leastUsedHint",
   "reset-window": "cws.targets.resetWindowHint",
+  jev: "cws.targets.jevHint",
 };
 
 const COMBO_STRATEGY_SET = new Set<string>(COMBO_STRATEGIES);
 
-/**
- * Intersection of advertised effort ladders for picker availability.
- * Unknown ladders are wildcards here only; runtime injection remains fail-closed.
- */
+export const JEV_DECISION_ISSUE_LABEL_KEYS: Record<JevDecisionIssue, TKey> = {
+  missing: "cws.jev.decisionIssue.missing",
+  notDecision: "cws.jev.decisionIssue.notDecision",
+  disabled: "cws.jev.decisionIssue.disabled",
+  endpoint: "cws.jev.decisionIssue.endpoint",
+  model: "cws.jev.decisionIssue.model",
+};
+
+// Unknown ladders are wildcards here only; runtime injection remains fail-closed.
 export function intersectComboEfforts(
   targets: readonly ComboTarget[],
   modelEfforts: ReadonlyMap<string, readonly string[] | undefined>,
@@ -80,31 +98,71 @@ export function intersectComboEfforts(
   return COMBO_EFFORTS.filter((effort) => commonSet.has(effort));
 }
 
+/** Adaptive union combines the advertised ladders. Strict mode always intersects. */
+export function comboDefaultEfforts(
+  draft: Pick<ComboItem, "targets" | "reasoningEffortMode" | "capabilityPolicy">,
+  modelEfforts: ReadonlyMap<string, readonly string[] | undefined>,
+): ComboEffort[] {
+  if (draft.capabilityPolicy !== "union" || draft.reasoningEffortMode !== "adaptive") {
+    return intersectComboEfforts(draft.targets, modelEfforts, draft.reasoningEffortMode);
+  }
+  const available = new Set(draft.targets.flatMap(target =>
+    modelEfforts.get(`${target.provider.trim()}/${target.model.trim()}`) ?? []));
+  return COMBO_EFFORTS.filter(effort => available.has(effort));
+}
+
 export interface ComboTarget {
+  metered?: boolean;
+  lastResort?: boolean;
+  costTier?: JevCostTier | null;
   provider: string;
   model: string;
   weight?: number;
+  /** Exact efforts JEV may choose; omitted means every currently advertised effort. */
+  reasoningEfforts?: ComboEffort[];
+  speedTiers?: OcxComboSpeedTier[];
+  /** Optional operator note that supplements the built-in JEV profile. */
+  modelProfile?: string;
   /** UI-only stable key for React lists; never sent to the API. */
   clientKey?: string;
 }
 
-export type ComboQuotaState = "available" | "exhausted" | "unknown";
+type ComboQuotaState = "available" | "exhausted" | "unknown";
 export type ProviderQuotaStates = Readonly<Record<string, ComboQuotaState>>;
 
 /** Matches the management endpoint's bounded last-good quota lifetime. */
-export const COMBO_QUOTA_MAX_AGE_MS = 30 * 60_000;
+const COMBO_QUOTA_MAX_AGE_MS = PROVIDER_QUOTA_MAX_AGE_MS;
 
 let comboTargetKeySeq = 0;
 
 export function newComboTarget(partial: Partial<ComboTarget> = {}): ComboTarget {
   return {
+    ...(partial.metered !== undefined ? { metered: partial.metered } : {}),
+    ...(partial.lastResort !== undefined ? { lastResort: partial.lastResort } : {}),
+    ...(partial.costTier !== undefined ? { costTier: partial.costTier } : {}),
     provider: partial.provider ?? "",
     model: partial.model ?? "",
     ...(partial.weight !== undefined ? { weight: partial.weight } : {}),
+    ...(partial.reasoningEfforts !== undefined
+      ? { reasoningEfforts: [...partial.reasoningEfforts] }
+      : {}),
+    ...(partial.speedTiers !== undefined ? { speedTiers: [...partial.speedTiers] } : {}),
+    ...(partial.modelProfile !== undefined ? { modelProfile: partial.modelProfile } : {}),
     clientKey: partial.clientKey ?? `ct-${++comboTargetKeySeq}`,
   };
 }
 
+export function withTargetSpeedRules(targets: readonly ComboTarget[], enabled: boolean): ComboTarget[] {
+  return targets.map(({ speedTiers, ...target }) =>
+    enabled ? { ...target, speedTiers: speedTiers ?? [] } : target);
+}
+
+export function retargetComboTarget(target: ComboTarget, selector: Pick<ComboTarget, "provider" | "model">): ComboTarget {
+  if (target.provider === selector.provider && target.model === selector.model) return target;
+  const { reasoningEfforts: _reasoningEfforts, speedTiers, modelProfile: _modelProfile, lastResort: _lastResort, costTier: _costTier, ...rest } = target;
+  // Speed permission belongs to the old destination. An explicit rule stays in standard-only mode.
+  return { ...rest, ...selector, ...(speedTiers !== undefined ? { speedTiers: [] } : {}) };
+}
 
 function normalizeImageInput(value: unknown): "auto" | "disabled" {
   return value === "disabled" ? "disabled" : "auto";
@@ -114,8 +172,9 @@ function normalizeReasoningEffortMode(value: unknown): "strict" | "adaptive" {
   return value === "adaptive" ? "adaptive" : "strict";
 }
 
-export interface ComboItem {
+export interface ComboItem extends ComboPolicies {
   id: string;
+  revision?: string;
   /** Wire id shown to clients, e.g. combo/free */
   model: string;
   /** Optional public model name replacing the default combo/<id> slug; null = default. */
@@ -124,33 +183,44 @@ export interface ComboItem {
   nativeAlias: boolean;
   /** Display-only catalog label used by native aliases. */
   displayName: string | null;
+  description?: string | null;
   strategy: ComboStrategy;
   stickyLimit: number;
   defaultEffort: ComboEffort | null;
+  cooldownMs?: number;
+  waitForCooldownMs?: number;
+  defaultEffortMode?: "fallback" | "force";
   imageInput?: "auto" | "disabled";
-  /**
-   * Picker-ladder policy. `adaptive` lets targets that advertise no effort control drop
-   * out of the intersection instead of emptying it for the whole group.
-   */
   reasoningEffortMode?: "strict" | "adaptive";
+  /** `jev` only: self-hosted decision provider id; null/omitted = canonical TypeSafe JEV. */
+  decisionProvider?: string | null;
+  /** `jev` only: independently routed decision model; mutually exclusive with provider. */
+  decisionModel?: string | null;
+  /** `jev` only: decision deadline in ms; null/omitted = the server default. */
+  decisionTimeoutMs?: number | null;
+  /** `jev` only: undefined preserves an omitted setting; null explicitly turns the pin off. */
+  sessionPin?: JevSessionPinConfig | null;
+  allowMeteredTargets?: boolean;
+  quotaOnlyFallback?: boolean;
+  preserveFallbackModel?: boolean;
   targets: ComboTarget[];
 }
 
-export interface ComboSections {
+interface ComboSections {
   failover: ComboItem[];
   roundRobin: ComboItem[];
   other: ComboItem[];
 }
 
-export interface ComboAttentionItem {
+interface ComboAttentionItem {
   id: string;
   model: string;
   reason: "few-targets" | "empty-targets" | "catalog-omitted" | "all-targets-exhausted";
 }
 
 export const COMBO_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
-/** One optional "/" segment, each segment id-shaped — mirrors src/combos/types.ts (colon included for Ollama `:tag` ids). */
-export const COMBO_ALIAS_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}(\/[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63})?$/;
+/** One optional "/" segment, each segment id-shaped — mirrors src/combos/types.ts. */
+const COMBO_ALIAS_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}(\/[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63})?$/;
 const NATIVE_OPENAI_FAMILY_RE = /^(?:gpt-|o1-|o3-|o4-|codex-)/;
 
 export function isValidComboId(id: string): boolean {
@@ -180,32 +250,55 @@ export function updateComboAliasDraft(item: ComboItem, rawAlias: string): ComboI
   };
 }
 
+function normalizeDecisionProvider(raw: unknown): string | null {
+  const id = typeof raw === "string" ? raw.trim() : "";
+  return id && id !== CANONICAL_JEV_DECISION_PROVIDER ? id : null;
+}
+
+function normalizeDecisionTimeoutMs(raw: unknown): number | null {
+  return typeof raw === "number" && Number.isInteger(raw) ? raw : null;
+}
+
 function normalizeAlias(raw: unknown): string | null {
   return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 }
 
-export function normalizeStrategy(raw: unknown): ComboStrategy {
+function normalizeStrategy(raw: unknown): ComboStrategy {
   return typeof raw === "string" && COMBO_STRATEGY_SET.has(raw)
     ? raw as ComboStrategy
     : "failover";
 }
 
-export function normalizeStickyLimit(raw: unknown): number {
+function normalizeStickyLimit(raw: unknown): number {
   return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= 100
     ? raw
     : 1;
 }
 
-export function normalizeDefaultEffort(raw: unknown): ComboEffort | null {
+function normalizeDefaultEffort(raw: unknown): ComboEffort | null {
   return typeof raw === "string" && (COMBO_EFFORTS as string[]).includes(raw)
     ? (raw as ComboEffort)
     : null;
 }
 
-export function normalizeWeight(raw: unknown): number | undefined {
+function normalizeWeight(raw: unknown): number | undefined {
   return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= 10000
     ? raw
     : undefined;
+}
+
+function normalizeTargetReasoningEfforts(raw: unknown): ComboEffort[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const efforts: ComboEffort[] = [];
+  const seen = new Set<ComboEffort>();
+  for (const value of raw) {
+    if (typeof value !== "string" || !(COMBO_EFFORTS as string[]).includes(value)) return undefined;
+    const effort = value as ComboEffort;
+    if (seen.has(effort)) return undefined;
+    seen.add(effort);
+    efforts.push(effort);
+  }
+  return efforts;
 }
 
 export function parseComboList(payload: unknown): ComboItem[] {
@@ -227,21 +320,53 @@ export function parseComboList(payload: unknown): ComboItem[] {
       const model = typeof tr.model === "string" ? tr.model.trim() : "";
       if (!provider || !model) continue;
       const weight = normalizeWeight(tr.weight);
-      targets.push(weight !== undefined ? newComboTarget({ provider, model, weight }) : newComboTarget({ provider, model }));
+      const reasoningEfforts = normalizeTargetReasoningEfforts(tr.reasoningEfforts);
+      const speedTiers = isComboSpeedTiers(tr.speedTiers) ? tr.speedTiers : undefined;
+      targets.push(newComboTarget({
+        provider,
+        model,
+        ...(tr.metered === true ? { metered: true } : {}),
+        ...(tr.lastResort === true ? { lastResort: true } : {}),
+        ...(isJevCostTier(tr.costTier) ? { costTier: tr.costTier } : {}),
+        ...(weight !== undefined ? { weight } : {}),
+        ...(reasoningEfforts !== undefined ? { reasoningEfforts } : {}),
+        ...(speedTiers !== undefined ? { speedTiers } : {}),
+        ...(typeof tr.modelProfile === "string" ? { modelProfile: tr.modelProfile } : {}),
+      }));
     }
+    const decisionProvider = normalizeDecisionProvider(r.decisionProvider);
+    const decisionModel = normalizeAlias(r.decisionModel);
+    const decisionTimeoutMs = normalizeDecisionTimeoutMs(r.decisionTimeoutMs);
+    const sessionPin = r.sessionPin === null ? null : normalizeJevSessionPin(r.sessionPin);
     out.push({
       id,
+      ...(typeof r.revision === "string" ? { revision: r.revision } : {}),
       model: typeof r.model === "string" && r.model.trim()
         ? r.model.trim()
         : comboPublicModelId(id, normalizeAlias(r.alias)),
       alias: normalizeAlias(r.alias),
       nativeAlias: r.nativeAlias === true,
+      ...(r.allowMeteredTargets === true ? { allowMeteredTargets: true } : {}),
+      ...(r.quotaOnlyFallback === true ? { quotaOnlyFallback: true } : {}),
+      ...(r.preserveFallbackModel === true ? { preserveFallbackModel: true } : {}),
       displayName: normalizeAlias(r.displayName),
+      description: typeof r.description === "string" ? r.description : null,
       strategy: normalizeStrategy(r.strategy),
+      ...parseComboPolicies(r),
       stickyLimit: normalizeStickyLimit(r.stickyLimit),
       defaultEffort: normalizeDefaultEffort(r.defaultEffort),
+      ...(typeof r.cooldownMs === "number" && Number.isInteger(r.cooldownMs) && r.cooldownMs >= 1 && r.cooldownMs <= 600_000
+        ? { cooldownMs: r.cooldownMs } : {}),
+      ...(typeof r.waitForCooldownMs === "number" && Number.isInteger(r.waitForCooldownMs) && r.waitForCooldownMs >= 0 && r.waitForCooldownMs <= 600_000
+        ? { waitForCooldownMs: r.waitForCooldownMs } : {}),
+      ...(r.defaultEffortMode === "force" ? { defaultEffortMode: "force" as const } : {}),
       imageInput: normalizeImageInput(r.imageInput),
       reasoningEffortMode: normalizeReasoningEffortMode(r.reasoningEffortMode),
+      // Sparse like the wire: only a JEV combo that names a service or deadline carries them.
+      ...(decisionProvider !== null ? { decisionProvider } : {}),
+      ...(decisionModel !== null ? { decisionModel } : {}),
+      ...(decisionTimeoutMs !== null ? { decisionTimeoutMs } : {}),
+      ...(sessionPin !== undefined ? { sessionPin } : {}),
       targets,
     });
   }
@@ -282,133 +407,36 @@ function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function quotaTimestampIsFresh(value: unknown, now: number): boolean {
-  const timestamp = finiteNumber(value);
-  return timestamp !== null && now - timestamp < COMBO_QUOTA_MAX_AGE_MS;
-}
-
-function nonNegativeInteger(value: unknown): number | null {
-  const number = finiteNumber(value);
-  return number !== null && Number.isInteger(number) && number >= 0 ? number : null;
-}
-
-function aggregateWindowIsComplete(value: unknown, now: number): boolean {
-  const window = recordFromUnknown(value);
-  const usedPercent = finiteNumber(window?.usedPercent);
-  return !!window
-    && usedPercent !== null
-    && usedPercent >= 0
-    && nonNegativeInteger(window.includedAccounts) !== null
-    && (nonNegativeInteger(window.includedAccounts) ?? 0) > 0
-    && nonNegativeInteger(window.excludedAccounts) === 0
-    && window.incomplete === false
-    && quotaTimestampIsFresh(window.updatedAt, now);
-}
-
-function aggregateEvidenceIsComplete(value: unknown, now: number): boolean {
-  const aggregation = recordFromUnknown(value);
-  if (
-    !aggregation
-    || aggregation.kind !== "capacity-weighted-v1"
-    || aggregation.scope !== "routable-known"
-    || aggregation.presentation !== "aggregate"
-    || aggregation.incomplete !== false
-  ) return false;
-
-  for (const key of [
-    "includedAccounts",
-    "excludedAccounts",
-    "unknownPlanAccounts",
-    "missingQuotaAccounts",
-    "pausedAccounts",
-    "reauthAccounts",
-    "staleQuotaAccounts",
-    "partialWindowAccounts",
-  ] as const) {
-    if (nonNegativeInteger(aggregation[key]) === null) return false;
-  }
-  if ((nonNegativeInteger(aggregation.includedAccounts) ?? 0) === 0) return false;
-  for (const key of [
-    "excludedAccounts",
-    "unknownPlanAccounts",
-    "missingQuotaAccounts",
-    "pausedAccounts",
-    "reauthAccounts",
-    "staleQuotaAccounts",
-    "partialWindowAccounts",
-  ] as const) {
-    if (aggregation[key] !== 0) return false;
-  }
-
-  let hasWindow = false;
-  for (const key of ["fiveHour", "weekly", "monthly"] as const) {
-    if (!Object.hasOwn(aggregation, key)) continue;
-    if (!aggregateWindowIsComplete(aggregation[key], now)) return false;
-    hasWindow = true;
-  }
-  if (Object.hasOwn(aggregation, "customWindows")) {
-    if (!Array.isArray(aggregation.customWindows)) return false;
-    for (const value of aggregation.customWindows) {
-      const custom = recordFromUnknown(value);
-      if (!custom || typeof custom.label !== "string" || !custom.label.trim()) return false;
-      if (!aggregateWindowIsComplete(custom, now)) return false;
-      hasWindow = true;
-    }
-  }
-  return hasWindow;
+function routingQuotaFromReport(raw: Record<string, unknown>, now: number): {
+  state: "available" | "exhausted";
+  validUntil: number;
+} | null {
+  const routing = recordFromUnknown(raw.routingQuota);
+  if (!routing || (routing.state !== "available" && routing.state !== "exhausted")) return null;
+  const updatedAt = finiteNumber(routing.updatedAt);
+  const validUntil = finiteNumber(routing.validUntil);
+  if (updatedAt === null || updatedAt < 0 || updatedAt > now
+    || now - updatedAt >= COMBO_QUOTA_MAX_AGE_MS
+    || validUntil === null || validUntil <= now
+    || validUntil > updatedAt + COMBO_QUOTA_MAX_AGE_MS) return null;
+  return { state: routing.state, validUntil };
 }
 
 function quotaStateFromReport(raw: Record<string, unknown>, now: number): ComboQuotaState {
-  if (!quotaTimestampIsFresh(raw.updatedAt, now)) return "unknown";
-  const quota = recordFromUnknown(raw.quota);
-  if (!quota || !quotaTimestampIsFresh(quota.updatedAt, now)) return "unknown";
-  if (raw.aggregation !== undefined && !aggregateEvidenceIsComplete(raw.aggregation, now)) return "unknown";
+  return routingQuotaFromReport(raw, now)?.state ?? "unknown";
+}
 
-  let hasEvidence = false;
-  let exhausted = false;
-  for (const key of ["fiveHourPercent", "weeklyPercent", "monthlyPercent"] as const) {
-    if (!Object.hasOwn(quota, key)) continue;
-    const percent = finiteNumber(quota[key]);
-    if (percent === null || percent < 0) return "unknown";
-    hasEvidence = true;
-    if (percent >= 100) exhausted = true;
+/** The next expiry also wakes the page when no poll response has arrived. */
+export function nextProviderQuotaStateExpiration(reports: unknown, now = Date.now()): number | undefined {
+  if (!Array.isArray(reports)) return undefined;
+  let next: number | undefined;
+  for (const value of reports) {
+    const report = recordFromUnknown(value);
+    if (!report || typeof report.provider !== "string" || !report.provider.trim()) continue;
+    const routing = routingQuotaFromReport(report, now);
+    if (routing && (next === undefined || routing.validUntil < next)) next = routing.validUntil;
   }
-  for (const key of ["fiveHourResetAt", "weeklyResetAt", "monthlyResetAt"] as const) {
-    if (Object.hasOwn(quota, key) && finiteNumber(quota[key]) === null) return "unknown";
-  }
-
-  if (Object.hasOwn(quota, "customWindows")) {
-    if (!Array.isArray(quota.customWindows)) return "unknown";
-    for (const value of quota.customWindows) {
-      const window = recordFromUnknown(value);
-      const percent = finiteNumber(window?.percent);
-      if (!window || typeof window.label !== "string" || !window.label.trim() || percent === null || percent < 0) {
-        return "unknown";
-      }
-      if (Object.hasOwn(window, "resetAt") && finiteNumber(window.resetAt) === null) return "unknown";
-      hasEvidence = true;
-      if (percent >= 100) exhausted = true;
-    }
-  }
-
-  if (Object.hasOwn(quota, "creditsUsd")) {
-    const credits = recordFromUnknown(quota.creditsUsd);
-    if (!credits) return "unknown";
-    const used = finiteNumber(credits.used);
-    const limit = finiteNumber(credits.limit);
-    const remaining = finiteNumber(credits.remaining);
-    const percent = finiteNumber(credits.percent);
-    if (used === null || used < 0 || limit === null || limit < 0 || remaining === null || percent === null || percent < 0) {
-      return "unknown";
-    }
-    if (credits.unlimited !== undefined && typeof credits.unlimited !== "boolean") return "unknown";
-    if (Object.hasOwn(credits, "expiresAt") && finiteNumber(credits.expiresAt) === null) return "unknown";
-    hasEvidence = true;
-    if (credits.unlimited !== true && remaining <= 0) exhausted = true;
-  }
-
-  if (!hasEvidence) return "unknown";
-  return exhausted ? "exhausted" : "available";
+  return next;
 }
 
 /** Fail-unknown parser for the live `/api/provider-quotas` report array. */
@@ -430,10 +458,6 @@ export function providerQuotaStatesFromReports(
   return states;
 }
 
-/**
- * A combo is exhausted only when it has at least one configured, enabled,
- * complete target and every such target has known exhausted quota evidence.
- */
 export function comboQuotaState(
   targets: readonly ComboTarget[],
   providerQuotaStates: ProviderQuotaStates,
@@ -489,56 +513,177 @@ export function buildComboAttention(
   return out;
 }
 
+function targetReasoningEffortsEqual(a: ComboTarget, b: ComboTarget): boolean {
+  if (a.reasoningEfforts === undefined || b.reasoningEfforts === undefined) {
+    return a.reasoningEfforts === b.reasoningEfforts;
+  }
+  return a.reasoningEfforts.length === b.reasoningEfforts.length
+    && a.reasoningEfforts.every((effort, index) => effort === b.reasoningEfforts![index]);
+}
+
+function targetSpeedTiersEqual(a: ComboTarget, b: ComboTarget): boolean {
+  if (a.speedTiers === undefined || b.speedTiers === undefined) return a.speedTiers === b.speedTiers;
+  if (a.speedTiers.length !== b.speedTiers.length) return false;
+  const savedTiers = new Set(b.speedTiers);
+  return a.speedTiers.every(tier => savedTiers.has(tier));
+}
+
 export function draftEquals(a: ComboItem, b: ComboItem): boolean {
   if (
     a.id !== b.id
     || a.alias !== b.alias
     || a.nativeAlias !== b.nativeAlias
     || a.displayName !== b.displayName
+    || a.description !== b.description
     || a.strategy !== b.strategy
+    || Object.keys(comboPolicyPatch(a, b)).length > 0
+    || Boolean(a.allowMeteredTargets) !== Boolean(b.allowMeteredTargets)
+    || (a.strategy === "failover" && (Boolean(a.quotaOnlyFallback) !== Boolean(b.quotaOnlyFallback)
+      || Boolean(a.preserveFallbackModel) !== Boolean(b.preserveFallbackModel)))
     || a.stickyLimit !== b.stickyLimit
     || a.defaultEffort !== b.defaultEffort
+    || (a.cooldownMs ?? null) !== (b.cooldownMs ?? null)
+    || (a.waitForCooldownMs ?? 0) !== (b.waitForCooldownMs ?? 0)
+    || (a.defaultEffortMode ?? "fallback") !== (b.defaultEffortMode ?? "fallback")
     || (a.imageInput ?? "auto") !== (b.imageInput ?? "auto")
     || (a.reasoningEffortMode ?? "strict") !== (b.reasoningEffortMode ?? "strict")
+    // Only JEV sends these; another strategy keeps them in the draft for a switch back.
+    || (a.strategy === "jev" && (
+      (a.decisionProvider ?? null) !== (b.decisionProvider ?? null)
+      || (a.decisionModel ?? null) !== (b.decisionModel ?? null)
+      || (a.decisionTimeoutMs ?? null) !== (b.decisionTimeoutMs ?? null)
+      || (a.sessionPin === undefined) !== (b.sessionPin === undefined)
+      || (a.sessionPin?.ttlMs ?? null) !== (b.sessionPin?.ttlMs ?? null)
+      || (a.sessionPin?.effort ?? null) !== (b.sessionPin?.effort ?? null)
+    ))
   ) return false;
   if (a.targets.length !== b.targets.length) return false;
   return a.targets.every((t, i) => {
     const o = b.targets[i]!;
-    return t.provider === o.provider && t.model === o.model && (t.weight ?? 1) === (o.weight ?? 1);
+    return t.provider === o.provider
+      && t.model === o.model
+      && Boolean(t.metered) === Boolean(o.metered)
+      && Boolean(t.lastResort) === Boolean(o.lastResort)
+      && (t.costTier ?? null) === (o.costTier ?? null)
+      && (t.weight ?? 1) === (o.weight ?? 1)
+      && targetReasoningEffortsEqual(t, o)
+      && targetSpeedTiersEqual(t, o)
+      && (t.modelProfile ?? "") === (o.modelProfile ?? "");
   });
 }
 
-export function toPutBody(item: ComboItem, options: { renameFrom?: string } = {}): {
+export function toPutBody(
+  item: ComboItem,
+  options: {
+    renameFrom?: string;
+    visionSidecarTargets?: Array<{ provider: string; model: string }>;
+    stored?: ComboItem | null;
+    /** Create only: the server refuses when a combo with this id exists. */
+    ifAbsent?: true;
+  } = {},
+): {
   id: string;
+  ifRevision?: string;
+  ifAbsent?: true;
   renameFrom?: string;
-  combo: {
+  visionSidecarTargets?: Array<{ provider: string; model: string }>;
+  combo: ComboPolicies & {
     targets: ComboTarget[];
     strategy: ComboStrategy;
     stickyLimit?: number;
     defaultEffort: ComboEffort | null;
-    imageInput?: "disabled";
-    reasoningEffortMode?: "adaptive";
+    imageInput: "auto" | "disabled";
+    reasoningEffortMode: "strict" | "adaptive";
     alias?: string;
     nativeAlias?: true;
+    allowMeteredTargets?: boolean;
+    quotaOnlyFallback?: boolean;
+    preserveFallbackModel?: boolean;
     displayName?: string;
+    description?: string;
+    cooldownMs?: number;
+    waitForCooldownMs?: number;
+    defaultEffortMode?: "force";
+    decisionProvider?: string | null;
+    decisionModel?: string | null;
+    decisionTimeoutMs?: number | null;
+    sessionPin?: JevSessionPinConfig | null;
   };
 } {
   const weighted = item.strategy === "round-robin" || item.strategy === "random";
+  const failover = item.strategy === "failover";
+  const { stored } = options;
+  const changed = (value: boolean | undefined, before: boolean | undefined) =>
+    stored !== undefined && Boolean(value) !== Boolean(before);
+  // The server carries an omitted flag over per target, matched on trimmed provider+model.
+  const storedMetered = new Map(stored?.targets.map(target =>
+    [`${target.provider.trim()}/${target.model.trim()}`, target.metered]));
+  const storedLastResort = new Map(stored?.targets.map(target =>
+    [`${target.provider.trim()}/${target.model.trim()}`, target.lastResort]));
+  const storedCostTier = new Map(stored?.targets.map(target =>
+    [`${target.provider.trim()}/${target.model.trim()}`, target.costTier]));
   return {
     id: item.id.trim(),
+    ...(stored?.revision !== undefined ? { ifRevision: stored.revision } : {}),
+    ...(options.ifAbsent ? { ifAbsent: true as const } : {}),
     ...(options.renameFrom ? { renameFrom: options.renameFrom } : {}),
+    ...(options.visionSidecarTargets?.length ? { visionSidecarTargets: options.visionSidecarTargets } : {}),
     combo: {
-      targets: item.targets.map((target) => weighted
-        ? { provider: target.provider.trim(), model: target.model.trim(), weight: target.weight ?? 1 }
-        : { provider: target.provider.trim(), model: target.model.trim() }),
+      ...comboPolicyPatch(item, stored),
+      targets: item.targets.map((target) => ({
+        provider: target.provider.trim(),
+        model: target.model.trim(),
+        ...(changed(target.metered, storedMetered.get(`${target.provider.trim()}/${target.model.trim()}`))
+          ? { metered: Boolean(target.metered) }
+          : {}),
+        ...(target.lastResort ? { lastResort: true } : storedLastResort.get(`${target.provider.trim()}/${target.model.trim()}`) ? { lastResort: false } : {}),
+        ...(target.costTier ? { costTier: target.costTier } : storedCostTier.get(`${target.provider.trim()}/${target.model.trim()}`) !== undefined ? { costTier: null } : {}),
+        ...(weighted ? { weight: target.weight ?? 1 } : {}),
+        ...(target.reasoningEfforts !== undefined
+          ? { reasoningEfforts: [...target.reasoningEfforts] }
+          : {}),
+        ...(target.speedTiers !== undefined ? { speedTiers: [...target.speedTiers] } : {}),
+        ...(target.modelProfile?.trim()
+          ? { modelProfile: target.modelProfile.trim() }
+          : {}),
+      })),
       strategy: item.strategy,
+      ...(changed(item.allowMeteredTargets, stored?.allowMeteredTargets)
+        ? { allowMeteredTargets: Boolean(item.allowMeteredTargets) }
+        : {}),
+      ...(failover && changed(item.quotaOnlyFallback, stored?.quotaOnlyFallback)
+        ? { quotaOnlyFallback: Boolean(item.quotaOnlyFallback) }
+        : {}),
+      ...(failover && changed(item.preserveFallbackModel, stored?.preserveFallbackModel)
+        ? { preserveFallbackModel: Boolean(item.preserveFallbackModel) }
+        : {}),
       defaultEffort: item.defaultEffort,
-      ...(item.imageInput === "disabled" ? { imageInput: "disabled" as const } : {}),
-      ...(item.reasoningEffortMode === "adaptive" ? { reasoningEffortMode: "adaptive" as const } : {}),
+      // The server preserves an omitted field from the stored combo (#5687), so the dashboard
+      // must send both explicitly or switching back to auto/strict would never take effect.
+      // Storage stays sparse: the server drops the defaults before persisting.
+      imageInput: item.imageInput === "disabled" ? "disabled" : "auto",
+      reasoningEffortMode: item.reasoningEffortMode === "adaptive" ? "adaptive" : "strict",
       ...(item.strategy === "round-robin" ? { stickyLimit: item.stickyLimit } : {}),
       ...(item.alias && item.alias.trim() ? { alias: item.alias.trim() } : {}),
       ...(item.nativeAlias ? { nativeAlias: true } : {}),
       ...(item.displayName && item.displayName.trim() ? { displayName: item.displayName.trim() } : {}),
+      // The page does not edit these, and the server keeps them on an update that omits them. A new
+      // combo has no stored row to keep them from, so recreating a removed one has to send them.
+      ...(stored === null ? {
+        ...(item.description?.trim() ? { description: item.description.trim() } : {}),
+        ...(item.cooldownMs !== undefined ? { cooldownMs: item.cooldownMs } : {}),
+        ...(item.waitForCooldownMs ? { waitForCooldownMs: item.waitForCooldownMs } : {}),
+        // The server refuses "force" without an effort to force.
+        ...(item.defaultEffortMode === "force" && item.defaultEffort !== null ? { defaultEffortMode: "force" as const } : {}),
+      } : {}),
+      ...(item.strategy === "jev"
+        ? {
+            decisionProvider: item.decisionModel?.trim() ? null : normalizeDecisionProvider(item.decisionProvider),
+            decisionModel: item.decisionModel?.trim() || null,
+            decisionTimeoutMs: item.decisionTimeoutMs ?? null,
+            ...(item.sessionPin !== undefined ? { sessionPin: item.sessionPin } : {}),
+          }
+        : {}),
     },
   };
 }
@@ -562,16 +707,27 @@ export type ComboDraftError =
   | "duplicateTarget"
   | "invalidStickyLimit"
   | "invalidWeight"
+  | "invalidReasoningEfforts"
+  | "invalidModelProfile"
+  | "invalidReprobe"
+  | "invalidQuotaTiers"
+  | "invalidDecisionTimeout"
+  | "invalidSessionPin"
+  | "invalidDecisionProvider"
+  | "invalidDecisionModel"
   | "noEnabledTarget";
 
 export function validateComboDraft(
   item: ComboItem,
   options: {
     existingIds: readonly string[];
+    combos?: readonly ComboItem[];
+    decisionModels?: readonly string[];
     /** Aliases already taken by OTHER combos (callers exclude the edited combo). */
     existingAliases?: readonly string[];
     isCreate: boolean;
-    providers: Readonly<Record<string, { disabled?: boolean }>>;
+    /** Every configured provider; decision fields let a JEV decision service be checked. */
+    providers: Readonly<Record<string, JevDecisionRow>>;
   },
 ): ComboDraftError | null {
   const id = item.id.trim();
@@ -606,6 +762,19 @@ export function validateComboDraft(
   for (const t of item.targets) {
     if (!t.provider.trim() || !t.model.trim()) return "incompleteTarget";
     if (!Object.hasOwn(options.providers, t.provider.trim())) return "unknownProvider";
+    if (t.reasoningEfforts !== undefined
+      && (t.reasoningEfforts.length === 0
+        || t.reasoningEfforts.some(effort => !COMBO_EFFORTS.includes(effort))
+        || new Set(t.reasoningEfforts).size !== t.reasoningEfforts.length)) {
+      return "invalidReasoningEfforts";
+    }
+    if (t.modelProfile !== undefined
+      && (t.modelProfile.length > 512 || [...t.modelProfile].some(char => {
+        const code = char.charCodeAt(0);
+        return (code < 32 && code !== 9 && code !== 10 && code !== 13) || code === 127;
+      }))) {
+      return "invalidModelProfile";
+    }
   }
 
   const targets = new Set<string>();
@@ -627,6 +796,30 @@ export function validateComboDraft(
     }
   }
 
+  if (invalidReprobe(item.cooldownReprobe)) return "invalidReprobe";
+  if (item.strategy === "jev" && item.decisionQuotaTiers != null && !normalizeJevQuotaTiers(item.decisionQuotaTiers)) {
+    return "invalidQuotaTiers";
+  }
+  if (item.strategy === "jev" && item.sessionPin != null && !normalizeJevSessionPin(item.sessionPin)) {
+    return "invalidSessionPin";
+  }
+  if (item.strategy === "jev" && item.decisionTimeoutMs != null
+    && (!Number.isInteger(item.decisionTimeoutMs)
+      || item.decisionTimeoutMs < JEV_DECISION_TIMEOUT_MIN_MS
+      || item.decisionTimeoutMs > JEV_DECISION_TIMEOUT_MAX_MS)) {
+    return "invalidDecisionTimeout";
+  }
+  if (item.strategy === "jev" && jevDecisionMethod(item) === "model") {
+    const route = item.decisionModel?.trim() ?? "";
+    if (!route || route.length > 512 || item.decisionProvider != null
+      || jevDecisionModelForbidden(route, options.combos ?? [], item)
+      || options.decisionModels && !options.decisionModels.includes(route)) return "invalidDecisionModel";
+  }
+  if (item.strategy === "jev" && jevDecisionMethod(item) === "systemone"
+    && (!item.decisionProvider?.trim() || jevDecisionProviderIssue(item.decisionProvider, options.providers) !== null)) {
+    return "invalidDecisionProvider";
+  }
+
   if (!item.targets.some((target) => options.providers[target.provider.trim()]?.disabled !== true)) {
     return "noEnabledTarget";
   }
@@ -640,11 +833,98 @@ export function emptyDraft(id = ""): ComboItem {
     alias: null,
     nativeAlias: false,
     displayName: null,
+    description: null,
     strategy: "failover",
     stickyLimit: 1,
     defaultEffort: null,
     imageInput: "auto",
     reasoningEffortMode: "strict",
     targets: [newComboTarget()],
+  };
+}
+
+const JEV_AUTO_MODEL_IDS = ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-luna"] as const;
+
+/** Build the opt-in JEV Combo template from models that are available right now. */
+export function jevAutoDraft(
+  models: readonly { provider: string; id: string }[],
+  eligibleProviders?: ReadonlySet<string>,
+  decisionProvider?: string | null,
+): ComboItem {
+  const targets = JEV_AUTO_MODEL_IDS.flatMap((id) => {
+    const model = models.find((candidate) => candidate.id === id
+      && (eligibleProviders === undefined || eligibleProviders.has(candidate.provider)));
+    return model ? [newComboTarget({ provider: model.provider, model: model.id })] : [];
+  });
+  return {
+    id: "jev-auto",
+    model: "jev-auto",
+    alias: "jev-auto",
+    nativeAlias: false,
+    displayName: null,
+    description: null,
+    strategy: "jev",
+    stickyLimit: 1,
+    defaultEffort: null,
+    imageInput: "auto",
+    reasoningEffortMode: "adaptive",
+    decisionProvider: normalizeDecisionProvider(decisionProvider),
+    targets: targets.length > 0 ? targets : [newComboTarget()],
+  };
+}
+
+/** Why a combo's `decisionProvider` is unusable, or null for TypeSafe or a usable row. */
+export function jevDecisionProviderIssue(
+  decisionProvider: string | null | undefined,
+  providers: Readonly<Record<string, JevDecisionRow>>,
+): JevDecisionIssue | null {
+  const id = normalizeDecisionProvider(decisionProvider);
+  if (id === null) return null;
+  return jevDecisionRowIssue(Object.hasOwn(providers, id) ? providers[id] : undefined);
+}
+
+interface JevDecisionServiceOption {
+  /** Provider id written to `decisionProvider`; null selects canonical TypeSafe JEV. */
+  id: string | null;
+  baseUrl?: string;
+  /** Why the server would reject or the runtime would skip this service; absent when usable. */
+  issue?: JevDecisionIssue;
+}
+
+export function jevDecisionServiceOptions(
+  providers: readonly (JevDecisionRow & { name: string })[],
+  current?: string | null,
+): JevDecisionServiceOption[] {
+  const rows: JevDecisionServiceOption[] = providers
+    .filter(provider => provider.adapter === "jev-decision" && provider.name !== CANONICAL_JEV_DECISION_PROVIDER)
+    .toSorted((a, b) => a.name.localeCompare(b.name))
+    .map(provider => {
+      const issue = jevDecisionRowIssue(provider);
+      return {
+        id: provider.name,
+        ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+        ...(issue ? { issue } : {}),
+      };
+    });
+  const selected = normalizeDecisionProvider(current);
+  const stale: JevDecisionServiceOption[] = selected !== null && !rows.some(row => row.id === selected)
+    ? [{ id: selected, issue: providers.some(provider => provider.name === selected) ? "notDecision" : "missing" }]
+    : [];
+  return [{ id: null }, ...rows, ...stale];
+}
+
+/** Read-only decision-service facts for a JEV combo, or null for other strategies. */
+export function jevDecisionSummary(
+  item: Pick<ComboItem, "strategy" | "decisionProvider" | "decisionModel" | "decisionTimeoutMs">,
+  providers: readonly { name: string; adapter?: string; baseUrl?: string }[],
+): { provider: string | null; model: string | null; baseUrl: string | null; timeoutMs: number | null } | null {
+  if (item.strategy !== "jev") return null;
+  const provider = normalizeDecisionProvider(item.decisionProvider);
+  const row = provider === null ? undefined : providers.find(candidate => candidate.name === provider);
+  return {
+    provider,
+    model: item.decisionModel?.trim() || null,
+    baseUrl: row?.baseUrl?.trim() || null,
+    timeoutMs: item.decisionTimeoutMs ?? null,
   };
 }

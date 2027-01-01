@@ -1,22 +1,34 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { navigateHash, normalizeHashPath } from "../hash-routing";
-import { useT } from "../i18n/shared";
+import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { navigateHash } from "../hash-routing";
+import { canonicalHashPath, type Page } from "../app-routing";
+import { useT } from "../i18n/translation-context";
 import ClientMark from "../components/ClientMark";
 import { INTEGRATION_MARKS } from "../components/integration-marks";
 import ApiKeys from "./ApiKeys";
 import Claude from "./Claude";
+import ClaudeDesktop from "./ClaudeDesktop";
 import Grok from "./Grok";
 import CursorIntegrationPage from "./integrations/CursorIntegrationPage";
+import GatewayClientsPage from "./integrations/GatewayClientsPage";
 import IntegrationsOverview from "./integrations/IntegrationsOverview";
+import OrcaRoute from "./integrations/OrcaRoute";
 import AsideProfilesPage from "./integrations/AsideProfilesPage";
+import HermesProfilesPage from "./integrations/HermesProfilesPage";
+import LazyCodexRoleModels from "./integrations/LazyCodexRoleModels";
 import FileIntegrationPage, {
   type FileIntegrationClientId,
 } from "./integrations/FileIntegrationPage";
 import { FILE_CLIENTS, TABS, type IntegrationTab } from "./integrations/integration-tabs";
 
+const ORCA_ACTIVITY_PAGES = ["usage", "logs"] as const satisfies readonly Page[];
+
 function readIntegrationTab(hash = window.location.hash): IntegrationTab {
-  const raw = normalizeHashPath(hash);
-  if (raw === "integrations/claude/desktop") return "claude";
+  // Read the destination, not a legacy spelling the route hook is about to replace.
+  const raw = canonicalHashPath(hash);
+  // Claude Desktop keeps #claude/desktop; the rest of #claude/* is the Claude tab, whose
+  // sub-tab is Claude's own business.
+  if (raw === "claude/desktop") return "claudeDesktop";
+  if (raw === "claude" || raw.startsWith("claude/")) return "claude";
   const match = TABS.find(tab => tab.hash === raw);
   return match?.id ?? "overview";
 }
@@ -29,13 +41,8 @@ function panelDomId(tab: IntegrationTab): string {
   return `integrations-panel-${tab}`;
 }
 
-/*
- * The strip carries 18 tabs on one row, which is precisely where a mark earns
- * its place: the eye finds a logo faster than it reads the tenth label. Two
- * tabs have no client behind them -- `overview` is the page itself and `keys`
- * is a credential surface, not an integration -- so they stay text-only rather
- * than borrowing a mark that would imply a client.
- */
+// Two tabs have no client behind them -- `overview` is the page itself and `keys` is a credential surface, not
+// an integration -- so they stay text-only rather than borrowing a mark that would imply a client.
 function tabMark(tab: IntegrationTab): string | null {
   if (tab === "overview" || tab === "keys") return null;
   return INTEGRATION_MARKS[tab] ?? null;
@@ -44,11 +51,6 @@ function tabMark(tab: IntegrationTab): string | null {
 export default function Integrations({ apiBase, machineApiBase = apiBase, connected = false }: { apiBase: string; machineApiBase?: string; connected?: boolean }) {
   const t = useT();
   const [tab, setTab] = useState<IntegrationTab>(readIntegrationTab);
-  /*
-   * Panels mount lazily and then STAY mounted, hidden, so a half-typed key or
-   * an unsaved Grok selection survives a tab hop. Each mounted panel is gated
-   * by `active`, which is what stops a hidden one from polling.
-   */
   const [mounted, setMounted] = useState<ReadonlySet<IntegrationTab>>(
     () => new Set([readIntegrationTab()]),
   );
@@ -81,12 +83,6 @@ export default function Integrations({ apiBase, machineApiBase = apiBase, connec
     } finally { setMachineSyncing(false); }
   };
 
-  /*
-   * Every tab change goes through here, whether it came from a click or from
-   * the browser's own history. Accumulating the mounted set in an effect
-   * instead would run a second render pass after every switch for a value
-   * both callers already know.
-   */
   const activateTab = (next: IntegrationTab) => {
     setTab(next);
     setMounted(current => (current.has(next) ? current : new Set([...current, next])));
@@ -114,6 +110,12 @@ export default function Integrations({ apiBase, machineApiBase = apiBase, connec
     }
   };
 
+  const openOverviewLink = (hash: string) => {
+    const target = TABS.find(candidate => candidate.hash === hash);
+    if (target) selectTab(target.id, true);
+    else navigateHash(hash);
+  };
+
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     const index = TABS.findIndex(candidate => candidate.id === tab);
     let nextIndex: number | null = null;
@@ -129,9 +131,9 @@ export default function Integrations({ apiBase, machineApiBase = apiBase, connec
   return (
     <section className="integrations-page">
       <div className="page-head">
-        <h2>{t("nav.integrations")}</h2>
+        <h2>{t("nav.connect")}</h2>
       </div>
-      <p className="page-sub">{t("integrations.subtitle")}</p>
+      <p className="page-sub">{t("connectV2.subtitle")}</p>
       {connected && (
         <section className="notice" aria-label={t("connection.clients.title")}>
           <strong>{t("connection.clients.title")}</strong>
@@ -140,10 +142,10 @@ export default function Integrations({ apiBase, machineApiBase = apiBase, connec
         </section>
       )}
 
-      <div className="page-tabs" role="tablist" aria-label={t("integrations.tabsLabel")}>
+      <div className="page-tabs connect-tabs" role="tablist" aria-label={t("integrations.tabsLabel")}>
         {TABS.map(definition => (
+          <Fragment key={definition.id}>
           <button
-            key={definition.id}
             ref={node => {
               if (node) tabRefs.current!.set(definition.id, node);
               else tabRefs.current!.delete(definition.id);
@@ -158,11 +160,14 @@ export default function Integrations({ apiBase, machineApiBase = apiBase, connec
             onClick={() => selectTab(definition.id, true)}
             onKeyDown={handleTabKeyDown}
           >
-            {tabMark(definition.id) && (
+            {definition.id !== "overview" && definition.id !== "keys" && (
               <ClientMark src={tabMark(definition.id)} label={t(definition.labelKey)} size={14} />
             )}
             {t(definition.labelKey)}
           </button>
+          {/* The two page-level tabs come first; a hairline sets them apart from the apps. */}
+          {definition.id === "keys" && <span className="connect-tabs-divider" role="presentation" />}
+          </Fragment>
         ))}
       </div>
 
@@ -178,7 +183,7 @@ export default function Integrations({ apiBase, machineApiBase = apiBase, connec
             hidden={!active}
           >
             {definition.id === "overview" && (
-              <IntegrationsOverview apiBase={apiBase} active={active} />
+              <IntegrationsOverview apiBase={apiBase} active={active} onOpen={openOverviewLink} />
             )}
             {definition.id === "keys" && <ApiKeys apiBase={apiBase} active={active} />}
             {definition.id === "codex" && (
@@ -194,16 +199,40 @@ export default function Integrations({ apiBase, machineApiBase = apiBase, connec
                 </button>
               </section>
             )}
-            {definition.id === "claude" && <Claude apiBase={apiBase} active={active} />}
+            {definition.id === "orca" && (
+              <section className="integration-native-page" aria-labelledby="orca-integration-title">
+                <h3 id="orca-integration-title">{t("integrations.tab.orca")}</h3>
+                <OrcaRoute apiBase={apiBase} active={active} />
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className="btn btn-ghost" onClick={() => selectTab("codex", true)}>
+                    {t("integrations.tab.codex")}
+                  </button>
+                  {ORCA_ACTIVITY_PAGES.map(page => (
+                    <a key={page} className="btn btn-ghost" href={`#${page}`}>{t(`nav.${page}`)}</a>
+                  ))}
+                </div>
+              </section>
+            )}
             {definition.id === "grok" && <Grok apiBase={apiBase} active={active} />}
+            {definition.id === "claude" && <Claude apiBase={apiBase} active={active} embedded />}
+            {definition.id === "claudeDesktop" && (
+              // claude-page scopes Desktop's status-bar styles; embedded drops the page head.
+              <div className="claude-page claude-page--embedded">
+                <ClaudeDesktop key={apiBase} apiBase={apiBase} active={active} />
+              </div>
+            )}
             {definition.id === "cursor" && <CursorIntegrationPage apiBase={apiBase} active={active} />}
+            {definition.id === "antigravity" && <GatewayClientsPage apiBase={apiBase} active={active} />}
             {FILE_CLIENTS.has(definition.id as FileIntegrationClientId) && (
-              definition.id === "aside" ? <AsideProfilesPage apiBase={apiBase} active={active} /> : <FileIntegrationPage
+              definition.id === "aside" ? <AsideProfilesPage apiBase={apiBase} active={active} />
+              : definition.id === "hermes" ? <HermesProfilesPage apiBase={apiBase} active={active} /> : <FileIntegrationPage
                 apiBase={apiBase}
                 client={definition.id as FileIntegrationClientId}
                 active={active}
               />
             )}
+            {/* Shown only when LazyCodex is detected, so a Pi-based omo install sees nothing new here. */}
+            {definition.id === "omo" && <LazyCodexRoleModels apiBase={apiBase} active={active} />}
           </div>
         );
       })}

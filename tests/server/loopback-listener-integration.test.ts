@@ -7,23 +7,32 @@
  * one, or serves routes outside its allowlist. These tests start real servers and speak HTTP
  * to them, so those regressions have somewhere to fail.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { connect } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
-import { startServer } from "../../src/server";
+import { startServer, waitForFailedStartRollback } from "../../src/server";
 import { runListenerShutdown } from "../../src/server/lifecycle";
 import {
+  AuxiliaryListenerBindError,
   findAvailablePort,
+  isAddrInUse,
   PortUnavailableError,
   setEphemeralPortAllocatorForTests,
 } from "../../src/server/ports";
 import type { OcxConfig } from "../../src/types";
 import { SERVER_BUDGET_MS } from "../helpers/test-budget";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { allowOwnInterfaceAddressesForTest } from "../helpers/network-egress-guard";
+
+// This suite connects to the machine's own non-loopback interface address on purpose; the
+// test network guard (#8848) refuses that address everywhere else.
+let restoreEgressGuard: (() => void) | undefined;
+beforeAll(() => { restoreEgressGuard = allowOwnInterfaceAddressesForTest(); });
+afterAll(() => restoreEgressGuard?.());
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousAdminToken = process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
@@ -65,11 +74,42 @@ async function freePort(): Promise<number> {
   return await findAvailablePort(0, "127.0.0.1");
 }
 
-/** Port 0 on the public listener can otherwise claim the just-released loopback port. */
-async function startLoopbackTestServer(loopbackPort: number) {
-  const publicPort = await findAvailablePort(0, "0.0.0.0", { reservedPort: loopbackPort });
-  expect(publicPort).not.toBe(loopbackPort);
-  return startServer(publicPort);
+const AUXILIARY_PORT_DRAWS = 3;
+
+/**
+ * Let the kernel assign the public port at bind time. A separate probe and release used to
+ * race other test workers on the wildcard address (CI runs 39786507816 and 51159305602).
+ * Auxiliary listeners still need concrete ports in the saved config. Redraw those ports
+ * only after a reported bind collision and the previous startup's rollback.
+ */
+async function startWithPublicPortZero<Ports extends { loopbackPort: number }>(configure: () => Promise<Ports>) {
+  for (let draw = 1; ; draw += 1) {
+    const ports = await configure();
+    try {
+      return { ...ports, server: startServer(0) };
+    } catch (error) {
+      await waitForFailedStartRollback(error);
+      const auxiliaryPortTaken = error instanceof AuxiliaryListenerBindError && isAddrInUse(error.cause);
+      if (!auxiliaryPortTaken || draw >= AUXILIARY_PORT_DRAWS) throw error;
+    }
+  }
+}
+
+function startLoopbackTestServer(configFor: (loopbackPort: number) => OcxConfig = baseConfig) {
+  return startWithPublicPortZero(async () => {
+    const loopbackPort = await freePort();
+    saveConfig(configFor(loopbackPort));
+    return { loopbackPort };
+  });
+}
+
+function startHubIngressServer(configFor: (managementPort: number, loopbackPort: number) => OcxConfig) {
+  return startWithPublicPortZero(async () => {
+    const managementPort = await freePort();
+    const loopbackPort = await findAvailablePort(0, "127.0.0.1", { reservedPort: managementPort });
+    saveConfig(configFor(managementPort, loopbackPort));
+    return { managementPort, loopbackPort };
+  });
 }
 
 function firstNonLoopbackIPv4(): string | null {
@@ -120,10 +160,7 @@ afterEach(() => {
 
 describe("hub management ingress", () => {
   test("binds only loopback and serves GUI plus authenticated management routes", async () => {
-    const managementPort = await freePort();
-    const publicPort = await findAvailablePort(0, "127.0.0.1", { reservedPort: managementPort });
-    saveConfig(hubIngressConfig(managementPort));
-    const server = startServer(publicPort);
+    const { server, managementPort } = await startHubIngressServer(managementPort => hubIngressConfig(managementPort));
     try {
       const page = await fetch(`http://127.0.0.1:${managementPort}/`, {
         headers: { Host: "hub.example.test", "Tailscale-User-Login": "alice@example.test" },
@@ -156,11 +193,46 @@ describe("hub management ingress", () => {
     }
   }, SERVER_BUDGET_MS);
 
+  test("client export through management ingress names the public bound port and ingress refuses inference", async () => {
+    const { server, managementPort } = await startHubIngressServer(managementPort => ({
+      ...hubIngressConfig(managementPort),
+      port: 0,
+      unauthenticatedLoopbackListener: { enabled: false },
+      claudeCode: { intercept: { enabled: false } },
+      defaultProvider: "static",
+      providers: {
+        static: {
+          adapter: "openai-chat",
+          baseUrl: "https://provider.example.test/v1",
+          liveModels: false,
+          models: ["static-model"],
+        },
+      },
+    }));
+    const base = `http://127.0.0.1:${managementPort}`;
+    const headers = {
+      Host: "hub.example.test",
+      Origin: "https://hub.example.test",
+      "x-opencodex-api-key": "admin-secret",
+    };
+    try {
+      expect(server.port).not.toBe(managementPort);
+      const exported = await fetch(`${base}/api/client-config?client=opencode`, { headers });
+      expect(exported.status).toBe(200);
+      const body = await exported.json() as {
+        config: { provider: { opencodex: { options: { baseURL: string } } } };
+      };
+      expect(body.config.provider.opencodex.options.baseURL).toBe(`http://127.0.0.1:${server.port}/v1`);
+      expect(body.config.provider.opencodex.options.baseURL).not.toContain(`:${managementPort}/`);
+      const inference = await fetch(`${base}/v1/models`, { headers });
+      expect(inference.status).toBe(404);
+    } finally {
+      await server.stop(true);
+    }
+  }, SERVER_BUDGET_MS);
+
   test("default-denies every data, health, readiness, WebSocket, and unknown-static route", async () => {
-    const managementPort = await freePort();
-    const publicPort = await findAvailablePort(0, "127.0.0.1", { reservedPort: managementPort });
-    saveConfig(hubIngressConfig(managementPort));
-    const server = startServer(publicPort);
+    const { server, managementPort } = await startHubIngressServer(managementPort => hubIngressConfig(managementPort));
     const base = `http://127.0.0.1:${managementPort}`;
     try {
       const denied: Array<{ path: string; headers?: Record<string, string> }> = [
@@ -170,6 +242,10 @@ describe("hub management ingress", () => {
         { path: "/readyz" },
         { path: "/v1/responses", headers: { Connection: "Upgrade", Upgrade: "websocket" } },
         { path: "/missing-static.js" },
+        // Ollama-compatible paths live under /api/ but are data plane, never management ingress.
+        { path: "/api/version" },
+        { path: "/api/tags" },
+        { path: "/api/chat" },
       ];
       for (const entry of denied) {
         const response = await fetch(`${base}${entry.path}`, { headers: entry.headers });
@@ -182,17 +258,21 @@ describe("hub management ingress", () => {
   });
 
   test("a failed management bind rolls back both earlier listeners", async () => {
-    const managementPort = await freePort();
-    const loopbackPort = await findAvailablePort(0, "127.0.0.1", { reservedPort: managementPort });
-    const publicPort = await findAvailablePort(0, "127.0.0.1", { reservedPort: loopbackPort });
     const squatter = Bun.serve({
-      port: managementPort,
+      port: 0,
       hostname: "127.0.0.1",
       fetch: () => new Response("occupied"),
     });
+    const managementPort = squatter.port!;
+    const loopbackPort = await freePort();
+    const publicPort = await findAvailablePort(0, "127.0.0.1", { reservedPort: loopbackPort });
     saveConfig(hubIngressConfig(managementPort, loopbackPort));
     try {
-      expect(() => startServer(publicPort)).toThrow();
+      let failure: unknown;
+      try { startServer(publicPort); } catch (error) { failure = error; }
+      expect(failure).toBeInstanceOf(AuxiliaryListenerBindError);
+      expect(failure).toMatchObject({ listener: "hub.managementIngress", port: managementPort, hostname: "127.0.0.1" });
+      expect((failure as Error).cause).toBeDefined();
       for (const port of [publicPort, loopbackPort]) {
         const rebound = Bun.serve({ port, hostname: "127.0.0.1", fetch: () => new Response("ok") });
         await rebound.stop(true);
@@ -203,11 +283,8 @@ describe("hub management ingress", () => {
   });
 
   test("normal shutdown closes public, data-loopback, and management listeners", async () => {
-    const managementPort = await freePort();
-    const loopbackPort = await findAvailablePort(0, "127.0.0.1", { reservedPort: managementPort });
-    const publicPort = await findAvailablePort(0, "127.0.0.1", { reservedPort: loopbackPort });
-    saveConfig(hubIngressConfig(managementPort, loopbackPort));
-    const server = startServer(publicPort);
+    const { server, managementPort, loopbackPort } = await startHubIngressServer(hubIngressConfig);
+    const publicPort = server.port!;
     await server.stop(true);
     for (const port of [publicPort, loopbackPort, managementPort]) {
       const rebound = Bun.serve({ port, hostname: "127.0.0.1", fetch: () => new Response("ok") });
@@ -228,10 +305,33 @@ describe("unauthenticated loopback listener", () => {
     }
   });
 
+  test("a taken loopback port gets a fresh draw without probing the public address", async () => {
+    const occupied = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("busy") });
+    let draws = 0;
+    setEphemeralPortAllocatorForTests(async hostname => {
+      expect(hostname).toBe("127.0.0.1");
+      if (++draws === 1) return occupied.port!;
+      setEphemeralPortAllocatorForTests(null);
+      return freePort();
+    });
+    try {
+      const { server, loopbackPort } = await startLoopbackTestServer();
+      try {
+        expect(draws).toBe(2);
+        expect(loopbackPort).not.toBe(occupied.port);
+        expect(server.port).not.toBe(loopbackPort);
+        expect((await fetch(`http://127.0.0.1:${loopbackPort}/v1/models`)).status).toBe(200);
+      } finally {
+        await server.stop(true);
+      }
+    } finally {
+      setEphemeralPortAllocatorForTests(null);
+      await occupied.stop(true);
+    }
+  }, SERVER_BUDGET_MS);
+
   test("admits without a credential while the public listener does not", async () => {
-    const loopbackPort = await freePort();
-    saveConfig(baseConfig(loopbackPort));
-    const server = await startLoopbackTestServer(loopbackPort);
+    const { server, loopbackPort } = await startLoopbackTestServer();
     try {
       // Same request, two sockets, two answers. This is the whole feature.
       const viaPublic = await fetch(`http://127.0.0.1:${server.port}/v1/models`);
@@ -252,9 +352,7 @@ describe("unauthenticated loopback listener", () => {
       console.warn("[loopback-listener] no non-loopback IPv4 interface; bind-scope check not run");
       return;
     }
-    const loopbackPort = await freePort();
-    saveConfig(baseConfig(loopbackPort));
-    const server = await startLoopbackTestServer(loopbackPort);
+    const { server, loopbackPort } = await startLoopbackTestServer();
     try {
       const refused = await new Promise<boolean>(resolve => {
         const socket = connect({ host: address, port: loopbackPort });
@@ -277,9 +375,7 @@ describe("unauthenticated loopback listener", () => {
   }, SERVER_BUDGET_MS);
 
   test("serves only the allowlisted routes, using each route's real method", async () => {
-    const loopbackPort = await freePort();
-    saveConfig(baseConfig(loopbackPort));
-    const server = await startLoopbackTestServer(loopbackPort);
+    const { server, loopbackPort } = await startLoopbackTestServer();
     const base = `http://127.0.0.1:${loopbackPort}`;
     try {
       // Each entry uses the METHOD its handler actually accepts. Probing a POST route with GET
@@ -290,9 +386,11 @@ describe("unauthenticated loopback listener", () => {
         { method: "GET", path: "/" },
         { method: "GET", path: "/healthz" },
         { method: "GET", path: "/readyz" },
-        { method: "POST", path: "/v1/chat/completions", body: '{"model":"x","messages":[]}' },
-        { method: "POST", path: "/v1/messages", body: '{"model":"x","messages":[]}' },
         { method: "GET", path: "/v1/opencodex/artifacts/x" },
+        // The inference wires are admitted as POST only (see the dedicated test below).
+        { method: "GET", path: "/v1/messages" },
+        { method: "GET", path: "/v1/chat/completions" },
+        { method: "GET", path: "/v1/messages/count_tokens" },
         // Voice call-create is admitted only as POST; the keyed sideband join only as an upgrade.
         { method: "GET", path: "/v1/live/rtc_x" },
         { method: "GET", path: "/v1/realtime/calls/rtc_x" },
@@ -304,6 +402,10 @@ describe("unauthenticated loopback listener", () => {
         { method: "GET", path: "/v1/alpha/search" },
         { method: "GET", path: "/v1/images/generations" },
         { method: "GET", path: "/v1/images/edits" },
+        // Ollama-compatible inference stays on the authenticated listener.
+        { method: "POST", path: "/api/chat", body: "{}" },
+        { method: "POST", path: "/api/generate", body: "{}" },
+        { method: "GET", path: "/api/tags" },
       ];
       for (const { method, path, body } of denied) {
         const res = await fetch(`${base}${path}`, {
@@ -321,10 +423,52 @@ describe("unauthenticated loopback listener", () => {
     }
   });
 
+  test("account probe requires management credentials and stays off the inference-only listener", async () => {
+    const { server, loopbackPort } = await startLoopbackTestServer();
+    const probe = (port: number, token?: string) => fetch(`http://127.0.0.1:${port}/api/oauth/accounts/probe`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(token ? { "x-opencodex-api-key": token } : {}) },
+      body: JSON.stringify({ provider: "google-antigravity" }),
+    });
+    try {
+      expect((await probe(server.port!)).status).toBe(401);
+      expect((await probe(server.port!, "public-secret")).status).toBe(401);
+      expect((await probe(loopbackPort, "admin-secret")).status).toBe(404);
+      const authorized = await probe(server.port!, "admin-secret");
+      expect(authorized.status).toBe(200);
+      expect(await authorized.json()).toMatchObject({ provider: "google-antigravity", results: [] });
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("a hub's /v1/hub-state stays off this listener (#4236)", async () => {
+    // The route is reachable with a data key on the PUBLIC listener, by design. It must not be
+    // reachable with no credential at all: it names the hub's providers and which of them are
+    // logged in, and the unauthenticated listener exists for the inference wires a directly
+    // spawned `codex app-server` speaks — not for discovery. A hub reads its own config.
+    const { server, loopbackPort } = await startLoopbackTestServer(port => ({ ...baseConfig(port), runtimeRole: "hub" } as OcxConfig));
+    try {
+      const viaLoopback = await fetch(`http://127.0.0.1:${loopbackPort}/v1/hub-state`);
+      expect(viaLoopback.status).toBe(404);
+      // The LISTENER's 404, not the route's. `hub_state_not_a_hub` would prove the request
+      // reached the handler and was merely turned away for the role; `not_found` proves the
+      // allowlist refused it first — and this host IS a hub, so the role gate would have passed.
+      expect(await viaLoopback.json()).toMatchObject({ error: { code: "not_found" } });
+      // And the route genuinely exists on this build and on this host, so the 404 above is the
+      // allowlist rather than a missing route passing vacuously.
+      const viaPublic = await fetch(`http://127.0.0.1:${server.port}/v1/hub-state`, {
+        headers: { "x-opencodex-api-key": "public-secret" },
+      });
+      expect(viaPublic.status).toBe(200);
+      expect(await viaPublic.json()).toMatchObject({ runtimeRole: "hub" });
+    } finally {
+      await server.stop(true);
+    }
+  });
+
   test("admits POST /v1/alpha/search so native web search reaches the relay (#3192)", async () => {
-    const loopbackPort = await freePort();
-    saveConfig(baseConfig(loopbackPort));
-    const server = await startLoopbackTestServer(loopbackPort);
+    const { server, loopbackPort } = await startLoopbackTestServer();
     const body = '{"query":"x"}';
     const headers = { "content-type": "application/json" };
     try {
@@ -357,9 +501,7 @@ describe("unauthenticated loopback listener", () => {
   });
 
   test("admits the exact standalone Images POST routes so they reach the relay (#3428)", async () => {
-    const loopbackPort = await freePort();
-    saveConfig(baseConfig(loopbackPort));
-    const server = await startLoopbackTestServer(loopbackPort);
+    const { server, loopbackPort } = await startLoopbackTestServer();
     const headers = { "content-type": "application/json" };
     try {
       for (const path of ["/v1/images/generations", "/v1/images/edits"]) {
@@ -397,9 +539,7 @@ describe("unauthenticated loopback listener", () => {
   });
 
   test("admits standalone realtime voice WebSocket upgrades, HTTP stays rejected", async () => {
-    const loopbackPort = await freePort();
-    saveConfig(baseConfig(loopbackPort));
-    const server = await startLoopbackTestServer(loopbackPort);
+    const { server, loopbackPort } = await startLoopbackTestServer();
     const base = `http://127.0.0.1:${loopbackPort}`;
     const upgradeHeaders = {
       connection: "upgrade",
@@ -426,9 +566,7 @@ describe("unauthenticated loopback listener", () => {
   });
 
   test("admits WebRTC voice call-create POSTs and keyed sideband upgrades (openai/codex #35830)", async () => {
-    const loopbackPort = await freePort();
-    saveConfig(baseConfig(loopbackPort));
-    const server = await startLoopbackTestServer(loopbackPort);
+    const { server, loopbackPort } = await startLoopbackTestServer();
     const base = `http://127.0.0.1:${loopbackPort}`;
     const upgradeHeaders = {
       connection: "upgrade",
@@ -464,10 +602,55 @@ describe("unauthenticated loopback listener", () => {
     }
   });
 
+  test("admits the local client inference wires, and still refuses /api/* (#4236)", async () => {
+    // The hub's own local clients do not speak Responses: `ocx claude`, the system-env
+    // injection and Claude Desktop speak the Anthropic wire, Cursor / the vision helper /
+    // aside speak OpenAI chat. On a tailnet-bound hub this listener is their only local
+    // socket, so a 404 here is the whole "Codex works but nothing else does" defect.
+    //
+    // `count_tokens` completes the Anthropic wire. It spends no provider quota and reaches no
+    // stored credential, so withholding it bought no confinement — the same caller may POST the
+    // entire conversation to `/v1/messages` on this socket — while costing Claude Code its
+    // server-side count.
+    const { server, loopbackPort } = await startLoopbackTestServer();
+    const base = `http://127.0.0.1:${loopbackPort}`;
+    const publicBase = `http://127.0.0.1:${server.port}`;
+    try {
+      for (const path of ["/v1/messages", "/v1/messages/count_tokens", "/v1/chat/completions"]) {
+        const viaPublic = await fetch(`${publicBase}${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        });
+        // The public listener is unchanged: a wildcard bind still demands a credential.
+        expect({ path, status: viaPublic.status }).toEqual({ path, status: 401 });
+
+        // Deliberately malformed so it fails INSIDE the handler. Neither 401 (not admitted)
+        // nor 404 (not on the allowlist) may come back.
+        const viaLoopback = await fetch(`${base}${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        });
+        expect({ path, status: viaLoopback.status }).not.toEqual({ path, status: 401 });
+        expect({ path, status: viaLoopback.status }).not.toEqual({ path, status: 404 });
+      }
+
+      // Management discovery is the OTHER destination contract and must not ride along: the
+      // CLI resolves `/api/*` through the authenticated surface with a management credential.
+      for (const path of ["/api/claude-code", "/api/config"]) {
+        const response = await fetch(`${base}${path}`, {
+          headers: { "x-opencodex-api-key": "admin-secret" },
+        });
+        expect({ path, status: response.status }).toEqual({ path, status: 404 });
+      }
+    } finally {
+      await server.stop(true);
+    }
+  });
+
   test("admits POST /v1/responses and its compact sibling without a credential", async () => {
-    const loopbackPort = await freePort();
-    saveConfig(baseConfig(loopbackPort));
-    const server = await startLoopbackTestServer(loopbackPort);
+    const { server, loopbackPort } = await startLoopbackTestServer();
     const base = `http://127.0.0.1:${loopbackPort}`;
     const publicBase = `http://127.0.0.1:${server.port}`;
     try {
@@ -502,9 +685,7 @@ describe("unauthenticated loopback listener", () => {
   });
 
   test("upgrades a Responses WebSocket on the listener that received it", async () => {
-    const loopbackPort = await freePort();
-    saveConfig({ ...baseConfig(loopbackPort), websockets: true } as unknown as OcxConfig);
-    const server = await startLoopbackTestServer(loopbackPort);
+    const { server, loopbackPort } = await startLoopbackTestServer(port => ({ ...baseConfig(port), websockets: true } as unknown as OcxConfig));
     try {
       // What this proves: the loopback listener completes a Responses WebSocket handshake
       // without a credential, and the public one does not.
@@ -523,9 +704,7 @@ describe("unauthenticated loopback listener", () => {
   });
 
   test("applies the loopback Host and Origin gate, not the public same-origin rule", async () => {
-    const loopbackPort = await freePort();
-    saveConfig(baseConfig(loopbackPort));
-    const server = await startLoopbackTestServer(loopbackPort);
+    const { server, loopbackPort } = await startLoopbackTestServer();
     const url = `http://127.0.0.1:${loopbackPort}/v1/models`;
     try {
       // The kernel refuses remote TCP, but a victim's browser connects locally on an
@@ -546,9 +725,7 @@ describe("unauthenticated loopback listener", () => {
   });
 
   test("stopping the server closes both listeners", async () => {
-    const loopbackPort = await freePort();
-    saveConfig(baseConfig(loopbackPort));
-    const server = await startLoopbackTestServer(loopbackPort);
+    const { server, loopbackPort } = await startLoopbackTestServer();
     const publicPort = server.port;
     await server.stop(true);
 
@@ -681,7 +858,11 @@ describe("unauthenticated loopback listener", () => {
     });
     saveConfig(baseConfig(loopbackPort));
     try {
-      expect(() => startServer(publicPort)).toThrow();
+      let failure: unknown;
+      try { startServer(publicPort); } catch (error) { failure = error; }
+      expect(failure).toBeInstanceOf(AuxiliaryListenerBindError);
+      expect(failure).toMatchObject({ listener: "unauthenticatedLoopbackListener", port: loopbackPort, hostname: "127.0.0.1" });
+      expect((failure as Error).cause).toBeDefined();
 
       const rebound = Bun.serve({
         port: publicPort,
@@ -704,6 +885,17 @@ describe("unauthenticated loopback listener", () => {
 });
 
 describe("composite listener shutdown", () => {
+  test("starts socket-owner cleanup before waiting for a graceful listener drain", async () => {
+    const ran: string[] = [];
+    let release!: () => void;
+    const closed = new Promise<void>(resolve => { release = resolve; });
+    await runListenerShutdown([
+      async () => { ran.push("admission-closed"); await closed; ran.push("drained"); },
+      async () => { ran.push("owner-cleanup"); release(); },
+    ], async () => { ran.push("lifecycle"); });
+    expect(ran).toEqual(["admission-closed", "owner-cleanup", "drained", "lifecycle"]);
+  });
+
   // Both listeners share one `stop`, and the two properties it must hold pull against each
   // other: keep cleaning up after a failure, yet still report that failure. A test against a
   // live server cannot inject the rejection, so the orchestration was extracted.
@@ -715,11 +907,11 @@ describe("composite listener shutdown", () => {
         async () => { ran.push("primary"); throw failure; },
         async () => { ran.push("loopback"); },
       ],
-      async () => { ran.push("lifecycle"); },
+      async listenersStopped => { ran.push(`lifecycle:${listenersStopped}`); },
     )).rejects.toBe(failure);
     // The whole point: a rejected primary stop must not strand the loopback socket or skip
     // the native lifecycle release.
-    expect(ran).toEqual(["primary", "loopback", "lifecycle"]);
+    expect(ran).toEqual(["primary", "loopback", "lifecycle:false"]);
   });
 
   test("two failures are reported together rather than one hiding the other", async () => {
@@ -750,8 +942,10 @@ describe("composite listener shutdown", () => {
   });
 
   test("an all-clear shutdown resolves", async () => {
-    await expect(runListenerShutdown([async () => {}, async () => {}], async () => {}))
+    let listenersStopped: boolean | undefined;
+    await expect(runListenerShutdown([async () => {}, async () => {}], async stopped => { listenersStopped = stopped; }))
       .resolves.toBeUndefined();
+    expect(listenersStopped).toBe(true);
   });
 });
 
@@ -759,20 +953,26 @@ describe("seams the runtime cannot defend", () => {
   // Two properties have no runtime oracle on this Bun version, and both would regress
   // silently. A source assertion is a weak instrument, but a weak instrument aimed at a known
   // blind spot beats none — the alternative is a comment nobody runs.
-  const serverSource = readFileSync(join(process.cwd(), "src", "server", "index.ts"), "utf-8");
+  // src/server/index.ts is a facade now. The three assertions below split across it and the
+  // serve-options leaf: the upgrade call sites moved with the fetch handler, while both
+  // explicit 127.0.0.1 binds stayed in the composition root next to Bun.serve. Read both.
+  // Reading the facade alone would leave requestServer.upgrade at zero matches, and
+  // `.toBe(3)` would fail on undefined rather than pass silently -- but the two bind
+  // assertions would still hold, so only one of the three would have told us anything.
+  const serverSource = [
+    readFileSync(join(process.cwd(), "src", "server", "index.ts"), "utf-8"),
+    readFileSync(join(process.cwd(), "src", "server", "index", "serve-options.ts"), "utf-8"),
+  ].join("\n");
 
   test("the WebSocket upgrade uses the receiving server, never the captured binding", () => {
     // Swapping in `server.upgrade` stays green at runtime here: this Bun accepts an upgrade
     // issued from a sibling Bun.serve in the same process. Another version or platform is not
     // promised to, and the loopback listener would then fail to upgrade at all.
     expect(serverSource).not.toMatch(/\bif \(server\.upgrade\(req,/);
-    expect(serverSource.match(/requestServer\.upgrade\(req,/g)?.length).toBe(2);
+    expect(serverSource.match(/requestServer\.upgrade\(req,/g)?.length).toBe(3);
   });
 
   test("the loopback listener binds 127.0.0.1 explicitly", () => {
-    // The connection-refused test above is the real oracle, but it degrades to a warning on a
-    // host with no external IPv4 — and on that host the 0.0.0.0 ablation would pass. This
-    // holds everywhere.
     expect(serverSource).toMatch(/port: loopbackListenerPort,\s*\n\s*hostname: "127\.0\.0\.1",/);
   });
 
@@ -864,4 +1064,100 @@ describe("Codex injection targets the loopback listener", () => {
       removeTreeWithRetry(root);
     }
   });
+});
+
+/**
+ * The companion form: `{ enabled: true }` with no port, on a hub bound to a tailnet/LAN
+ * address (#4236). One port, two sockets — remote clients reach `hostname:port` with a
+ * credential, local processes reach `127.0.0.1:port` without one.
+ */
+describe("loopback companion listener", () => {
+  function companionConfig(hostname: string): OcxConfig {
+    const config = baseConfig(null) as Record<string, unknown>;
+    config.hostname = hostname;
+    config.unauthenticatedLoopbackListener = { enabled: true };
+    return config as unknown as OcxConfig;
+  }
+
+  test("binds 127.0.0.1 on the public port, and only loopback is credential-free", async () => {
+    const address = firstNonLoopbackIPv4();
+    if (!address) {
+      // Without a second address there is no way to distinguish the two sockets, and a silent
+      // pass would hide exactly the regression this test exists for.
+      console.warn("[loopback-companion] no non-loopback IPv4 interface; same-port check not run");
+      return;
+    }
+    const port = await freePort();
+    saveConfig(companionConfig(address));
+    const logs: string[] = [];
+    const log = console.log;
+    const warn = console.warn;
+    console.log = (...values: unknown[]) => { logs.push(values.join(" ")); };
+    console.warn = (...values: unknown[]) => { logs.push(values.join(" ")); };
+    let server: ReturnType<typeof startServer> | null = null;
+    try {
+      server = startServer(port);
+    } finally {
+      console.log = log;
+      console.warn = warn;
+    }
+    try {
+      expect(server!.port).toBe(port);
+      // The same port, two answers: that is the whole feature.
+      expect((await fetch(`http://127.0.0.1:${port}/v1/models`)).status).toBe(200);
+      expect((await fetch(`http://${address}:${port}/v1/models`)).status).toBe(401);
+
+      // The startup line has to say "companion" rather than warn about a surprise second
+      // port: the operator chose this topology, and the ported form's warning misdescribes it.
+      const startup = logs.join("\n");
+      expect(startup).toContain(`Loopback companion active on http://127.0.0.1:${port}`);
+      expect(startup).toContain("same port as the public listener; local processes need no credential");
+      expect(startup).not.toContain("Unauthenticated loopback listener active");
+    } finally {
+      await server!.stop(true);
+    }
+  }, SERVER_BUDGET_MS);
+
+  test("the route allowlist is unchanged: sharing a port widens no surface", async () => {
+    const address = firstNonLoopbackIPv4();
+    if (!address) {
+      console.warn("[loopback-companion] no non-loopback IPv4 interface; allowlist check not run");
+      return;
+    }
+    const port = await freePort();
+    saveConfig(companionConfig(address));
+    const server = startServer(port);
+    try {
+      // Same socket semantics as the ported form, same default-deny. A companion is a bind
+      // address change, never an admission change — `/api/*`, health and the GUI stay
+      // unreachable here no matter which port the listener shares.
+      for (const path of ["/api/config", "/api/claude-code", "/healthz", "/readyz", "/"]) {
+        const response = await fetch(`http://127.0.0.1:${port}${path}`);
+        expect({ path, status: response.status }).toEqual({ path, status: 404 });
+      }
+      for (const path of ["/v1/messages", "/v1/chat/completions"]) {
+        const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        });
+        expect({ path, status: response.status }).not.toEqual({ path, status: 404 });
+        expect({ path, status: response.status }).not.toEqual({ path, status: 401 });
+      }
+      expect((await fetch(`http://127.0.0.1:${port}/v1/models`)).status).toBe(200);
+    } finally {
+      await server.stop(true);
+    }
+  }, SERVER_BUDGET_MS);
+
+  test("an impossible companion fails before any socket opens", async () => {
+    // A hand edit that skipped validateConfigCandidate must read the same sentence the write
+    // boundary gives, not EADDRINUSE from a rolled-back startup that looks like a foreign
+    // process holding the port.
+    const port = await freePort();
+    saveConfig(companionConfig("127.0.0.1"));
+    expect(() => startServer(port)).toThrow(/a port-less listener binds 127\.0\.0\.1/);
+    const rebound = Bun.serve({ port, hostname: "127.0.0.1", fetch: () => new Response("ok") });
+    await rebound.stop(true);
+  }, SERVER_BUDGET_MS);
 });

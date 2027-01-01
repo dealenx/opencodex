@@ -25,7 +25,40 @@ export interface KiroOAuthMetadata {
   authType?: KiroCredentialAuthType;
 }
 
+/** Account-scoped Muse Code data that is NOT the request bearer. */
+export interface MuseOAuthMetadata {
+  /** Meta account access token from the device grant. Never sent to api.meta.ai/v1. */
+  oauthAccessToken: string;
+  // The stable Meta account id. Kept HERE rather than in `accountId` on purpose (wp2 audit fold W2):
+  // the store keys a slot on `accountId ?? email`, and this provider import path has always supplied
+  // email only.
+  userId?: string;
+  /** Epoch ms of the mint that produced the stored key. */
+  mintedAt?: number;
+  /** Subscription tier label as Meta reported it. Display only. */
+  tierName?: string;
+}
+
+export interface WorkBuddyOAuthMetadata {
+  uid: string;
+  domain: string;
+  enterpriseId?: string;
+  refreshExpiresAt?: number;
+}
+
+/** Private web-session authority for the account-specific M365 chat model picker. */
+export interface M365CopilotWebSession {
+  cookie: string;
+  accountId: string;
+  /** Roster captured live in the sign-in browser, used when the chat HTML no longer embeds it. */
+  roster?: Array<Record<string, unknown> & { id: string }>;
+}
+
 export type OAuthCredentials = {
+  /** Kept only in the protected credential store and private catalog auth captures. */
+  m365?: M365CopilotWebSession;
+  /** Account-scoped WorkBuddy identity, kept inside the protected credential store. */
+  workbuddy?: WorkBuddyOAuthMetadata;
   refresh: string;
   access: string;
   /** Epoch ms after any small provider-specific early-refresh margin; the shared gate adds 1 minute. */
@@ -33,26 +66,74 @@ export type OAuthCredentials = {
   email?: string;
   accountId?: string;
   source?: OAuthCredentialSource;
+  /** Validated upstream subscription label; null is an observed unknown, absent is not read. */
+  plan?: string | null;
+  /**
+   * Display-only name of the organization the grant serves (Anthropic), read with the plan from
+   * the same bearer's profile; null is an observed unknown, absent is not read. Never identity.
+   */
+  organizationName?: string | null;
+  /**
+   * Private authenticated account proof; never projected into account summaries. The optional
+   * organization is the grant's scope, observed from the same bearer; it never proves identity.
+   */
+  anthropicIdentity?: { v: 1; accountUuid: string; bearerSha256: string; organizationUuid?: string };
+  /** Private exchange-attested scope for a bearer whose account UUID could not be proven. */
+  anthropicOrganizationScope?: { v: 1; organizationUuid: string; bearerSha256: string };
   /** Google Antigravity (Cloud Code Assist) discovered project id; injected into the CCA envelope. */
   projectId?: string;
   /**
-   * GitHub Copilot allowlisted API origin from token `endpoints.api` (HTTPS `*.githubcopilot.com` only).
-   * Never reuse for Antigravity projectId; validated on write and again at request time.
+   * GitHub Copilot allowlisted API origin from token `endpoints.api` (HTTPS public or
+   * tenant-specific Copilot host). Never reuse for Antigravity projectId; validated on write
+   * and again at request time.
    */
   apiBaseUrl?: string;
+  /** GitHub Copilot sign-in/account host: github.com (default) or a `<tenant>.ghe.com` tenant. */
+  githubCopilotHost?: string;
   /** Never returned by management APIs; persisted only inside the protected auth-store boundary. */
   kiro?: KiroOAuthMetadata;
+  /** Never returned by management APIs; persisted only inside the protected auth-store boundary. */
+  muse?: MuseOAuthMetadata;
 };
 
-/** One logged-in account inside a provider's account set (multiauth). */
 export interface ProviderAccount {
   /** Stable short id, generated once at append time; never re-derived after rotation. */
   id: string;
+  /** Rotated on each explicit login and retained across token refreshes. */
+  loginId?: string;
+  /** Anthropic credential replacement sequence and unique revision identity. */
+  credentialRevision?: { sequence: number; id: string };
+  /** Native Kiro device accounts cannot use the kiro-cli reauth path. */
+  loginOrigin?: "kiro-device";
   /** User-owned display label; never participates in auth identity or routing. */
   alias?: string;
   credential: OAuthCredentials;
   /** Terminal refresh failure (invalid_grant / reused / revoked) — re-login required. */
   needsReauth?: boolean;
+  /** Kiro SSO refresh input-error evidence; status-only attention after this generation expires. */
+  refreshAttentionGeneration?: string;
+  /** Operator exclusion from generic OAuth account selection until explicitly resumed. */
+  paused?: boolean;
+  pauseDetails?: import("../types/account-auto-pause").AccountPauseDetails;
+  /** What convicted an automatic pause; a sibling of `pauseDetails`, never present without it. */
+  pauseEvidence?: import("../types/account-auto-pause").AccountPauseEvidence;
+  pauseRevision?: string;
+  /** Older versions must not send the refresh token with this digest (used-token-pause.ts). */
+  usedTokenPause?: { token: string; at: number };
+  /** Anthropic-only usage-switch override; absent inherits its pool default, zero disables it. */
+  autoSwitchThresholdOverride?: number;
+  /**
+   * Anthropic-only selection order: higher is used earlier. Absent is the default tier, so a
+   * pool that was never ordered stores nothing and routes exactly as before.
+   */
+  priority?: number;
+  needsReauthReason?: "verify_account";
+  /**
+   * Why a `verify_account` hold was placed, when it is narrower than "verify". `tos_violation`:
+   * Google suspended the account. Kept beside the hold, not instead of it, so a build that does
+   * not know the cause still keeps the account out of the pool.
+   */
+  needsReauthCause?: "tos_violation";
   addedAt?: number;
 }
 
@@ -61,10 +142,11 @@ export interface ProviderAccountSet {
   activeAccountId: string;
   /** Opaque selection generation; absent in legacy stores, independent of token refresh. */
   selectionRevision?: string;
+  priorityRevision?: string;
+  manualSelectionRevision?: string;
   accounts: ProviderAccount[];
 }
 
-/** Non-secret snapshot used to condition a selection on the choice that started a request. */
 export interface OAuthAccountSelection {
   accountId: string;
   revision?: string;

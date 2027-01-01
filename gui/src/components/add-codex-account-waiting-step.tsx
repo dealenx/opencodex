@@ -1,5 +1,6 @@
-import { useT } from "../i18n/shared";
+import { useT } from "../i18n/translation-context";
 import { LoginHint } from "./login-url-block";
+import type { BrowserLaunch } from "../oauth-browser-launch";
 import type { StatusTone } from "./add-codex-account-reducer";
 
 export function AddCodexAccountWaitingStep({
@@ -7,6 +8,8 @@ export function AddCodexAccountWaitingStep({
   authUrl,
   deviceCode,
   instructions,
+  browserLaunch,
+  deviceOnly,
   manualCode,
   manualCodeBusy,
   manualCodeWaiting,
@@ -24,6 +27,9 @@ export function AddCodexAccountWaitingStep({
   /** Short human code when the login is a device flow; empty otherwise. */
   deviceCode?: string;
   instructions?: string;
+  browserLaunch?: BrowserLaunch;
+  /** The proxy's configuration requires the device grant for Codex logins. */
+  deviceOnly?: boolean;
   manualCode: string;
   manualCodeBusy: boolean;
   manualCodeWaiting: boolean;
@@ -43,8 +49,9 @@ export function AddCodexAccountWaitingStep({
     <>
       <h3 style={{ marginBottom: 4 }}>{reauthAccountId ? t("codexAuth.reauthenticate") : t("codexAuth.oauthLogin")}</h3>
       <p className="modal-desc">{t("codexAuth.oauthWaiting")}</p>
+      {deviceOnly && <p className="modal-desc">{t("codexAuth.deviceOnlyEnforced")}</p>}
       <LoginHint
-        hint={{ url: authUrl, deviceCode, instructions }}
+        hint={{ url: authUrl, deviceCode, instructions, browserLaunch }}
         paste={{
           value: manualCode,
           busy: manualCodeBusy,

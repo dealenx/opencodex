@@ -1,10 +1,7 @@
-/**
- * ProviderOverviewDashboard — aggregate overview when no provider is selected.
- * Shows summary cards, attention list, per-provider rate limits (QuotaBars stacked),
- * recently-used ranking, and Edit JSON entry.
- */
 import { useEffect, useMemo, useState } from "react";
-import { useT, useI18n } from "../../i18n/shared";
+import { useT, useI18n } from "../../i18n/translation-context";
+import { isApiTargetCaptureCurrent, targetFetch } from "../../api";
+import { useRenderTargetCapture } from "../../use-render-target-capture";
 import { IconAlert, IconChevron, IconRefresh } from "../../icons";
 import type { WorkspaceSections, WorkspaceItem } from "../../provider-workspace/catalog";
 import {
@@ -21,7 +18,7 @@ import {
   relativeTimeLabelsFromT,
   type ProviderUsageTotals,
 } from "../../provider-workspace/usage";
-import { maxQuotaUtilisation } from "../QuotaBars";
+import { maxQuotaUtilisation } from "../../quota/bar-model";
 import { ProviderIcon } from "./ProviderRail";
 import { formatProviderDisplayName } from "../../provider-icons";
 import QuotaBars from "../QuotaBars";
@@ -52,18 +49,11 @@ export default function ProviderOverviewDashboard({
 }) {
   const t = useT();
   const { locale } = useI18n();
+  const capture = useRenderTargetCapture(apiBase ?? "");
   const timeLabels = relativeTimeLabelsFromT(t);
   const [refreshingQuotas, setRefreshingQuotas] = useState(false);
   const [refreshResult, setRefreshResult] = useState<{ ok: boolean; text: string } | null>(null);
 
-  /*
-   * Same contract as the per-provider control in ProviderUsage: the reported result
-   * comes from the settled promise, not from the click. `fetchProviderQuotas(true)` is a
-   * synchronous state bump, so a button that resolved on its own would claim success
-   * while the stale numbers were still on screen. The disabled guard is not cosmetic
-   * either: a second forced read cancels the first effect, and a cancelled read never
-   * settles its waiters.
-   */
   const refreshAllQuotas = async () => {
     if (!onRefreshAllQuotas || refreshingQuotas) return;
     setRefreshingQuotas(true);
@@ -71,14 +61,6 @@ export default function ProviderOverviewDashboard({
     setRefreshResult(null);
     try {
       const ok = await onRefreshAllQuotas();
-      /*
-       * "Quota check complete", not "Quotas refreshed". The boolean reports whether the
-       * READ succeeded, and the server answers 200 even when an individual upstream probe
-       * failed: fetchProviderQuotaReports keeps that provider's last-good row rather than
-       * dropping it. Claiming every number is fresh would be exactly the lie this control
-       * was built to avoid. Each row carries its own age, which is where per-provider
-       * staleness is already visible.
-       */
       setRefreshResult({ ok, text: t(ok ? "pws.quotaRefreshDone" : "codexAuth.quotaRefreshFailed") });
     } catch {
       setRefreshResult({ ok: false, text: t("codexAuth.quotaRefreshFailed") });
@@ -88,7 +70,7 @@ export default function ProviderOverviewDashboard({
   };
 
   const allItems = useMemo(
-    () => [...sections.ready, ...sections.needsSetup, ...sections.disabled],
+    () => [...sections.ready, ...sections.needsSetup, ...sections.unverified, ...sections.disabled],
     [sections],
   );
   const knownNames = useMemo(() => new Set(allItems.map(p => p.name)), [allItems]);
@@ -121,36 +103,35 @@ export default function ProviderOverviewDashboard({
    * quotaProviders. Probe the balance endpoint per ready provider — providers without a
    * management key answer 400 immediately, so this is one cheap round per mount.
    */
-  const [balances, setBalances] = useState<Record<string, { balance: number; checkedAt: string }>>({});
+  const [balanceState, setBalanceState] = useState<{ capture: typeof capture; readyNamesKey: string; values: Record<string, { balance: number; checkedAt: string }> } | null>(null);
   const readyNamesKey = useMemo(() => sections.ready.map(p => p.name).join(","), [sections]);
   useEffect(() => {
     const names = readyNamesKey ? readyNamesKey.split(",") : [];
     if (names.length === 0) return;
     let alive = true;
     void Promise.all(names.map(name =>
-      fetch(`${apiBase ?? ""}/api/providers/${encodeURIComponent(name)}/balance`)
+      targetFetch(capture, `${capture.apiBase}/api/providers/${encodeURIComponent(name)}/balance`)
         .then((res): Promise<OpenRouterBalanceDto | null> => (res.ok ? res.json() : Promise.resolve(null)))
-        .then(data => (data && typeof data.balance === "number"
+        .then(data => (data && Number.isFinite(data.balance)
           ? [name, { balance: data.balance, checkedAt: data.checkedAt }] as const
           : null))
         .catch(() => null)
     )).then(results => {
-      if (!alive) return;
+      if (!alive || !isApiTargetCaptureCurrent(capture)) return;
       const next: Record<string, { balance: number; checkedAt: string }> = {};
       for (const row of results) if (row) next[row[0]] = row[1];
-      setBalances(next);
+      setBalanceState({ capture, readyNamesKey, values: next });
     });
     return () => { alive = false; };
-  }, [apiBase, readyNamesKey]);
+  }, [capture, readyNamesKey]);
 
-  /* Balance rows: providers with a credit balance and no quota row of their own. */
   const balanceRows = useMemo(() => {
-    const quotaNames = new Set(quotaProviders.map(row => row.item.name));
+    if (balanceState?.capture !== capture || balanceState.readyNamesKey !== readyNamesKey) return [];
     return allItems
-      .filter(item => !quotaNames.has(item.name) && balances[item.name] !== undefined)
-      .map(item => ({ item, reading: balances[item.name]! }))
+      .filter(item => balanceState.values[item.name] !== undefined)
+      .map(item => ({ item, reading: balanceState.values[item.name]! }))
       .sort((a, b) => a.item.name.localeCompare(b.item.name));
-  }, [allItems, balances, quotaProviders]);
+  }, [allItems, balanceState, capture, readyNamesKey]);
 
   /* Recently-used: filter to known provider names and cap at 4 (PR #139 parity) */
   const mostUsed = useMemo(() => {
@@ -200,23 +181,26 @@ export default function ProviderOverviewDashboard({
         </div>
       </div>
 
-      <div className="pws-dashboard-summary">
+      {/* A calm stat strip (one surface, hairline dividers): the numbers stay neutral, a
+          small dot carries the tone so colour never has to shout. */}
+      <dl className={`pws-dashboard-summary${sections.unverified.length ? " pws-dashboard-summary--unverified" : ""}`}>
         <SummaryCard count={readyCount} label={t("pws.status.ready")} tone="ok" />
         <SummaryCard
           count={needsAttentionCount}
           label={readyReauthCount > 0 ? t("pws.status.needsAttention") : t("pws.status.needsSetup")}
           tone="warn"
         />
+        {sections.unverified.length > 0 && <SummaryCard count={sections.unverified.length} label={t("pws.vertexUnverified")} tone="warn" />}
         <SummaryCard count={sections.disabled.length} label={t("prov.disabledBadge")} tone="muted" />
-      </div>
+      </dl>
 
       {attentionCount > 0 && (
         <section className="pws-dashboard-section pws-dashboard-attention" aria-label={t("pws.attentionTitle")}>
           <h3 className="pws-dashboard-section-title">
-            <IconAlert style={{ width: 14, height: 14 }} aria-hidden="true" />
             {t("pws.attentionTitle")}
           </h3>
-          <div className="pws-dashboard-rows">
+          {/* Inline banners (React Bits `notifications-5`): icon, provider, what to do, open. */}
+          <div className="pws-dashboard-rows pws-dashboard-banners">
             {attention.map(item => (
               <button
                 key={`${item.name}:${item.reason}`}
@@ -224,6 +208,7 @@ export default function ProviderOverviewDashboard({
                 className="pws-dashboard-row pws-dashboard-row--attention"
                 onClick={() => onSelectProvider(item.name)}
               >
+                <span className="pws-dashboard-banner-icon" aria-hidden="true"><IconAlert width={16} height={16} /></span>
                 <ProviderIcon name={item.name} adapter="" baseUrl="" cls="pws-dashboard-row-icon" />
                 <div className="pws-dashboard-row-info">
                   <span className="pws-dashboard-row-name">{formatProviderDisplayName(item.name, t)}</span>
@@ -271,7 +256,7 @@ export default function ProviderOverviewDashboard({
                 const barStyle = { "--bar-scale": percent / 100 } as React.CSSProperties;
                 return (
                   <button
-                    key={item.name}
+                    key={`balance:${item.name}`}
                     type="button"
                     className="pws-dashboard-row"
                     onClick={() => onSelectProvider(item.name)}
@@ -313,7 +298,7 @@ export default function ProviderOverviewDashboard({
                     <span className="pws-skel pws-skel--meta" />
                   </div>
                   <div className="pws-dashboard-row-bars">
-                    <QuotaBars quota={null} threshold={80} t={t} layout="stacked" pending />
+                    <QuotaBars quota={null} t={t} layout="stacked" pending />
                   </div>
                 </div>
               ))}
@@ -370,9 +355,9 @@ export default function ProviderOverviewDashboard({
 
 function SummaryCard({ count, label, tone }: { count: number; label: string; tone: "ok" | "warn" | "muted" }) {
   return (
-    <div className={`pws-dashboard-card pws-dashboard-card--${tone}`}>
-      <span className="pws-dashboard-card-count">{count}</span>
-      <span className="pws-dashboard-card-label">{label}</span>
+    <div className={`pws-dashboard-card pws-dashboard-card--${tone}${count > 0 ? " has-count" : ""}`}>
+      <dt className="pws-dashboard-card-label"><span className="pws-dashboard-card-dot" aria-hidden="true" />{label}</dt>
+      <dd className="pws-dashboard-card-count">{count}</dd>
     </div>
   );
 }

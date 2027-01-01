@@ -1,0 +1,88 @@
+.pv2-section-body > :is(.panel, section, details) {
+  margin: 0 !important;
+  padding: 14px 16px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  min-width: 0;
+}
+.pv2-section-body > :is(.panel, section, details) > .font-semibold:first-child,
+.pv2-section-body > :is(.panel, section, details) > .spread:first-child .font-semibold,
+.pv2-section-body > :is(.panel, section, details) > summary,
+.pv2-section-body .pv2-row-label,
+.pv2-section-body .mem-head-title,
+.pv2-section-body .fallback-panel > h3 {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--ocx-fg);
+  letter-spacing: 0;
+}
+.pv2-section-body :is(.setting-hint, .card-sub) {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ocx-fg-muted);
+}
+.pv2-section-body > :first-child { border-top-left-radius: 8px; border-top-right-radius: 8px; }
+.pv2-section-body > :last-child { border-bottom-left-radius: 8px; border-bottom-right-radius: 8px; }
+
+.pv2-section-body > .dash-sidecar-row-card { padding: 14px 16px; }
+.pv2-section-body .dash-sidecar-copy .setting-hint { margin-top: 2px; }
+
+.pv2-section-body .fallback-panel { gap: 10px; }
+.pv2-section-body .fallback-panel > h3 { margin: 0; }
+.pv2-section-body .fallback-switch-row { padding: 6px 0; }
+.pv2-section-body .fallback-switch-row strong { font-weight: 500; }
+
+.pv2-more { margin-top: 6px; }
+.pv2-more > summary {
+  cursor: pointer;
+  width: fit-content;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ocx-fg-muted);
+}
+.pv2-more > summary:hover { color: var(--ocx-fg); }
+.pv2-more[open] > summary { margin-bottom: 4px; }
+.pv2-more > :not(summary) { max-width: 68ch; }
+
+.pv2-section-body > .pv2-row.dash-sync-summary { display: flex; align-items: stretch; gap: 12px; }
+
+.pv2-row-control .custom-select { min-width: 0; }
+
+.dash-overview-stack { gap: 20px; }
+
+.advisor-model-row .custom-select { display: block !important; width: 100%; }
+.advisor-model-row .select-trigger { width: 100%; justify-content: space-between; }
+.advisor-model-row .select-trigger > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.pv2-table th { position: sticky; top: 0; z-index: 1; background: var(--ocx-raised); }
+
+/* Compaction routing & recovery: keep controls flush-left when stacked instead of drifting right. */
+.pv2-section-body .compaction-routing-controls { justify-content: flex-start; }
+.pv2-section-body .compaction-recovery-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  margin-top: 10px;
+}
+.pv2-section-body .compaction-recovery-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 14px;
+  width: 100%;
+  min-width: 0;
+}
+.pv2-section-body .compaction-recovery-controls .switch-labeled {
+  min-height: var(--ocx-control-h);
+  max-width: 100%;
+  min-width: 0;
+}
+.pv2-section-body .compaction-recovery-controls .switch-labeled-text {
+  white-space: normal;
+  text-align: left;
+}
+.pv2-section-body .compaction-recovery-save { margin-left: auto; }

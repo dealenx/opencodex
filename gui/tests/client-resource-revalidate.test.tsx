@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, test as bunTest } from "bun:test";
-import { Window } from "happy-dom";
+import type { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act } from "react";
 import type { Root } from "react-dom/client";
-import { clearClientResourceStoresForTests, useClientResource } from "../src/client-resource";
+import { clearClientResourceStoresForTests, invalidateClientResource, useClientResource } from "../src/client-resource";
 import { classifyDataSurface } from "../src/data-surface";
 import {
   readSessionListCache,
@@ -15,28 +16,20 @@ function test(name: string, fn: () => void | Promise<void>): void {
   bunTest(name, fn, { timeout: 30_000 });
 }
 
-const globals = ["document", "window", "navigator", "sessionStorage", "IS_REACT_ACT_ENVIRONMENT"] as const;
-let previousGlobals: Record<(typeof globals)[number], unknown>;
+let dom: DomHarness;
 let testWindow: Window;
 
 beforeEach(() => {
   clearClientResourceStoresForTests();
-  previousGlobals = Object.fromEntries(globals.map((key) => [key, Reflect.get(globalThis, key)])) as typeof previousGlobals;
-  testWindow = new Window({ url: "http://localhost/" });
-  Object.defineProperties(globalThis, {
-    document: { configurable: true, value: testWindow.document },
-    window: { configurable: true, value: testWindow },
-    navigator: { configurable: true, value: testWindow.navigator },
-    sessionStorage: { configurable: true, value: testWindow.sessionStorage },
-  });
-  (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  dom = installDom({ omit: ["localStorage"], windowGlobals: ["sessionStorage"] });
+  testWindow = dom.window;
 });
 
-afterEach(() => {
-  clearClientResourceStoresForTests();
-  testWindow.close();
-  for (const key of globals) {
-    Object.defineProperty(globalThis, key, { configurable: true, value: previousGlobals[key] });
+afterEach(async () => {
+  try {
+    await dom.teardown();
+  } finally {
+    clearClientResourceStoresForTests();
   }
 });
 
@@ -73,7 +66,7 @@ async function mountSeeded(opts: {
   }
   let root!: Root;
   await act(async () => {
-    root = createRoot(container);
+    root = dom.trackRoot(createRoot(container));
     root.render(<Page />);
   });
   return { probe, root };
@@ -160,4 +153,39 @@ test("session cache entries round-trip their age and read legacy values", () => 
   const legacy = readSessionListCacheEntry<{ rows: number[] }>(legacyKey);
   expect(legacy?.data.rows).toEqual([9]);
   expect(legacy?.cachedAt).toBeNull();
+});
+
+for (const mode of ["without a store", "before eviction", "after eviction"] as const) {
+  test("explicit invalidation revalidates a fresh seed " + mode, async () => {
+    const key = "invalidated-fresh-seed";
+    if (mode !== "without a store") {
+      const first = await mountSeeded({ key, fetcher: async () => "unused", seed: "old", cachedAt: Date.now(), staleAfterMs: 60_000 });
+      await act(async () => first.root.unmount());
+      if (mode === "before eviction") invalidateClientResource(key);
+      // Flush the resource's documented deferred store eviction.
+      await act(async () => { await new Promise<void>(resolve => setTimeout(resolve, 0)); });
+    }
+    if (mode !== "before eviction") invalidateClientResource(key);
+    let fetches = 0;
+    const { probe, root } = await mountSeeded({ key, fetcher: async () => { fetches++; return "new"; },
+      seed: "old", cachedAt: Date.now(), staleAfterMs: 60_000 });
+    expect(fetches).toBe(1);
+    expect(probe.current?.data).toBe("new");
+    await act(async () => root.unmount());
+  });
+}
+
+test("active invalidation sequences its fetch ahead of a delayed older refresh", async () => {
+  let releaseOld!: (value: string) => void;
+  let reads = 0;
+  const { probe, root } = await mountSeeded({ key: "invalidated-active", fetcher: () => {
+    if (++reads === 1) return new Promise<string>(resolve => { releaseOld = resolve; });
+    return Promise.resolve("new");
+  }, seed: "seed", cachedAt: Date.now(), staleAfterMs: 60_000 });
+  await act(async () => probe.current!.refresh());
+  await act(async () => invalidateClientResource("invalidated-active"));
+  expect(probe.current?.data).toBe("new");
+  await act(async () => releaseOld("old"));
+  expect(probe.current?.data).toBe("new");
+  await act(async () => root.unmount());
 });

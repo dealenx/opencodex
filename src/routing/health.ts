@@ -1,24 +1,11 @@
-/**
- * Evidence-based route health (RI-06).
- *
- * Health evidence combines:
- * - live in-memory routing state: Codex account cooldown / soft-avoid
- *   (authoritative hard state);
- * - historical evidence from the request-history index: success rate,
- *   consecutive failures, incomplete-stream rate, recent latency, sample
- *   count, recency-decayed weights.
- *
- * Failure classification is strict: client cancellations, invalid requests
- * (4xx except quota 429) and synthetic policy refusals never damage target
- * health. Transport-neutral failures are excluded by the classification the
- * routing layer already records (host/account split per #914 work).
- *
- * All formulas are deterministic with documented constants; no ML.
- */
+/** Evidence-based route health (RI-06). */
 
+import type { Database } from "bun:sqlite";
 import type { OcxConfig } from "../types";
-import { openRequestHistoryIndexSync, requestHistoryDb } from "./history/indexer";
+import { openRequestHistoryIndexSync, reportRequestHistoryCorruption, requestHistoryDb } from "./history/indexer";
+import { NAME_REF_SQL } from "./history/names";
 import { OPENAI_CODEX_PROVIDER_ID } from "../providers/openai-tiers";
+import { nonCodexLivePoolHealthEvidence } from "../providers/account-pool/unified-pool-contract";
 import {
   getCodexAccountCooldownUntil,
   getCodexAccountSoftAvoidUntil,
@@ -50,13 +37,8 @@ export const HEALTH_SCORE_CONSTANTS = {
 export const HEALTH_WINDOW_MS = 14 * 86_400_000;
 export const HEALTH_MAX_SAMPLES = 100;
 
-/**
- * Historical health evidence is cached briefly across candidates within one
- * routing decision (and rapid successive decisions). Live cooldown/soft-avoid
- * state is always read fresh - it is never cached. The TTL bounds how stale
- * the history index read may be; 1.5s keeps routing deterministic within a
- * decision while bounding per-candidate SQLite work.
- */
+// Historical health evidence is cached briefly across candidates within one routing decision (and rapid
+// successive decisions).
 const HEALTH_HISTORY_CACHE_TTL_MS = 1_500;
 const HEALTH_HISTORY_CACHE_MAX_ENTRIES = 64;
 
@@ -94,55 +76,47 @@ interface HealthSample {
 }
 
 interface HealthRow extends HealthSample {
-  attemptCount?: number;
-  rowJson?: string | null;
+  byteOffset: number;
+  attemptCount: number;
+  sentUpstream: number;
 }
 
-/**
- * Per-attempt samples for a candidate from a row's persisted entry.
- * Combo/failover requests store each upstream try in `entry.attempts` while
- * the top-level row records the final outcome; a provider/model that failed
- * as a non-final attempt must still contribute its own health samples.
- */
-function attemptSamplesFor(
-  row: Pick<HealthRow, "timestamp" | "attemptCount" | "rowJson">,
+interface AttemptRow {
+  status: number | null;
+  durationMs: number | null;
+  sent: number;
+  finalSend: number;
+}
+
+/** Terminal facts of a row, as names. The index stores references. */
+const ROW_TERMINAL_COLUMNS = `
+  (SELECT value FROM history_names WHERE id = close_reason_ref) AS closeReason,
+  (SELECT value FROM history_names WHERE id = terminal_status_ref) AS terminalStatus`;
+
+/** The candidate's own samples from a row that made several attempts. */
+function attemptSamples(
+  handle: Database,
+  row: Pick<HealthRow, "byteOffset" | "timestamp" | "closeReason" | "terminalStatus">,
   provider: string,
   model: string,
-): HealthSample[] {
-  if (!row.rowJson || (row.attemptCount ?? 1) <= 1) return [];
-  try {
-    const parsed = JSON.parse(row.rowJson) as { attempts?: unknown };
-    if (!Array.isArray(parsed.attempts)) return [];
-    const samples: HealthSample[] = [];
-    for (const attempt of parsed.attempts) {
-      if (!attempt || typeof attempt !== "object" || Array.isArray(attempt)) continue;
-      const record = attempt as Record<string, unknown>;
-      if (record.provider !== provider || record.model !== model) continue;
-      if (typeof record.status !== "number" || typeof record.durationMs !== "number") continue;
-      samples.push({
-        status: record.status,
-        closeReason: null,
-        terminalStatus: null,
-        durationMs: record.durationMs,
-        timestamp: row.timestamp,
-      });
-    }
-    return samples;
-  } catch {
-    return [];
-  }
+): HealthSample[] | undefined {
+  const attempts = handle.query<AttemptRow, [number, string, string]>(
+    `SELECT status, duration_ms AS durationMs, sent, final_send AS finalSend FROM history_attempts
+     WHERE byte_offset = ? AND provider_ref = ${NAME_REF_SQL} AND model_ref = ${NAME_REF_SQL} ORDER BY ordinal`,
+  ).all(row.byteOffset, provider, model);
+  if (attempts.length === 0) return undefined;
+  return attempts.flatMap(({ status, durationMs, sent, finalSend }) => sent === 1 && status !== null && durationMs !== null
+    ? [{
+      status,
+      durationMs,
+      closeReason: finalSend === 1 ? row.closeReason : null,
+      terminalStatus: finalSend === 1 ? row.terminalStatus : null,
+      timestamp: row.timestamp,
+    }]
+    : []);
 }
 
-/**
- * Live Codex pool account state for an `openai` policy candidate.
- *
- * When a deterministic active account exists (manual selection or
- * `config.activeCodexAccountId`) its cooldown/soft-avoid state is
- * authoritative. Otherwise the target is conservatively cooled only when
- * every live pool account is cooling or soft-avoided; account selection
- * inside `src/codex/routing.ts` stays authoritative when any account is
- * usable, so policy scoring never invents account choices.
- */
+/** Live Codex pool account state for an `openai` policy candidate. */
 export function codexPoolHealthEvidence(
   config: Parameters<typeof getEffectiveActiveCodexAccountId>[0],
   now = Date.now(),
@@ -159,33 +133,38 @@ export function codexPoolHealthEvidence(
   if (live.length === 0) return undefined;
   const cooldowns: number[] = [];
   const softAvoids: number[] = [];
+  let unavailable = 0;
   for (const accountId of live) {
     const until = getCodexAccountCooldownUntil(accountId, now);
     if (until !== null) cooldowns.push(until);
     const softUntil = getCodexAccountSoftAvoidUntil(accountId, now);
-    if (softUntil !== null && softUntil > now) softAvoids.push(softUntil);
+    const isSoftAvoided = softUntil !== null && softUntil > now;
+    if (isSoftAvoided) softAvoids.push(softUntil);
+    if (until !== null || isSoftAvoided) unavailable += 1;
   }
   if (cooldowns.length === live.length) return { cooldownUntilMs: Math.max(...cooldowns) };
   // Every account is unavailable, but not uniformly hard-cooled (e.g. some in
   // cooldown, some soft-avoided): degrade to soft-avoid with the latest expiry
   // so scoring still penalizes the pool.
-  if (cooldowns.length + softAvoids.length >= live.length && softAvoids.length > 0) {
+  if (unavailable === live.length && softAvoids.length > 0) {
     return { softAvoidUntilMs: Math.max(...softAvoids, ...cooldowns) };
   }
   return undefined;
 }
 
 /**
- * Candidate health evidence assembled exactly like the router's policy path:
- * historical evidence plus authoritative live Codex pool state for `openai`
- * targets. Shared by the router and the dry-run management route so the two
- * surfaces cannot drift apart.
+ * Candidate health evidence assembled exactly like the router's policy path: historical evidence plus
+ * authoritative live pool cooldown state across ALL providers (Codex, Anthropic OAuth, Generic OAuth,
+ * and API-key pools).
  */
 export function policyCandidateHealthEvidence(
-  config: Parameters<typeof getEffectiveActiveCodexAccountId>[0],
+  config: Parameters<typeof getEffectiveActiveCodexAccountId>[0] & Partial<OcxConfig>,
   candidate: { provider: string; model: string },
   now = Date.now(),
 ): RouteHealthEvidence {
+  const livePool = candidate.provider === OPENAI_CODEX_PROVIDER_ID
+    ? codexPoolHealthEvidence(config, now)
+    : nonCodexLivePoolHealthEvidence(config, candidate.provider, now, candidate.model);
   return {
     ...healthEvidenceForCandidate({
       provider: candidate.provider,
@@ -195,11 +174,8 @@ export function policyCandidateHealthEvidence(
         : undefined,
       now,
     }),
-    // Live pool state stays authoritative for `openai` targets even when no
-    // account reference exists in the candidate evidence.
-    ...(candidate.provider === OPENAI_CODEX_PROVIDER_ID
-      ? (codexPoolHealthEvidence(config, now) ?? {})
-      : {}),
+    // Live pool cooldown state stays authoritative across all providers.
+    ...(livePool ?? {}),
   };
 }
 
@@ -224,60 +200,53 @@ function median(sorted: number[]): number | undefined {
   return sorted.length % 2 === 0 ? (sorted[mid - 1]! + sorted[mid]!) / 2 : sorted[mid]!;
 }
 
-/**
- * Historical health evidence from the derived index (synchronous: called at
- * routing time). Never throws; an unopened/unreadable index yields unknown.
- */
+/** Historical health evidence from the derived index (synchronous: called at routing time). */
 function computeHistoricalHealthEvidence(
   input: Pick<HealthEvidenceInput, "provider" | "model" | "accountRef">,
   now: number,
 ): HistoricalHealthEvidence {
+  let handle: ReturnType<typeof requestHistoryDb> | undefined;
   try {
     openRequestHistoryIndexSync();
-    const handle = requestHistoryDb();
-    const where: string[] = ["provider = ?", "model = ?", "timestamp >= ?"];
-    const values: Array<string | number> = [input.provider, input.model, now - HEALTH_WINDOW_MS];
+    handle = requestHistoryDb();
+    const index = handle;
+    const since = now - HEALTH_WINDOW_MS;
+    const where = [`provider_ref = ${NAME_REF_SQL}`, `model_ref = ${NAME_REF_SQL}`, "timestamp >= ?"];
+    const values: Array<string | number> = [input.provider, input.model, since];
     if (input.accountRef) {
-      where.push("api_key_id = ?");
+      where.push(`api_key_ref = ${NAME_REF_SQL}`);
       values.push(input.accountRef);
     }
-    const rows = handle.query(
-      `SELECT status, close_reason AS closeReason, terminal_status AS terminalStatus,
-              duration_ms AS durationMs, timestamp,
-              attempt_count AS attemptCount, row_json AS rowJson
-       FROM requests WHERE ${where.join(" AND ")}
+    const rows = index.query<HealthRow, Array<string | number>>(
+      `SELECT byte_offset AS byteOffset, status, duration_ms AS durationMs, timestamp,
+              attempt_count AS attemptCount, sent_upstream AS sentUpstream, ${ROW_TERMINAL_COLUMNS}
+       FROM history_rows WHERE ${where.join(" AND ")}
        ORDER BY timestamp DESC LIMIT ?`,
-    ).all(...values, HEALTH_MAX_SAMPLES) as HealthRow[];
+    ).all(...values, HEALTH_MAX_SAMPLES);
     // Rows whose top-level target differs from this candidate may still carry
-    // candidate attempts (combo/failover): expand those too. The serialized
-    // provider/model LIKE prefilter keeps the LIMIT from being consumed by
-    // rows that cannot contribute samples for this candidate.
-    const escapeLike = (value: string): string => value.replace(/[\\%_]/g, match => `\\${match}`);
-    const attemptRows = handle.query(
-      `SELECT timestamp, attempt_count AS attemptCount, row_json AS rowJson
-       FROM requests WHERE timestamp >= ? AND attempt_count > 1
-         AND row_json LIKE ? ESCAPE '\\'
-         AND row_json LIKE ? ESCAPE '\\'
-         AND NOT (provider = ? AND model = ?)
-       ORDER BY timestamp DESC LIMIT ?`,
-    ).all(
-      now - HEALTH_WINDOW_MS,
-      `%\"provider\":\"${escapeLike(input.provider)}\"%`,
-      `%\"model\":\"${escapeLike(input.model)}\"%`,
-      input.provider,
-      input.model,
-      HEALTH_MAX_SAMPLES,
-    ) as Array<
-      Pick<HealthRow, "timestamp" | "attemptCount" | "rowJson">
-    >;
+    // candidate attempts (combo/failover): expand those too.
+    const attemptRows = index.query<Omit<HealthRow, "status" | "durationMs" | "attemptCount" | "sentUpstream">, Array<string | number>>(
+      `SELECT r.byte_offset AS byteOffset, r.timestamp, ${ROW_TERMINAL_COLUMNS}
+       FROM (
+         SELECT DISTINCT timestamp, byte_offset FROM history_attempts
+         WHERE provider_ref = ${NAME_REF_SQL} AND model_ref = ${NAME_REF_SQL} AND timestamp >= ?
+           AND NOT EXISTS (
+             SELECT 1 FROM history_rows own WHERE own.byte_offset = history_attempts.byte_offset
+               AND own.provider_ref = history_attempts.provider_ref AND own.model_ref = history_attempts.model_ref
+           )
+         ORDER BY timestamp DESC, byte_offset DESC LIMIT ?
+       ) hit JOIN history_rows r ON r.byte_offset = hit.byte_offset
+       ORDER BY r.timestamp DESC, r.byte_offset DESC`,
+    ).all(input.provider, input.model, since, HEALTH_MAX_SAMPLES);
 
     const samples: HealthSample[] = [];
     for (const row of rows) {
-      const attemptSamples = attemptSamplesFor(row, input.provider, input.model);
-      samples.push(...(attemptSamples.length > 0 ? attemptSamples : [row]));
+      if (row.sentUpstream === 0) continue;
+      const own = row.attemptCount > 1 ? attemptSamples(index, row, input.provider, input.model) : undefined;
+      samples.push(...(own ?? [row]));
     }
     for (const row of attemptRows) {
-      samples.push(...attemptSamplesFor(row, input.provider, input.model));
+      samples.push(...(attemptSamples(index, row, input.provider, input.model) ?? []));
     }
     // Newest first for the consecutive-failure walk; attempt samples inherit
     // their row's timestamp.
@@ -326,7 +295,8 @@ function computeHistoricalHealthEvidence(
       out.recencyWeight = decayWeight(samples[0]!.timestamp, now);
     }
     return out;
-  } catch {
+  } catch (error) {
+    if (handle) reportRequestHistoryCorruption(error, handle);
     /* index unreadable: evidence stays unknown */
     return {};
   }
@@ -373,12 +343,8 @@ export function healthEvidenceForCandidate(input: HealthEvidenceInput): RouteHea
 }
 
 /**
- * Deterministic latency score in [0,1] from the recorded p50, shared by the health
- * composite and the standalone `optimize.latency` term so the two cannot drift apart.
- *
- * An unmeasured candidate scores the NEUTRAL midpoint, not 0. Punishing it into last
- * place would make selection depend on which candidate happened to be exercised first,
- * which is the order-dependence this scoring exists to remove.
+ * Deterministic latency score in [0,1] from the recorded p50, shared by the health composite and the
+ * standalone `optimize.latency` term so the two cannot drift apart.
  */
 export function latencyScoreFromEvidence(evidence: RouteHealthEvidence | undefined): number {
   const p50 = evidence?.recentLatencyMs;
@@ -386,11 +352,7 @@ export function latencyScoreFromEvidence(evidence: RouteHealthEvidence | undefin
   return Math.max(0, Math.min(1, 1 - p50 / HEALTH_SCORE_CONSTANTS.LATENCY_TARGET_MS));
 }
 
-/**
- * Deterministic health score in [0,1]. Returns null when evidence is unknown
- * (no samples) so callers can apply the profile's unknownEvidence policy.
- * A live hard cooldown scores 0 (authoritative).
- */
+/** Deterministic health score in [0,1]. */
 export function healthScore(evidence: RouteHealthEvidence | undefined, now = Date.now()): number | null {
   if (!evidence) return null;
   if (evidence.cooldownUntilMs !== undefined && evidence.cooldownUntilMs > now) return 0;

@@ -1,13 +1,15 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { spawn } from "node:child_process";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { execFileSync, spawn } from "node:child_process";
+import * as childProcess from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { setTrustedWindowsElevationExecutablesForTests } from "../../src/lib/windows-elevation";
+import { resolveTrustedWindowsPowerShellExe, setTrustedWindowsElevationExecutablesForTests } from "../../src/lib/windows-elevation";
 import {
   createWindowsPowerShellFixture,
   probeWindowsPowerShellFixture,
   type WindowsPowerShellFixture,
 } from "../helpers/windows-power-shell-fixture";
+import * as appServerProcesses from "../../src/codex/app-server-processes";
 import {
   afterCatalogWriteHandleAppServers,
   attachStaleAppServerHint,
@@ -17,14 +19,17 @@ import {
   collectCodexAppServerCatalogStateForRequest,
   formatStaleCodexAppServerWarning,
   isCodexAppServerCommandLine,
+  isCodexSessionCommandLine,
   isWindowsCodexCandidateCommandLine,
   listCodexAppServerProcesses,
   listWindowsSnapshots,
   parseWindowsSnapshotOutput,
   resetCodexAppServerCatalogStateCache,
   restartCodexAppServers,
+  scanCodexSessionProcesses,
+  scanCodexSessionProcessesAsync,
   STALE_CODEX_APP_SERVER_HINT,
-  warnIfStaleCodexAppServersAfterStartupWrite,
+  warnIfStaleCodexAppServersAfterStartupWriteAsync,
   WINDOWS_CODEX_BASENAME_CANDIDATE_RE,
 } from "../../src/codex/app-server-processes";
 import { repoPath } from "../helpers/repo-root";
@@ -453,6 +458,10 @@ describe("Codex app-server process matching (#476)", () => {
       "node /usr/local/bin/codex -c features.code_mode_host=true app-server --listen unix://",
     )).toBe(true);
     expect(isCodexAppServerCommandLine("bun /usr/local/bin/codex app-server")).toBe(true);
+    // Vite+ runs Bun from a binary named bun.native.
+    expect(isCodexAppServerCommandLine("/opt/vite-plus/bun.native /usr/local/bin/codex app-server")).toBe(true);
+    expect(isCodexAppServerCommandLine("bun.native /usr/local/bin/codex-code-mode-host")).toBe(true);
+    expect(isCodexAppServerCommandLine("bun.native worker.js codex app-server")).toBe(false);
 
     // The interpreter pair only forms when the codex-shaped token is IMMEDIATELY next.
     // `worker.js` is not codex-shaped, so this stays the unrelated process it always was.
@@ -677,6 +686,8 @@ describe("Codex app-server process matching (#476)", () => {
     const snapshots = [{ pid: 7, commandLine: "codex app-server --listen unix://x" }];
     const io = {
       listSnapshots: () => snapshots,
+      readStartMs: () => 1_000,
+      catalogMtimeMs: () => 2_000,
       kill: () => {},
       isAlive: () => false,
       waitExit: () => true,
@@ -700,42 +711,239 @@ describe("Codex app-server process matching (#476)", () => {
     expect(restarted.restart?.stopped).toEqual([7]);
     expect(logs.some(line => line.includes("Stopping Codex app-server"))).toBe(true);
   });
+
+  test("afterCatalogWriteHandleAppServers warns only for processes proven stale", () => {
+    const errors: string[] = [];
+    const snapshots = [
+      { pid: 7, commandLine: "codex app-server --listen unix://stale" },
+      { pid: 8, commandLine: "codex app-server --listen unix://fresh" },
+    ];
+    const result = afterCatalogWriteHandleAppServers({
+      restart: false,
+      log: { log: () => {}, error: line => errors.push(String(line)) },
+      io: {
+        listSnapshots: () => snapshots,
+        readStartMs: pid => pid === 7 ? 1_000 : 3_000,
+        catalogMtimeMs: () => 2_000,
+      },
+    });
+    expect(result.warned).toBe(true);
+    expect(result.processes.map(process => process.pid)).toEqual([7]);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("PID: 7");
+    expect(errors[0]).not.toContain("8");
+  });
+
+  test("afterCatalogWriteHandleAppServers stays quiet for fresh and unknown observations", () => {
+    const errors: string[] = [];
+    const base = {
+      restart: false,
+      log: { log: () => {}, error: line => errors.push(String(line)) },
+    } as const;
+    const fresh = afterCatalogWriteHandleAppServers({
+      ...base,
+      io: {
+        listSnapshots: () => [{ pid: 7, commandLine: "codex app-server --listen unix://fresh" }],
+        readStartMs: () => 3_000,
+        catalogMtimeMs: () => 2_000,
+      },
+    });
+    const unknown = afterCatalogWriteHandleAppServers({
+      ...base,
+      io: {
+        listSnapshots: () => [{ pid: 8, commandLine: "codex app-server --listen unix://unknown" }],
+        readStartMs: () => null,
+        catalogMtimeMs: () => 2_000,
+      },
+    });
+    expect(fresh.warned).toBe(false);
+    expect(unknown.warned).toBe(false);
+    expect(errors).toEqual([]);
+  });
+});
+
+describe("Codex session process matching (#2811)", () => {
+  test("any live codex session counts, regardless of the subcommand", () => {
+    expect(isCodexSessionCommandLine("codex")).toBe(true);
+    expect(isCodexSessionCommandLine("codex resume --last")).toBe(true);
+    expect(isCodexSessionCommandLine("codex exec \"debug app-server behavior\"")).toBe(true);
+    // "--" ends option parsing, but the prompt after it is still a live TUI session.
+    expect(isCodexSessionCommandLine("codex -- app-server")).toBe(true);
+    expect(isCodexSessionCommandLine("codex login")).toBe(true);
+    expect(isCodexSessionCommandLine("/usr/local/bin/codex --profile prod")).toBe(true);
+    expect(isCodexSessionCommandLine("codex-x86_64-unknown-linux-musl")).toBe(true);
+    expect(isCodexSessionCommandLine("codex-code-mode-host --session 1")).toBe(true);
+  });
+
+  test("matches the npm wrapper pair and the shim backup sessions", () => {
+    expect(isCodexSessionCommandLine("node /usr/local/bin/codex")).toBe(true);
+    expect(isCodexSessionCommandLine("bun /usr/local/bin/codex exec hi")).toBe(true);
+    expect(isCodexSessionCommandLine("bun.native /usr/local/bin/codex exec hi")).toBe(true);
+    expect(isCodexSessionCommandLine("/home/ubuntu/.local/bin/codex.opencodex-real")).toBe(true);
+    // A snapshot that reports the executable separately still identifies the session.
+    expect(isCodexSessionCommandLine("codex resume --last", "/usr/local/bin/codex")).toBe(true);
+  });
+
+  test("codex-shaped names in arguments or unrelated binaries stay unmatched", () => {
+    expect(isCodexSessionCommandLine("node worker.js codex")).toBe(false);
+    expect(isCodexSessionCommandLine("bash -c codex")).toBe(false);
+    expect(isCodexSessionCommandLine("opencodex")).toBe(false);
+    expect(isCodexSessionCommandLine("codex-bridge serve")).toBe(false);
+    expect(isCodexSessionCommandLine("hermes-codex-x86_64-unknown-linux-gnu")).toBe(false);
+    expect(isCodexSessionCommandLine("")).toBe(false);
+  });
+
+  function withDarwinProcessFixture(check: (uid: number) => void) {
+    const uid = process.getuid!();
+    const ps = spyOn(childProcess, "execFileSync").mockImplementation((file, args) => {
+      expect(file).toBe("/bin/ps");
+      const argv = Array.isArray(args) ? args : [];
+      const scoped = argv.includes("-u");
+      if (scoped) expect(argv[1]).toBe(String(uid));
+      const executable = argv.includes("pid=,comm=");
+      if (executable) return (scoped
+        ? "321 /usr/local/bin/codex\n"
+        : "321 /usr/local/bin/codex\n322 /usr/local/bin/codex\n") as never;
+      return (scoped ? "321 /usr/local/bin/codex app-server\n"
+        : `321 ${uid} /usr/local/bin/codex app-server\n322 ${uid + 1} /usr/local/bin/codex exec fixture\n`) as never;
+    });
+    try { check(uid); } finally { ps.mockRestore(); }
+  }
+
+  test.skipIf(typeof process.getuid !== "function")("read-only session scan includes other readable users by default", () => {
+    withDarwinProcessFixture(() => {
+      for (const io of [{ platform: "darwin" as const }, { platform: "darwin" as const, getuid: undefined }]) {
+        const scan = scanCodexSessionProcesses(io);
+        expect(scan.kind).toBe("observed");
+        if (scan.kind === "observed") expect(scan.processes.map(item => item.pid)).toEqual([321, 322]);
+      }
+    });
+  });
+
+  test.skipIf(typeof process.getuid !== "function")("explicit uid scan and kill-path enumeration retain their user boundary", () => {
+    withDarwinProcessFixture(uid => {
+      const scan = scanCodexSessionProcesses({ platform: "darwin", getuid: () => uid });
+      expect(scan.kind).toBe("observed");
+      if (scan.kind === "observed") expect(scan.processes.map(item => item.pid)).toEqual([321]);
+      expect(listCodexAppServerProcesses({ platform: "darwin" }).map(item => item.pid)).toEqual([321]);
+    });
+  });
+
+  test("scanCodexSessionProcesses fails closed and dedupes", () => {
+    const unavailable = scanCodexSessionProcesses({
+      platform: "linux",
+      listSnapshots: () => { throw new Error("procfs unreadable"); },
+    });
+    expect(unavailable.kind).toBe("unavailable");
+    const scan = scanCodexSessionProcesses({
+      platform: "linux",
+      listSnapshots: () => [
+        { pid: 11, commandLine: "vim notes.txt" },
+        { pid: 12, commandLine: "codex" },
+        { pid: 12, commandLine: "codex" },
+        { pid: 13, commandLine: "codex app-server" },
+      ],
+    });
+    expect(scan.kind).toBe("observed");
+    if (scan.kind === "observed") {
+      expect(scan.processes.map(process => process.pid)).toEqual([12, 13]);
+    }
+  });
+
+  test("scanCodexSessionProcessesAsync prefers the async seam and keeps the fail-closed contract", async () => {
+    // The request-path scan must wait on an injected async source rather than a
+    // synchronous enumeration, so a stalled process-table read cannot park the loop.
+    const unavailable = await scanCodexSessionProcessesAsync({
+      platform: "linux",
+      listSnapshots: () => [{ pid: 12, commandLine: "codex" }],
+      listSnapshotsAsync: async () => { throw new Error("procfs unreadable"); },
+    });
+    expect(unavailable.kind).toBe("unavailable");
+    const scan = await scanCodexSessionProcessesAsync({
+      platform: "linux",
+      listSnapshots: () => [{ pid: 99, commandLine: "codex" }],
+      listSnapshotsAsync: async () => [
+        { pid: 11, commandLine: "vim notes.txt" },
+        { pid: 12, commandLine: "codex" },
+        { pid: 12, commandLine: "codex" },
+        { pid: 13, commandLine: "codex exec --json" },
+      ],
+    });
+    expect(scan.kind).toBe("observed");
+    if (scan.kind === "observed") {
+      // The async source answered (pid 99 was the sync-only decoy) and dedupe holds.
+      expect(scan.processes.map(process => process.pid)).toEqual([12, 13]);
+    }
+  });
+
+  test("scanCodexSessionProcessesAsync falls back to the injected sync seam", async () => {
+    const scan = await scanCodexSessionProcessesAsync({
+      platform: "linux",
+      listSnapshots: () => [{ pid: 21, commandLine: "codex app-server" }],
+    });
+    expect(scan.kind).toBe("observed");
+    if (scan.kind === "observed") expect(scan.processes.map(process => process.pid)).toEqual([21]);
+  });
 });
 
 describe("CLI /api sync wiring for stale app-servers (#476)", () => {
   const dispatchSource = readFileSync(repoPath("src", "cli", "dispatch.ts"), "utf8");
+  const syncSource = readFileSync(repoPath("src", "cli", "sync-command.ts"), "utf8");
   const configRoutesSource = readFileSync(
-    repoPath("src", "server", "management", "config-routes.ts"),
+    repoPath("src", "server", "management", "config-action-routes.ts"),
     "utf8",
   );
 
   test("ocx sync only handles app-servers after a catalog/cache write and forwards --restart-codex", () => {
-    const syncCase = dispatchSource.slice(dispatchSource.indexOf("sync: async"), dispatchSource.indexOf("v2: async"));
-    expect(syncCase).toContain('includes("--restart-codex")');
+    const syncCase = syncSource.slice(syncSource.indexOf("export async function runSyncCommand"), syncSource.indexOf("async function handleConnectedSyncCatalogWrite"));
+    expect(syncCase).toContain("readRestartScope(syncArgs");
     expect(syncCase).toContain("synced.catalogWritten || synced.cacheSynced");
-    expect(syncCase).toContain("afterCatalogWriteHandleAppServers");
-    expect(syncCase).toContain("restart: restartCodex");
+    expect(syncCase).toContain("handleRestartScopeAfterWrite");
+    expect(syncCase).toContain("handleRestartScopeAfterWrite(restartScope");
     expect(syncCase.indexOf("catalogWritten || synced.cacheSynced"))
-      .toBeLessThan(syncCase.indexOf("afterCatalogWriteHandleAppServers"));
+      .toBeLessThan(syncCase.indexOf("handleRestartScopeAfterWrite"));
     // No-write path must not call the handler outside the gate.
     const gatedBlock = syncCase.slice(syncCase.indexOf("if (synced.catalogWritten"));
-    expect(gatedBlock).toContain("afterCatalogWriteHandleAppServers");
-    expect(syncCase.replace(gatedBlock, "")).not.toContain("afterCatalogWriteHandleAppServers");
+    expect(gatedBlock).toContain("handleRestartScopeAfterWrite");
+    expect(syncCase.replace(gatedBlock, "")).not.toContain("handleRestartScopeAfterWrite");
   });
 
-  test("--restart-desktop-app is a separate opt-in that --restart-codex never implies (#2292)", () => {
-    for (const [name, endMarker] of [["sync: async", "v2: async"], ['"sync-cache": async', "gui: async"]] as const) {
-      const handler = dispatchSource.slice(dispatchSource.indexOf(name), dispatchSource.indexOf(endMarker));
-      // Two independent flag reads. If the desktop restart were derived from
-      // restartCodex, quitting the user's app would ride along on a flag whose
-      // documented contract is app-server-only.
-      expect(handler).toContain('includes("--restart-desktop-app")');
-      expect(handler).toMatch(/if \(restartDesktopApp\) await handleDesktopAppRestart\((console|jsonSafeLog)\)/);
-      expect(handler).not.toContain("restartDesktopApp = restartCodex");
-      // Gated behind the same real-write condition as the app-server handling.
-      const desktopAt = handler.indexOf("restartDesktopApp) await handleDesktopAppRestart");
-      expect(handler.indexOf("afterCatalogWriteHandleAppServers")).toBeLessThan(desktopAt);
+  test("--restart-codex restarts the desktop app on every platform (#2292 follow-up)", () => {
+    // This assertion is the inverse of the one it replaces, and deliberately so. The
+    // original encoded a consent decision - quitting the app ends live conversations, so
+    // --restart-codex promised app-server-only scope and the desktop restart was a
+    // separate Windows-only opt-in. That decision was superseded by an explicit
+    // maintainer instruction, and the narrow scope did not disappear: it moved to
+    // --restart-app-server-only, which is what this now pins.
+    for (const [source, name, endMarker] of [[syncSource, "export async function runSyncCommand", "async function handleConnectedSyncCatalogWrite"], [dispatchSource, '"sync-cache": async', "gui: async"]] as const) {
+      const handler = source.slice(source.indexOf(name), source.indexOf(endMarker));
+      // One reader for every command, so the same flag cannot mean different things in
+      // sync, sync-cache and catalog pull.
+      expect(handler).toContain("readRestartScope(");
+      expect(handler).toContain("handleRestartScopeAfterWrite(restartScope");
+      // The app-server pass and the desktop restart are no longer two independent
+      // decisions at the call site; they are one scope computed once.
+      expect(handler).not.toContain('includes("--restart-desktop-app")');
+      // Still gated behind a real catalog or cache write.
+      const gateAt = Math.min(
+        ...[handler.indexOf("synced.catalogWritten"), handler.indexOf("invalidated.kind")]
+          .filter(index => index >= 0),
+      );
+      expect(gateAt).toBeGreaterThanOrEqual(0);
+      expect(gateAt).toBeLessThan(handler.indexOf("handleRestartScopeAfterWrite(restartScope"));
     }
+  });
+
+  test("only --restart-app-server-only leaves the desktop app running", () => {
+    const scopeSource = readFileSync(repoPath("src", "cli", "restart-scope.ts"), "utf-8");
+    // The narrow scope wins a conflict. Losing live conversations is unrecoverable and a
+    // stale model picker is not, so a user who asked for app-server-only keeps them even
+    // if another flag says otherwise.
+    expect(scopeSource).toContain('includes("--restart-app-server-only")');
+    expect(scopeSource).toMatch(/if \(appServerOnly\) return \{ appServers: true, desktopApp: false \}/);
+    expect(scopeSource).toMatch(/if \(restartCodex \|\| legacyDesktop\) return \{ appServers: true, desktopApp: true \}/);
+    // The deprecated alias still works and says so.
+    expect(scopeSource).toContain("--restart-desktop-app is deprecated");
   });
 
   test("ocx sync-cache only handles app-servers after a successful models_cache write", () => {
@@ -749,21 +957,21 @@ describe("CLI /api sync wiring for stale app-servers (#476)", () => {
     // write actually landed, never on a refused/failed serialization attempt.
     expect(syncCacheCase).toContain("withCatalogWriteSerialization");
     // #1931: explicit sync-cache refreshes even when injection is OFF (side profiles).
-    expect(syncCacheCase).toContain("invalidateCodexModelsCacheWithPermit(permit, owningCodexHome, { allowWhenDesiredDisabled: true })");
-    const gate = 'if (invalidated.kind === "completed" && invalidated.value)';
+    expect(syncCacheCase).toContain("invalidateCodexModelsCacheWithPermitOutcome(permit, owningCodexHome, { allowWhenDesiredDisabled: true })");
+    const gate = 'if (invalidated.kind === "completed" && invalidated.value === "written")';
     expect(syncCacheCase).toContain(gate);
-    expect(syncCacheCase).toContain("afterCatalogWriteHandleAppServers");
+    expect(syncCacheCase).toContain("handleRestartScopeAfterWrite");
     expect(syncCacheCase.indexOf(gate))
-      .toBeLessThan(syncCacheCase.indexOf("afterCatalogWriteHandleAppServers"));
+      .toBeLessThan(syncCacheCase.indexOf("handleRestartScopeAfterWrite"));
     const gatedBlock = syncCacheCase.slice(syncCacheCase.indexOf(gate));
-    expect(gatedBlock).toContain("afterCatalogWriteHandleAppServers");
+    expect(gatedBlock).toContain("handleRestartScopeAfterWrite");
     expect(syncCacheCase.replace(gatedBlock, "")).not.toContain("afterCatalogWriteHandleAppServers");
   });
 
   test("POST /api/sync attaches staleAppServerHint only after a write and never enumerates processes", () => {
     const syncHandler = configRoutesSource.slice(
       configRoutesSource.indexOf('url.pathname === "/api/sync"'),
-      configRoutesSource.indexOf('url.pathname === "/api/update/check"'),
+      configRoutesSource.indexOf('url.pathname === "/api/update/run"'),
     );
     expect(syncHandler).toContain("attachStaleAppServerHint(result)");
     expect(syncHandler).not.toContain("listCodexAppServerProcesses");
@@ -865,6 +1073,49 @@ describe("Windows Win32_Process owner enumeration (#476)", () => {
     expect(status.state).toBe("unknown");
   });
 
+  test("shared token SID fragments build in-memory P/Invoke, bind creation time, and close handles", () => {
+    const tokenType = appServerProcesses.WINDOWS_TOKEN_TYPE_POWERSHELL;
+    const tokenSid = appServerProcesses.WINDOWS_TOKEN_SID_POWERSHELL;
+    expect(typeof tokenType).toBe("string");
+    expect(typeof tokenSid).toBe("string");
+    expect(tokenType).toContain("DefineDynamicAssembly");
+    expect(tokenType).toContain("DefinePInvokeMethod");
+    expect(tokenType).not.toContain("Add-Type");
+    expect(tokenType).toContain("OpenProcess");
+    expect(tokenType).toContain("OpenProcessToken");
+    expect(tokenType).toContain("GetProcessTimes");
+    expect(tokenType).toContain("CloseHandle");
+    expect(tokenSid).toMatch(/OpenProcess\(0x1000\s*,\s*\$false/);
+    expect(tokenSid).toMatch(/OpenProcessToken\([^)]*,\s*8\s*,/);
+    expect(tokenSid).toContain("GetProcessTimes");
+    expect(tokenSid).toContain("CreationDate");
+    expect(tokenSid).toContain("$reused");
+    expect(tokenSid).toContain("finally");
+    expect(tokenSid).toContain("FreeHGlobal");
+    expect(tokenSid).toContain("CloseHandle");
+    expect(tokenSid).toContain("WindowsIdentity");
+  });
+
+  test("app-server snapshot script uses the shared token SID fast path with unchanged GetOwner fallback", () => {
+    let psCommand = "";
+    listWindowsSnapshots(command => { psCommand = command; return ""; });
+    const tokenType = appServerProcesses.WINDOWS_TOKEN_TYPE_POWERSHELL;
+    const tokenSid = appServerProcesses.WINDOWS_TOKEN_SID_POWERSHELL;
+    expect(psCommand).toContain(tokenType);
+    expect(psCommand).toContain(tokenSid);
+    expect(psCommand).toMatch(/\$mySid\s*=\s*\$id\.User\.Value/);
+    expect(psCommand).toContain("$sid -ne $mySid");
+    expect(psCommand).toContain("$owner=$me");
+    expect(psCommand).toContain("if($reused){return}");
+    expect(psCommand).toContain("Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction Stop");
+    expect(psCommand).toContain("if($null -eq $o -or $o.ReturnValue -ne 0 -or [string]::IsNullOrWhiteSpace($o.User)){\"__OCX_ENUM_INCOMPLETE__\"; return}");
+    expect(psCommand).toContain("Get-CimInstance Win32_Process -ErrorAction Stop");
+    expect(psCommand).toContain("} catch { \"__OCX_ENUM_INCOMPLETE__\" }");
+    expect(psCommand).not.toContain("Add-Type");
+    // Windows PowerShell command lines must stay inside the 8191-character cmd limit.
+    expect(psCommand.length).toBeLessThanOrEqual(8_191);
+  });
+
   test("a clean empty read still means not_running", () => {
     // The other half of the contract: no sentinel, no rows, nothing wrong — the
     // sentinel must not make every quiet machine look unreadable.
@@ -877,58 +1128,126 @@ describe("Windows Win32_Process owner enumeration (#476)", () => {
     expect(status.state).toBe("not_running");
   });
 
+  function withCodexIntegrationChild(run: (pid: number) => void): void {
+    // Keep a live process whose CommandLine contains a Codex basename token.
+    const child = spawn(
+      resolveTrustedWindowsPowerShellExe(),
+      [
+        "-NoProfile", "-NoLogo", "-NonInteractive",
+        "-Command",
+        "Start-Sleep -Seconds 90 # codex app-server integration-probe",
+      ],
+      { stdio: "ignore", windowsHide: true },
+    );
+    try {
+      expect(child.pid).toBeGreaterThan(1);
+      run(child.pid!);
+    } finally {
+      try {
+        child.kill();
+      } catch {
+        /* already exited */
+      }
+    }
+  }
+
+  function runRealWindowsSnapshotScript(
+    pid: number,
+    transform: (script: string) => string,
+    deadline: number,
+  ): ReturnType<typeof listWindowsSnapshots> {
+    return listWindowsSnapshots(psCommand => {
+      const query = "Get-CimInstance Win32_Process -ErrorAction Stop";
+      expect(psCommand).toContain(query);
+      const fixtureCommand = transform(psCommand.replace(query,
+        `Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction Stop`));
+      const executable = resolveTrustedWindowsPowerShellExe();
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining <= 0) throw new Error("native enumeration fixture deadline expired");
+      return execFileSync(
+        executable,
+        ["-NoProfile", "-NoLogo", "-NonInteractive", "-Command", fixtureCommand],
+        { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], timeout: Math.min(45_000, remaining), windowsHide: true },
+      );
+    });
+  }
+
+  function enumerateIntegrationChild(
+    pid: number,
+    deadline: number,
+    transform: (script: string) => string = script => script,
+  ): ReturnType<typeof listWindowsSnapshots> {
+    const enumerate = () => runRealWindowsSnapshotScript(pid, transform, deadline);
+    const snapshots = enumerate();
+    if (snapshots.some(snapshot => snapshot.pid === pid) || performance.now() >= deadline) return snapshots;
+    // Only a successful scan missing this PID is retried; errors propagate.
+    // Both scans and the visibility delay share the same monotonic budget.
+    Bun.sleepSync(Math.min(250, Math.max(0, Math.floor(deadline - performance.now()))));
+    return performance.now() < deadline ? enumerate() : snapshots;
+  }
+
   test.skipIf(process.platform !== "win32")(
     "listWindowsSnapshots returns a current-user Codex-shaped process via real PowerShell enumeration",
     () => {
-      // Keep a live process whose CommandLine contains a Codex basename token.
-      const child = spawn(
-        "powershell.exe",
-        [
-          "-NoProfile", "-NoLogo", "-NonInteractive",
-          "-Command",
-          "Start-Sleep -Seconds 45 # codex app-server integration-probe",
-        ],
-        { stdio: "ignore", windowsHide: true },
-      );
-      try {
-        expect(child.pid).toBeGreaterThan(1);
-        // Brief settle so Win32_Process can observe the child. A loaded Windows
-        // runner can also exhaust one CIM enumeration deadline, so tolerate one
-        // transient empty result OR one thrown deadline (ETIMEDOUT propagates by
-        // design) while keeping the production timeout unchanged.
-        Bun.sleepSync(250);
-        const enumerate = (): ReturnType<typeof listWindowsSnapshots> | undefined => {
-          try {
-            return listWindowsSnapshots();
-          } catch {
-            return undefined; // transient CIM deadline on a contended runner
-          }
-        };
-        let snapshots = enumerate() ?? [];
-        let match = snapshots.find(snapshot => snapshot.pid === child.pid);
-        if (!match) {
-          Bun.sleepSync(250);
-          snapshots = enumerate() ?? [];
-          match = snapshots.find(snapshot => snapshot.pid === child.pid);
-        }
-        if (!match) {
-          Bun.sleepSync(1_000);
-          snapshots = enumerate() ?? [];
-          match = snapshots.find(snapshot => snapshot.pid === child.pid);
-        }
+      // This verifies native enumeration, not the product's 8s latency bound.
+      // Limit the native query to this fixture; host job count must not set its cost.
+      // Keep the trusted executable, owner/candidate checks and parser unchanged;
+      // the fixture's explicit finally owns its lifetime, and lookup errors propagate.
+      withCodexIntegrationChild(pid => {
+        const deadline = performance.now() + 55_000;
+        const snapshots = enumerateIntegrationChild(pid, deadline);
+        const match = snapshots.find(snapshot => snapshot.pid === pid);
         expect(match).toBeDefined();
         expect(match!.owner).toMatch(/\\/);
         expect(match!.commandLine.toLowerCase()).toContain("codex app-server");
         expect(snapshots.every(snapshot => (snapshot.owner?.trim().length ?? 0) > 0)).toBe(true);
-      } finally {
-        try {
-          child.kill();
-        } catch {
-          /* already exited */
-        }
-      }
+      });
     },
-    { timeout: 35_000 },
+    { timeout: 60_000 },
+  );
+
+  test.skipIf(process.platform !== "win32")(
+    "real PowerShell admits a live same-SID token without GetOwner, forces both fallback paths, and rejects foreign/reused PIDs",
+    () => {
+      withCodexIntegrationChild(pid => {
+        const deadline = performance.now() + 55_000;
+        const forbidGetOwner = (script: string) =>
+          "function Invoke-CimMethod { throw 'GetOwner must not run on the readable token path' }\n" + script;
+
+        // Token path alone: a readable same-SID token admits the live PID and GetOwner fails hard if called.
+        const tokenOnly = enumerateIntegrationChild(pid, deadline, forbidGetOwner);
+        expect(tokenOnly.some(snapshot => snapshot.pid === pid)).toBe(true);
+
+        // GetOwner fallback alone: the in-memory type never builds, so only Invoke-CimMethod can answer.
+        const fallbackOnly = enumerateIntegrationChild(pid, deadline, script =>
+          script.replace(appServerProcesses.WINDOWS_TOKEN_TYPE_POWERSHELL, "$tok=$null"));
+        expect(fallbackOnly.some(snapshot => snapshot.pid === pid)).toBe(true);
+
+        // A readable foreign SID is excluded and never falls back to GetOwner.
+        const foreign = enumerateIntegrationChild(pid, deadline, script =>
+          forbidGetOwner(script.replace(/\$mySid\s*=\s*\$id\.User\.Value/, "$mySid='S-1-5-21-0-0-0-0'")));
+        expect(foreign.some(snapshot => snapshot.pid === pid)).toBe(false);
+
+        // A token opened for a reused PID whose creation time disagrees with the CIM row is skipped.
+        const reused = enumerateIntegrationChild(pid, deadline, script => {
+          const synthetic = `@([pscustomobject]@{ ProcessId=${pid}; CreationDate=[datetime]'2000-01-01T00:00:00Z'; CommandLine='codex app-server reused-pid' })`;
+          return forbidGetOwner(script.replace(
+            "Get-CimInstance Win32_Process -ErrorAction Stop",
+            synthetic,
+          ).replace(
+            `Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction Stop`,
+            synthetic,
+          ));
+        });
+        expect(reused.some(snapshot => snapshot.pid === pid)).toBe(false);
+
+        // Dual failure still emits the incomplete sentinel, never a silent empty/partial result.
+        expect(() => runRealWindowsSnapshotScript(pid, script =>
+          forbidGetOwner(script.replace(appServerProcesses.WINDOWS_TOKEN_TYPE_POWERSHELL, "$tok=$null")), deadline))
+          .toThrow("windows_enum_incomplete");
+      });
+    },
+    { timeout: 90_000 },
   );
 });
 
@@ -939,16 +1258,48 @@ describe("Windows Win32_Process owner enumeration (#476)", () => {
  * it must never signal, because a boot is not a user consenting to have an
  * in-flight turn interrupted.
  */
-describe("warnIfStaleCodexAppServersAfterStartupWrite (#1046)", () => {
+describe("Codex app-server startup warning (#1046)", () => {
   const APP_SERVER_CMD = "/usr/local/bin/codex app-server";
   const collectErrors = () => {
     const errors: string[] = [];
     return { log: { error: (m?: unknown) => { errors.push(String(m)); } }, errors };
   };
 
-  test("warns when an app-server predates the catalog write", () => {
+  test("startup awaits the asynchronous warning after a catalog or cache write", () => {
+    const cli = readFileSync(repoPath("src/cli/index.ts"), "utf8");
+    const gate = cli.indexOf("if (consumeStartupCacheInvalidationWrite()");
+    expect(gate).toBeGreaterThan(-1);
+    expect(cli.slice(gate, cli.indexOf("\n  }", gate))).toContain("await warnIfStaleCodexAppServersAfterStartupWriteAsync(");
+  });
+
+  test("Windows startup yields during discovery and warns once for a newly stale app-server", async () => {
     const { log, errors } = collectErrors();
-    const result = warnIfStaleCodexAppServersAfterStartupWrite({
+    const snapshots = [{ pid: 4242, commandLine: APP_SERVER_CMD }];
+    const pending = Promise.withResolvers<typeof snapshots>();
+    let written = false;
+    const signals: number[] = [];
+    const io = {
+      platform: "win32" as const,
+      listSnapshots: () => { throw new Error("synchronous scan"); },
+      listSnapshotsAsync: async () => written ? pending.promise : snapshots,
+      readStartMsBatchAsync: async (pids: readonly number[]) => new Map(pids.map(pid => [pid, 1_000])),
+      catalogMtimeMs: () => written ? 2_000 : 500,
+      kill: (pid: number) => { signals.push(pid); },
+    };
+    expect((await collectCodexAppServerCatalogStateForRequest(io)).state).toBe("fresh");
+    written = true;
+    const warning = warnIfStaleCodexAppServersAfterStartupWriteAsync({ log, io });
+    expect(await Promise.race([warning, Bun.sleep(0).then(() => "timer")])).toBe("timer");
+    pending.resolve(snapshots);
+    expect(await warning).toEqual({ warned: true });
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("4242");
+    expect(signals).toEqual([]);
+  });
+
+  test("warns when an app-server predates the catalog write", async () => {
+    const { log, errors } = collectErrors();
+    const result = await warnIfStaleCodexAppServersAfterStartupWriteAsync({
       log,
       io: {
         listSnapshots: () => [{ pid: 4242, commandLine: APP_SERVER_CMD }],
@@ -961,55 +1312,37 @@ describe("warnIfStaleCodexAppServersAfterStartupWrite (#1046)", () => {
     expect(errors[0]).toContain("4242");
   });
 
-  test("stays quiet for fresh, not_running, and unknown", () => {
+  test("stays quiet for fresh, not_running, and unknown", async () => {
     const fresh = collectErrors();
-    expect(warnIfStaleCodexAppServersAfterStartupWrite({
+    await expect(warnIfStaleCodexAppServersAfterStartupWriteAsync({
       log: fresh.log,
       io: {
         listSnapshots: () => [{ pid: 1, commandLine: APP_SERVER_CMD }],
         readStartMs: () => 3_000,
         catalogMtimeMs: () => 1_000,
       },
-    }).warned).toBe(false);
+    })).resolves.toEqual({ warned: false });
 
     const none = collectErrors();
-    expect(warnIfStaleCodexAppServersAfterStartupWrite({
+    await expect(warnIfStaleCodexAppServersAfterStartupWriteAsync({
       log: none.log,
       io: { listSnapshots: () => [], catalogMtimeMs: () => 1_000 },
-    }).warned).toBe(false);
+    })).resolves.toEqual({ warned: false });
 
     const unknown = collectErrors();
-    expect(warnIfStaleCodexAppServersAfterStartupWrite({
+    await expect(warnIfStaleCodexAppServersAfterStartupWriteAsync({
       log: unknown.log,
       io: {
         listSnapshots: () => [{ pid: 2, commandLine: APP_SERVER_CMD }],
         readStartMs: () => null,
         catalogMtimeMs: () => 1_000,
       },
-    }).warned).toBe(false);
+    })).resolves.toEqual({ warned: false });
 
     expect([...fresh.errors, ...none.errors, ...unknown.errors]).toEqual([]);
   });
 
-  /*
-   * The masking risk this layer has to defend against, stated honestly.
-   *
-   * `collectCodexAppServerCatalogState` memoizes for 5s, but ONLY when every io
-   * field is defaulted (`fullyDefault`). That has two consequences:
-   *
-   * - Production startup runs on the default path, so a `fresh` reading taken
-   *   before the catalog write CAN be replayed after it, and the helper drops the
-   *   memo first for exactly that reason.
-   * - Any test that injects io bypasses the cache, so it cannot reproduce the
-   *   masking and would pass with or without the reset. Writing one anyway would
-   *   be a test that looks like proof and is not.
-   *
-   * So this asserts the mechanism the fix depends on — that a defaulted read is
-   * memoized and an explicit invalidation clears it — rather than pretending to
-   * exercise a path the seam makes unreachable. The helper's own call to the
-   * invalidation is verified by reading it, not by a test that cannot fail.
-   */
-  test("a defaulted read is memoized, and invalidation is what clears it", () => {
+  test("a defaulted read is memoized, and invalidation is what clears it", async () => {
     const realDateNow = Date.now;
     Date.now = () => 1_000;
     try {
@@ -1019,10 +1352,12 @@ describe("warnIfStaleCodexAppServersAfterStartupWrite (#1046)", () => {
       // Same object identity: the second call served the memo rather than recomputing.
       expect(second).toBe(first);
 
-      resetCodexAppServerCatalogStateCache();
+      // Injected discovery bypasses the default memo. Only startup's invalidation can clear it.
+      await warnIfStaleCodexAppServersAfterStartupWriteAsync({ io: { listSnapshots: () => [] } });
       expect(collectCodexAppServerCatalogState()).not.toBe(first);
     } finally {
       Date.now = realDateNow;
+      resetCodexAppServerCatalogStateCache();
     }
   });
 
@@ -1031,11 +1366,7 @@ describe("warnIfStaleCodexAppServersAfterStartupWrite (#1046)", () => {
    * the full window means one transient enumeration failure suppresses guidance for
    * every call in that window and the retry that would have succeeded never runs.
    *
-   * Scope: this asserts the POLICY the cache gate consults. The gate itself only
-   * engages on a fully-defaulted call — injecting `now` would make the call
-   * non-default and bypass the memo entirely — so there is no seam to drive a clock
-   * through, and no test here proves the gate reads this function. That is why it is
-   * one function rather than an inline ternary.
+   * The default collector and the asynchronous Windows collector share this policy.
    */
   test("an unknown reading is cached far more briefly than a real one", () => {
     expect(catalogStateTtlMs("unknown")).toBeLessThan(catalogStateTtlMs("fresh"));
@@ -1049,9 +1380,9 @@ describe("warnIfStaleCodexAppServersAfterStartupWrite (#1046)", () => {
    * `afterCatalogWriteHandleAppServers({ restart: true })`, which SIGTERMs matching
    * processes and says so in its own log line.
    */
-  test("never signals a process", () => {
+  test("never signals a process", async () => {
     const killed: number[] = [];
-    warnIfStaleCodexAppServersAfterStartupWrite({
+    const result = await warnIfStaleCodexAppServersAfterStartupWriteAsync({
       io: {
         listSnapshots: () => [{ pid: 999, commandLine: APP_SERVER_CMD }],
         readStartMs: () => 1_000,
@@ -1059,15 +1390,20 @@ describe("warnIfStaleCodexAppServersAfterStartupWrite (#1046)", () => {
         kill: pid => { killed.push(pid); },
       },
     });
+    expect(result.warned).toBe(true);
     expect(killed).toEqual([]);
   });
 
-  test("a discovery failure is swallowed so startup still comes up", () => {
+  test("a discovery failure is swallowed so startup still comes up", async () => {
     const { log, errors } = collectErrors();
-    expect(warnIfStaleCodexAppServersAfterStartupWrite({
+    await expect(warnIfStaleCodexAppServersAfterStartupWriteAsync({
       log,
       io: { listSnapshots: () => { throw new Error("ps unavailable"); } },
-    }).warned).toBe(false);
+    })).resolves.toEqual({ warned: false });
+    await expect(warnIfStaleCodexAppServersAfterStartupWriteAsync({
+      log,
+      io: { platform: "win32", listSnapshotsAsync: async () => { throw new Error("PowerShell unavailable"); } },
+    })).resolves.toEqual({ warned: false });
     expect(errors).toEqual([]);
   });
 });

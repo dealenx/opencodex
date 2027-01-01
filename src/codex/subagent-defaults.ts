@@ -1,16 +1,11 @@
-/**
- * Pure, ownership-aware edits for Codex's native `[agents]` defaults.
- *
- * This intentionally does not parse and re-serialize the whole TOML document:
- * callers can write the returned content atomically while comments, ordering,
- * unknown keys, and line endings remain untouched. Every value and table that
- * this transform may later remove has its own immediately preceding marker.
- */
+import { sourceAssignment, splitSourceLines, type SourceLine } from "./toml-source-lines";
+
+/** Pure, ownership-aware edits for Codex's native `[agents]` defaults. */
 
 export const MANAGED_SUBAGENT_DEFAULT_MARKER = "# Managed by opencodex: native subagent default";
 export const MANAGED_AGENTS_TABLE_MARKER = "# Managed by opencodex: native subagent defaults table";
 
-export type ManagedSubagentDefaultKey =
+type ManagedSubagentDefaultKey =
   | "default_subagent_model"
   | "default_subagent_reasoning_effort";
 
@@ -19,13 +14,16 @@ export interface ManagedSubagentDefaults {
   reasoningEffort?: string;
 }
 
-export interface ManagedSubagentDefaultsConflict {
+/** The exact values the last injection wrote under a marker, as recorded in the injection journal. */
+export type WrittenSubagentDefaults = Partial<Record<ManagedSubagentDefaultKey, string>>;
+
+interface ManagedSubagentDefaultsConflict {
   key: ManagedSubagentDefaultKey;
   line: number;
   reason: "user-owned";
 }
 
-export type ManagedSubagentDefaultsTransformResult =
+type ManagedSubagentDefaultsTransformResult =
   | {
       ok: true;
       changed: boolean;
@@ -40,12 +38,6 @@ export type ManagedSubagentDefaultsTransformResult =
       error: string;
     };
 
-interface SourceLine {
-  text: string;
-  eol: "\r\n" | "\n" | "";
-  /** False when this physical line began inside a TOML multiline string. */
-  structural: boolean;
-}
 
 interface TargetDefinition {
   key: ManagedSubagentDefaultKey;
@@ -65,109 +57,6 @@ const TARGET_KEYS: readonly ManagedSubagentDefaultKey[] = [
   "default_subagent_reasoning_effort",
 ];
 
-function splitSourceLines(content: string): SourceLine[] {
-  const lines: SourceLine[] = [];
-  let offset = 0;
-  while (offset < content.length) {
-    const lf = content.indexOf("\n", offset);
-    if (lf === -1) {
-      lines.push({ text: content.slice(offset), eol: "", structural: true });
-      break;
-    }
-    const crlf = lf > offset && content[lf - 1] === "\r";
-    lines.push({
-      text: content.slice(offset, crlf ? lf - 1 : lf),
-      eol: crlf ? "\r\n" : "\n",
-      structural: true,
-    });
-    offset = lf + 1;
-  }
-  markStructuralLines(lines);
-  return lines;
-}
-
-type MultilineStringKind = "basic" | "literal" | null;
-
-/**
- * TOML table-looking text inside a multiline string is data, not syntax. Keep
- * a deliberately small lexical state machine so the format-preserving editor
- * never treats those physical lines as headers, keys, or ownership markers.
- */
-function markStructuralLines(lines: SourceLine[]): void {
-  let multiline: MultilineStringKind = null;
-  let squareDepth = 0;
-  let curlyDepth = 0;
-
-  for (const line of lines) {
-    line.structural = multiline === null && squareDepth === 0 && curlyDepth === 0;
-    let single: "basic" | "literal" | null = null;
-
-    for (let index = 0; index < line.text.length;) {
-      if (multiline === "basic") {
-        if (line.text.startsWith('"""', index)) {
-          multiline = null;
-          index += 3;
-        } else if (line.text[index] === "\\") {
-          index += 2;
-        } else {
-          index += 1;
-        }
-        continue;
-      }
-      if (multiline === "literal") {
-        if (line.text.startsWith("'''", index)) {
-          multiline = null;
-          index += 3;
-        } else {
-          index += 1;
-        }
-        continue;
-      }
-      if (single === "basic") {
-        if (line.text[index] === "\\") index += 2;
-        else if (line.text[index] === '"') {
-          single = null;
-          index += 1;
-        } else index += 1;
-        continue;
-      }
-      if (single === "literal") {
-        if (line.text[index] === "'") single = null;
-        index += 1;
-        continue;
-      }
-
-      if (line.text[index] === "#") break;
-      if (line.text.startsWith('"""', index)) {
-        multiline = "basic";
-        index += 3;
-      } else if (line.text.startsWith("'''", index)) {
-        multiline = "literal";
-        index += 3;
-      } else if (line.text[index] === '"') {
-        single = "basic";
-        index += 1;
-      } else if (line.text[index] === "'") {
-        single = "literal";
-        index += 1;
-      } else if (line.text[index] === "[") {
-        squareDepth += 1;
-        index += 1;
-      } else if (line.text[index] === "]") {
-        squareDepth = Math.max(0, squareDepth - 1);
-        index += 1;
-      } else if (line.text[index] === "{") {
-        curlyDepth += 1;
-        index += 1;
-      } else if (line.text[index] === "}") {
-        curlyDepth = Math.max(0, curlyDepth - 1);
-        index += 1;
-      } else {
-        index += 1;
-      }
-    }
-  }
-}
 
 function joinSourceLines(lines: readonly SourceLine[]): string {
   return lines.map(line => `${line.text}${line.eol}`).join("");
@@ -183,7 +72,6 @@ function dominantEol(lines: readonly SourceLine[]): "\r\n" | "\n" {
   return crlf > 0 && crlf >= lf ? "\r\n" : "\n";
 }
 
-/** Decode a TOML basic-string key body, including Unicode escapes. */
 function decodeTomlBasicKey(body: string): string {
   return body.replace(
     /\\(x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)/g,
@@ -411,14 +299,32 @@ function invalidInput(content: string, error: string): ManagedSubagentDefaultsTr
 }
 
 /**
- * Add/update opencodex-owned native subagent defaults, or remove them with
- * `defaults = null`. Unmarked target keys are user-owned: they are retained and
- * returned as conflicts rather than overwritten. Ambiguous TOML is rejected
- * byte-for-byte so callers never have to guess what was changed.
+ * Marker lines whose value differs from what OpenCodex recorded writing. The
+ * marker is dropped so the line reads as what it now is: a user-owned value.
  */
+function userEditedMarkers(
+  lines: readonly SourceLine[],
+  shape: TomlShape,
+  written: WrittenSubagentDefaults | null | undefined,
+): number[] {
+  if (!written) return [];
+  const stale: number[] = [];
+  for (const definition of shape.definitions.values()) {
+    const recorded = written[definition.key];
+    if (!definition.owned || typeof recorded !== "string") continue;
+    // The whole assignment, so a value rewritten as a multiline string still decodes. An
+    // undecodable value is not edit evidence; the single-line replace step rejects it later.
+    const current = sourceAssignment(lines, definition.index, shape.agentsEnd ?? lines.length)?.value;
+    if (typeof current === "string" && current !== recorded) stale.push(definition.index - 1);
+  }
+  return stale;
+}
+
+/** Add/update opencodex-owned native subagent defaults, or remove them with `defaults = null`. */
 export function transformManagedSubagentDefaults(
   content: string,
   defaults: ManagedSubagentDefaults | null,
+  written?: WrittenSubagentDefaults | null,
 ): ManagedSubagentDefaultsTransformResult {
   if (defaults !== null) {
     if (typeof defaults.model !== "string" || defaults.model.length === 0) {
@@ -436,14 +342,20 @@ export function transformManagedSubagentDefaults(
     }
   }
 
-  const lines = splitSourceLines(content);
+  let lines = splitSourceLines(content);
   if (defaults === null && !lines.some(line =>
     markerLine(line, MANAGED_SUBAGENT_DEFAULT_MARKER)
       || markerLine(line, MANAGED_AGENTS_TABLE_MARKER))) {
     return { ok: true, changed: false, content, conflicts: [] };
   }
-  const analysis = analyzeToml(lines);
+  let analysis = analyzeToml(lines);
   if ("error" in analysis) return invalidInput(content, analysis.error);
+  const stale = new Set(userEditedMarkers(lines, analysis.shape, written));
+  if (stale.size > 0) {
+    lines = lines.filter((_, index) => !stale.has(index));
+    analysis = analyzeToml(lines);
+    if ("error" in analysis) return invalidInput(content, analysis.error);
+  }
   const { shape } = analysis;
   const eol = dominantEol(lines);
   const desired = new Map<ManagedSubagentDefaultKey, string>();
@@ -468,8 +380,10 @@ export function transformManagedSubagentDefaults(
     // Model and effort are one effective native-default pair. A partial write
     // could apply a newly managed effort to a user's model (or vice versa), so
     // any desired-key ownership conflict makes the whole enable/update a no-op.
+    // Only an adopted user edit's stale marker is dropped from the result.
     if (conflicts.length > 0) {
-      return { ok: true, changed: false, content, conflicts };
+      const adopted = joinSourceLines(lines);
+      return { ok: true, changed: adopted !== content, content: adopted, conflicts };
     }
   }
 

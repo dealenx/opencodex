@@ -1,71 +1,70 @@
-/**
- * provider-workspace/catalog.ts
- *
- * Pure catalog/classification helpers for the Providers workspace view.
- * No network calls, no React — transforms the proxy config `providers` map
- * into stable UI sections and tier tags.
- *
- * Binning rules (applied in priority order):
- *  1. disabled === true              -> disabled
- *  2. keyOptional === true           -> ready  (key not required — not the same as free pricing)
- *  3. authMode === "oauth"           -> ready  (credentials managed externally)
- *  4. authMode === "forward"         -> ready  (passes caller credentials through)
- *  5. authMode === "local"           -> ready  (local runtime, no key required)
- *  6. loopback base URL              -> ready  (local runtime, auth mode may be stripped)
- *  7. hasApiKey === true             -> ready  (key-auth with credential present)
- *  8. everything else                -> needsSetup
- *
- * Live-auth overlay: `applyActiveAccountReauth` tags ready providers that
- * need reauth without moving them out of the ready section (avoids rail flash).
- *
- * Tiers (three-way, interview 2026-07-17): "accounts" (the canonical OpenAI forward
- * provider), "free" (free pricing), "paid" (everything else). Accounts wins
- * over free.
- */
+import { isSubscriptionCliProvider } from "./subscription-cli";
+import type { ProviderDiscoverySummary } from "../models-groups";
+import type { OpenRouterProviderRouting } from "../../../src/providers/openrouter-routing-contract";
 
-/**
- * Shape of a single provider value as it appears in the proxy config map.
- * The provider name is the Record key, not a field here.
- */
 export interface WorkspaceProvider {
+  anthropicOAuthInstance?: "anthropic2";
   adapter: string;
   baseUrl: string;
   hasApiKey?: boolean;
   hasHeaders?: boolean;
   defaultModel?: string;
+  codexDaybreakModel?: string;
+  /** Feature marker. The Settings tab loads the entitlement-backed roster on demand. */
+  supportsCodexDaybreakModelSelection?: boolean;
   apiKeyTransport?: "x-api-key" | "bearer";
   /** Static/configured model ids from provider config (offline fallback). */
   models?: string[];
   /** Whether the proxy fetches the provider's live model catalog (default true). */
   liveModels?: boolean;
   /** Optional upstream HTTP version pin. Cursor defaults to HTTP/2 when omitted. */
+  transientRetryOn5xx?: { enabled?: boolean; attempts?: number; holdMaxMs?: number; overloadBackoff?: "extended" };
   upstreamHttpVersion?: "auto" | "http1.1" | "h1" | "http2" | "h2";
   authMode?: "key" | "forward" | "oauth" | "local" | string;
+  googleMode?: "ai-studio" | "vertex" | "cloud-code-assist";
+  project?: string;
+  location?: string;
+  vertexCredentialKind?: "ambient" | "marker" | "reference" | "api-key";
+  /** Server-observed: this process minted a token from the ADC source requests would use now. */
+  vertexCredentialVerified?: boolean;
   keyOptional?: boolean;
   /** Free pricing (may still require an API key). */
   freeTier?: boolean;
   disabled?: boolean;
   note?: string;
+  ollamaCloudQuotaOptIn?: boolean;
   allowPrivateNetwork?: boolean;
+  preserveResponsesReasoningContent?: boolean;
   requestPacing?: {
     enabled?: boolean;
     requestsPerMinute?: number;
     minIntervalMs?: number;
-    models?: Record<string, { requestsPerMinute?: number; minIntervalMs?: number }>;
+    maxConcurrentRequests?: number;
+    models?: Record<string, { requestsPerMinute?: number; minIntervalMs?: number; maxConcurrentRequests?: number }>;
+    keySelection?: "active" | "round-robin";
+    keys?: { requestsPerMinute?: number; minIntervalMs?: number; maxConcurrentRequests?: number };
   };
   /** Codex account routing mode for the canonical `openai` forward provider. */
   codexAccountMode?: "direct" | "pool";
+  /** Antigravity CLI (ACP) rows: serve only local, interactive requests. Absent means off. */
+  restrictToLocalInteractive?: boolean;
+  /** Antigravity CLI (ACP) rows: read account quota automatically. Absent means on. */
+  quotaPolling?: boolean;
   /** Derived state of the two xAI Grok Responses model-adapter entries. */
   xaiResponsesOptInState?: boolean | "mixed";
+  initialModelSelection?: { status: "pending" | "ready" | "all-off"; modelCount?: number };
+  discovery?: ProviderDiscoverySummary;
+  /** OpenRouter provider routing (canonical OpenRouter rows only). */
+  openRouterRouting?: OpenRouterProviderRouting;
+  modelOpenRouterRouting?: Record<string, OpenRouterProviderRouting>;
+  /** Provider-wide and per-model auto-review reviewer selectors (#9489). */
+  autoReviewModel?: string;
+  autoReviewModelOverrides?: Record<string, string>;
 }
 
 /** Three-way pricing/ownership tier for a ready provider row. */
 export type ProviderTier = "free" | "paid" | "accounts";
 
-/**
- * A provider item as surfaced to the workspace view.
- * Extends WorkspaceProvider with the name resolved from the Record key.
- */
 export interface WorkspaceItem extends WorkspaceProvider {
   name: string;
   /** Present on ready items; needsSetup/disabled rows omit it. */
@@ -80,22 +79,16 @@ export interface WorkspaceSections {
   ready: WorkspaceItem[];
   /** Enabled providers that are missing required credentials (e.g. an API key). */
   needsSetup: WorkspaceItem[];
+  /** Credentials may be supplied by the proxy host but have not been verified. */
+  unverified: WorkspaceItem[];
   /** Providers explicitly disabled by the user. */
   disabled: WorkspaceItem[];
 }
 
 const CODEX_FORWARD_BASE_URL = "https://chatgpt.com/backend-api/codex";
 
-/**
- * The single canonical OpenAI forward provider id. Legacy ids are migration-only
- * and must never be revived as account-provider workspace rows.
- */
 const CANONICAL_FORWARD_PROVIDER = "openai";
 
-/**
- * Mirrors src/providers/openai-tiers.ts `normalizedBaseUrl` exactly: strict
- * parsing, userinfo/query/hash rejection, no raw-string fallback.
- */
 function normalizedBaseUrl(value: string): string | undefined {
   try {
     const url = new URL(value.trim());
@@ -124,7 +117,6 @@ export function providerSupportsLiveModelDiscovery(name: string, provider: Works
   return normalizedBaseUrl(provider.baseUrl) !== normalizedBaseUrl(canonical.baseUrl);
 }
 
-/** Loopback host check shared with the provider-kind classifier (WP080a). */
 export function hasLoopbackBaseUrl(baseUrl: string): boolean {
   try {
     const hostname = new URL(baseUrl).hostname.replace(/^\[|\]$/g, "").toLowerCase();
@@ -135,39 +127,44 @@ export function hasLoopbackBaseUrl(baseUrl: string): boolean {
 }
 
 function isConfigurationReady(p: WorkspaceProvider): boolean {
+  // A subscription CLI row is ready by adapter alone: `keyOptional` is enriched from the
+  // registry only for the canonical `claude-cli` name, and a renamed or hand-authored row using
+  // that adapter still never reads a key.
   return p.keyOptional === true ||
+    isSubscriptionCliProvider(p) ||
     p.authMode === "oauth" ||
     p.authMode === "forward" ||
     p.authMode === "local" ||
     hasLoopbackBaseUrl(p.baseUrl) ||
-    p.hasApiKey === true;
+    p.hasApiKey === true ||
+    p.vertexCredentialVerified === true;
 }
 
-/**
- * True when the provider config is the canonical Codex passthrough shape.
- * GUI-local mirror of `isCanonicalOpenAiForwardProvider` (src/providers/openai-tiers.ts) —
- * strict casing, no fallback.
- */
+/** A keyless Vertex row can use host credentials, but the dashboard has not verified them. */
+export function isVertexProvider(p: WorkspaceProvider | WorkspaceItem): boolean {
+  return ("name" in p && p.name === "google-vertex" && (p.googleMode === undefined || p.googleMode === "vertex"))
+    || (p.adapter === "google" && p.googleMode === "vertex");
+}
+
+export function usesUnverifiedVertexCredentials(p: WorkspaceProvider | WorkspaceItem): boolean {
+  if (p.disabled || (p.authMode !== undefined && p.authMode !== "key") || !isVertexProvider(p)) return false;
+  if (p.vertexCredentialVerified === true) return false;
+  if (p.vertexCredentialKind) return p.vertexCredentialKind !== "api-key";
+  return !p.hasApiKey;
+}
+
 function isCanonicalForwardShape(p: WorkspaceProvider): boolean {
   return p.adapter === "openai-responses"
     && p.authMode === "forward"
     && normalizedBaseUrl(p.baseUrl) === CODEX_FORWARD_BASE_URL;
 }
 
-/**
- * True for the single OpenAI account-backed provider in its canonical passthrough shape.
- */
 export function isAccountProvider(name: string, p: WorkspaceProvider): boolean {
   return name === CANONICAL_FORWARD_PROVIDER && isCanonicalForwardShape(p);
 }
 
-/**
- * Free pricing (badge / filter / sort): `freeTier`, keyless free (`keyOptional`),
- * local runtimes, or loopback. Forward passthrough is NOT free — those are
- * account providers. Does **not** imply ready-without-key — use
- * `binProviderStatus` for readiness.
- */
 export function isFreeProvider(p: WorkspaceProvider): boolean {
+  if (isSubscriptionCliProvider(p)) return false;
   return p.freeTier === true
     || p.keyOptional === true
     || p.authMode === "local"
@@ -219,16 +216,12 @@ export function sortWorkspaceItems(items: WorkspaceItem[], mode: ProviderSortMod
   }
 }
 
-/**
- * Transforms the proxy config `providers` map into the three workspace sections.
- * Ready items carry their three-way `tier`. Iteration order follows
- * `Object.entries` (insertion order).
- */
 export function buildProviderWorkspace(
   providers: Record<string, WorkspaceProvider>,
 ): WorkspaceSections {
   const ready: WorkspaceItem[] = [];
   const needsSetup: WorkspaceItem[] = [];
+  const unverified: WorkspaceItem[] = [];
   const disabled: WorkspaceItem[] = [];
 
   for (const [name, p] of Object.entries(providers)) {
@@ -236,22 +229,18 @@ export function buildProviderWorkspace(
       disabled.push({ name, ...p });
       continue;
     }
-    if (isConfigurationReady(p)) {
+    if (usesUnverifiedVertexCredentials({ name, ...p })) {
+      unverified.push({ name, ...p });
+    } else if (isConfigurationReady(p)) {
       ready.push({ name, ...p, tier: providerTier(name, p) });
     } else {
       needsSetup.push({ name, ...p });
     }
   }
 
-  return { ready, needsSetup, disabled };
+  return { ready, needsSetup, unverified, disabled };
 }
 
-/**
- * Live-auth overlay: when the active account for a provider needs reauth,
- * tag that provider with `activeNeedsReauth` without moving it between
- * ready/needs-setup. Config-based section membership stays stable on first
- * paint so live discovery cannot flash a resort of the rail.
- */
 export function applyActiveAccountReauth(
   sections: WorkspaceSections,
   activeNeedsReauth: Readonly<Record<string, boolean>>,
@@ -269,30 +258,22 @@ export function applyActiveAccountReauth(
   return {
     ready: tag(sections.ready),
     needsSetup: tag(sections.needsSetup),
+    unverified: tag(sections.unverified),
     disabled: sections.disabled,
   };
 }
 
 /** Canonical status string for a single provider — config plus optional live-auth overlay. */
-export type ProviderStatus = "ready" | "needs-setup" | "disabled";
+type ProviderStatus = "ready" | "needs-setup" | "unverified" | "disabled";
 
-/**
- * Returns the canonical status for a single WorkspaceProvider (or WorkspaceItem).
- * Applies the same priority rules as buildProviderWorkspace, with an optional
- * live-auth overlay when `activeNeedsReauth` is set on a WorkspaceItem.
- */
 export function binProviderStatus(p: WorkspaceProvider | WorkspaceItem): ProviderStatus {
   if (p.disabled) return "disabled";
   if ("activeNeedsReauth" in p && p.activeNeedsReauth) return "needs-setup";
+  if (usesUnverifiedVertexCredentials(p)) return "unverified";
   if (isConfigurationReady(p)) return "ready";
   return "needs-setup";
 }
 
-/**
- * Hide the legacy `chatgpt` row when canonical `openai` already covers the same
- * ChatGPT passthrough. Backend may still keep both ids (OAuth scratch / images);
- * the workspace should show one row per passthrough surface.
- */
 export function hideRedundantChatGptForwardProviders<T extends WorkspaceProvider>(
   providers: Record<string, T>,
 ): Record<string, T> {

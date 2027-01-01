@@ -14,8 +14,13 @@ import {
   resetCodexRestartInFlightForTests,
 } from "../../src/codex/app-server-restart-service";
 import type { CodexRestartServiceIo } from "../../src/codex/app-server-restart-service";
+import { resetCodexAppServerCatalogStateCache } from "../../src/codex/app-server-processes";
 import type { CodexAppServerProcess } from "../../src/codex/app-server-processes";
+import type { SshAppServerIo, SshAppServerOwner } from "../../src/codex/app-server-macos-ssh";
+import { areLoadedSshThreadsIdle } from "../../src/codex/app-server-macos-ssh";
+import { connectedSyncRestartReport, handleRestartScopeAfterWrite } from "../../src/cli/restart-scope";
 import { isCodexRestartResponse } from "../../src/lib/codex-restart-contract";
+import { MAX_LOCAL_RPC_PENDING } from "../../src/messaging/rpc";
 
 function proc(pid: number, commandLine = `/opt/codex app-server --pid ${pid}`): CodexAppServerProcess {
   return { pid, commandLine };
@@ -275,8 +280,8 @@ describe("performCodexRestart", () => {
 });
 
 describe("readCodexAppServerState", () => {
-  test("reports the classifier verdict and a running count", () => {
-    const state = readCodexAppServerState({
+  test("reports the classifier verdict and a running count", async () => {
+    const state = await readCodexAppServerState({
       collectState: () => ({
         state: "stale",
         processes: [{ pid: 1, startedAtMs: 1 }, { pid: 2, startedAtMs: 2 }],
@@ -287,12 +292,67 @@ describe("readCodexAppServerState", () => {
     expect(state).toEqual({ state: "stale", runningCount: 2 });
   });
 
-  test("passes unknown through instead of guessing not_running", () => {
-    const state = readCodexAppServerState({
+  test("passes unknown through instead of guessing not_running", async () => {
+    const state = await readCodexAppServerState({
       collectState: () => ({ state: "unknown", processes: [], catalogMtimeMs: null }),
     });
 
     expect(state).toEqual({ state: "unknown", runningCount: 0 });
+  });
+
+  test("the default classifier yields to the event loop while Windows enumeration is slow", async () => {
+    // The dashboard route calls this with no collectState. The synchronous classifier
+    // parked the event loop for the whole CIM walk (4-7s on Windows), stalling proxy
+    // traffic every time the Models page opened.
+    resetCodexAppServerCatalogStateCache();
+    let releaseSnapshots: ((snapshots: CodexAppServerProcess[]) => void) | undefined;
+    const snapshots = new Promise<CodexAppServerProcess[]>(resolve => {
+      releaseSnapshots = resolve;
+    });
+    const reading = readCodexAppServerState({
+      stateDeadlineMs: 60_000,
+      processIo: {
+        platform: "win32",
+        listSnapshotsAsync: () => snapshots,
+        readStartMsBatchAsync: async pids => new Map(pids.map(pid => [pid, 500])),
+        catalogMtimeMs: () => 1_000,
+      },
+    });
+
+    const first = await Promise.race([
+      reading.then(() => "reading"),
+      new Promise<"timer">(resolve => setTimeout(() => resolve("timer"), 10)),
+    ]);
+    expect(first).toBe("timer");
+
+    releaseSnapshots?.([proc(42, "/usr/local/bin/codex app-server")]);
+    await expect(reading).resolves.toEqual({ state: "stale", runningCount: 1 });
+    resetCodexAppServerCatalogStateCache();
+  });
+
+  test("a probe slower than the deadline answers unknown, then serves the finished reading", async () => {
+    resetCodexAppServerCatalogStateCache();
+    let releaseSnapshots: ((snapshots: CodexAppServerProcess[]) => void) | undefined;
+    const snapshots = new Promise<CodexAppServerProcess[]>(resolve => {
+      releaseSnapshots = resolve;
+    });
+    const processIo = {
+      platform: "win32" as const,
+      listSnapshotsAsync: () => snapshots,
+      readStartMsBatchAsync: async (pids: readonly number[]) => new Map(pids.map(pid => [pid, 500])),
+      catalogMtimeMs: () => 1_000,
+    };
+
+    await expect(readCodexAppServerState({ stateDeadlineMs: 20, processIo }))
+      .resolves.toEqual({ state: "unknown", runningCount: 0 });
+
+    // The probe kept running behind the deadline; once it lands, the next read is served
+    // from the cache it wrote instead of starting another walk.
+    releaseSnapshots?.([proc(42, "/usr/local/bin/codex app-server")]);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await expect(readCodexAppServerState({ stateDeadlineMs: 20, processIo }))
+      .resolves.toEqual({ state: "stale", runningCount: 1 });
+    resetCodexAppServerCatalogStateCache();
   });
 });
 
@@ -555,5 +615,380 @@ describe("last-moment identity gate (through the real restart helper)", () => {
     expect(serialized).not.toContain("identity changed");
     expect(serialized).not.toContain("CodexAppServerIdentityChanged");
     expect(result.failed).toEqual([4242]);
+  });
+});
+describe("desktop picker freshness decides the desktop restart (#4761)", () => {
+  const staleServers = {
+    collectState: () => ({ state: "stale" as const, processes: [{ pid: 100, startedAtMs: 1 }], catalogMtimeMs: 10 }),
+    listProcesses: () => [proc(100)],
+    readStartMs: () => new Map([[100, 1]]),
+    restart: () => ({ requested: [100], stopped: [100], surviving: [], failed: [] }),
+    catalogBinding: async () => "/codex/opencodex-catalog.json",
+  };
+  const relaunched = { attempted: true, stopped: [7], surviving: [], relaunch: "started" as const };
+
+  test("a current picker keeps the desktop app open and still restarts every app-server", async () => {
+    let desktopRestarts = 0;
+    const result = await performCodexRestart(baseIo({
+      ...staleServers,
+      desktopPickerState: async () => "current",
+      restartDesktopApp: async () => { desktopRestarts += 1; return relaunched; },
+    }));
+    expect(desktopRestarts).toBe(0);
+    expect(result.desktopApp).toEqual({
+      attempted: false, stopped: [], surviving: [], relaunch: "skipped", reason: "picker_current", pickerState: "current",
+    });
+    expect(result.code).toBe("stopped");
+    expect(result.stopped).toEqual([100]);
+    expect(isCodexRestartResponse(result)).toBe(true);
+  });
+
+  test("a closed desktop app is reported as not running without a restart attempt", async () => {
+    let desktopRestarts = 0;
+    const result = await performCodexRestart(baseIo({
+      catalogBinding: staleServers.catalogBinding,
+      desktopPickerState: async () => "not_running",
+      restartDesktopApp: async () => { desktopRestarts += 1; return relaunched; },
+    }));
+    expect(desktopRestarts).toBe(0);
+    expect(result.desktopApp).toMatchObject({ reason: "no_targets", pickerState: "not_running" });
+  });
+
+  for (const [label, state, reported] of [
+    ["a picker older than the catalog", async () => "stale" as const, "stale"],
+    ["an unreadable picker state", async () => "unknown" as const, "unknown"],
+    ["a picker probe that throws", async (): Promise<"stale"> => { throw new Error("probe failed"); }, "unknown"],
+  ] as const) {
+    test(`${label} falls back to the full desktop restart`, async () => {
+      let desktopRestarts = 0;
+      const result = await performCodexRestart(baseIo({
+        ...staleServers,
+        desktopPickerState: state,
+        restartDesktopApp: async () => { desktopRestarts += 1; return relaunched; },
+      }));
+      expect(desktopRestarts).toBe(1);
+      expect(result.desktopApp).toEqual({ ...relaunched, pickerState: reported });
+      expect(result.stopped).toEqual([100]);
+      expect(isCodexRestartResponse(result)).toBe(true);
+    });
+  }
+
+  for (const [label, bindings] of [
+    ["a sync that installs the catalog binding", [null, "/codex/opencodex-catalog.json"]],
+    ["a sync that moves the catalog binding", ["/codex/old.json", "/codex/opencodex-catalog.json"]],
+    ["an unreadable binding", ["/codex/opencodex-catalog.json", new Error("unreadable")]],
+  ] as const) {
+    test(`${label} restarts the desktop without trusting the mtime probe`, async () => {
+      // The catalog bytes did not change, so its mtime still predates the shell; only the
+      // binding the shell loaded at launch did.
+      let probes = 0;
+      let reads = 0;
+      let desktopRestarts = 0;
+      const result = await performCodexRestart(baseIo({
+        ...staleServers,
+        catalogBinding: async () => {
+          const value = bindings[Math.min(reads++, 1)];
+          if (value instanceof Error) throw value;
+          return value;
+        },
+        desktopPickerState: async () => { probes += 1; return "current"; },
+        restartDesktopApp: async () => { desktopRestarts += 1; return relaunched; },
+      }));
+      expect(probes).toBe(0);
+      expect(desktopRestarts).toBe(1);
+      expect(result.desktopApp?.pickerState).toBe("stale");
+    });
+  }
+
+  test("the binding is read around the sync and the picker is judged after it", async () => {
+    const order: string[] = [];
+    await performCodexRestart(baseIo({
+      catalogBinding: async () => { order.push("binding"); return null; },
+      syncCatalog: async () => { order.push("sync"); return true; },
+      desktopPickerState: async () => { order.push("picker"); return "current"; },
+    }));
+    expect(order).toEqual(["binding", "sync", "binding", "picker"]);
+  });
+});
+
+
+describe("macOS dashboard restart of the SSH control socket", () => {
+  const noLocalServers = { platform: "darwin", listSnapshots: () => [] } as const;
+
+  function fixture() {
+    const owner: SshAppServerOwner = { pid: 41, startedAtMs: 100, socket: "/tmp/control.sock" };
+    const replacement: SshAppServerOwner = { ...owner, pid: 42, startedAtMs: 200 };
+    let current: SshAppServerOwner | null = owner;
+    let now = 1_000;
+    const events: string[] = [];
+    const ssh: SshAppServerIo = {
+      owner: async () => current ? { kind: "owned", owner: current } : { kind: "absent" },
+      ready: async () => { events.push("ready"); return true; },
+      idle: async () => true,
+      sameProcess: candidate => current?.startedAtMs === candidate.startedAtMs,
+      stop: ({ pid }, signal) => { events.push(`stop:${pid}:${signal}`); current = null; },
+      start: async () => { events.push("start"); current = replacement; },
+      now: () => now,
+      sleep: async ms => { now += ms; },
+    };
+    const io = baseIo({
+      macSsh: ssh,
+      syncCatalog: async () => { events.push("sync"); return true; },
+      catalogBinding: async () => "/tmp/catalog.json",
+      desktopPickerState: async () => "not_running",
+      collectState: () => ({ state: "fresh", catalogMtimeMs: 1, processes: [
+        { pid: 41, startedAtMs: 100 }, { pid: 60, startedAtMs: 1 }, { pid: 61, startedAtMs: 1 },
+      ] }),
+      listProcesses: () => [
+        proc(41, "codex app-server --listen unix://"),
+        proc(60, "/tmp/openclaw/codex app-server --listen stdio://"),
+        proc(61, "/tmp/codex-code-mode-host --listen grpc+stdio://"),
+      ],
+      restart: () => { throw new Error("must not signal unrelated or already managed processes"); },
+    });
+    return { owner, replacement, ssh, io, events, now: () => now, setOwner: (candidate: SshAppServerOwner | null) => { current = candidate; } };
+  }
+
+  test("CLI post-write restart continues locally when SSH ownership is unknown", async () => {
+    const { ssh, events } = fixture();
+    ssh.owner = async () => ({ kind: "unknown" });
+    const messages: string[] = [];
+    const result = await handleRestartScopeAfterWrite({ appServers: true, desktopApp: true }, {
+      log: value => messages.push(String(value)), error: value => messages.push(String(value)),
+    }, ssh, {
+      platform: "darwin", getuid: () => 501,
+      listSnapshots: () => [
+        { pid: 41, uid: 501, commandLine: "/tmp/codex app-server --listen unix:///tmp/control.sock" },
+        { pid: 60, uid: 501, commandLine: "/usr/local/bin/codex app-server --listen stdio://" },
+      ],
+      kill: (pid, signal) => events.push(`stop:${pid}:${signal}`),
+      isAlive: () => true, waitExit: () => true,
+    });
+    expect(events).toEqual(["stop:60:SIGTERM"]);
+    expect(result.restartIncomplete).toBe(true);
+    expect(result.appServers?.restart?.stopped).toEqual([60]);
+    expect(result.desktopApp).toBeDefined();
+    expect(messages.join(" ")).toContain("could not be verified");
+  });
+
+  test("checks more idle SSH threads than the transport allows in flight at once", async () => {
+    const ids = ["1", "2", "3", "4", "5", "6"];
+    const checked: string[] = [];
+    let inFlight = 0;
+    const connection = {
+      loadedPage: async () => ({ data: ids, nextCursor: null }),
+      readThread: async (id: string) => {
+        expect(++inFlight).toBeLessThanOrEqual(MAX_LOCAL_RPC_PENDING);
+        await Promise.resolve();
+        inFlight -= 1;
+        checked.push(id);
+        return { id, name: null, status: "idle" as const };
+      },
+    };
+    expect(await areLoadedSshThreadsIdle(connection)).toBe(true);
+    expect(checked).toEqual(ids);
+  });
+
+  test("syncs before replacing the idle SSH server and waits for readiness", async () => {
+    const { io, events } = fixture();
+    io.collectState = () => {
+      events.push("classify");
+      return { state: "stale", catalogMtimeMs: 120, processes: [{ pid: 41, startedAtMs: 100 }] };
+    };
+    const result = await performCodexRestart(io);
+    expect(events).toEqual(["sync", "classify", "stop:41:SIGTERM", "start", "ready"]);
+    expect(result.stateBefore).toBe("stale");
+    expect(result.success).toBe(true);
+    expect(result.stopped).toEqual([41]);
+    expect(result.sshAppServer).toBe("restarted");
+    expect(result.sshAppServerForced).toBeUndefined();
+    expect(isCodexRestartResponse(result)).toBe(true);
+  });
+
+  test("does not signal an owner that changed during catalog sync", async () => {
+    const { io, replacement, events, setOwner } = fixture();
+    io.syncCatalog = async () => { setOwner(replacement); return true; };
+    const result = await performCodexRestart(io);
+    expect(events).toEqual([]);
+    expect(result.success).toBe(false);
+    expect(result.surviving).toEqual([42]);
+  });
+
+  test("waits five seconds before forcing Codex to finish its drain", async () => {
+    const { ssh, io, events, now, setOwner } = fixture();
+    const signals: number[] = [];
+    ssh.stop = ({ pid }, signal) => {
+      events.push(`stop:${pid}:${signal}`);
+      signals.push(now());
+      if (signals.length === 2) setOwner(null);
+    };
+    const result = await performCodexRestart(io);
+    expect(events).toEqual(["sync", "stop:41:SIGTERM", "stop:41:SIGTERM", "start", "ready"]);
+    expect(signals).toEqual([1_000, 6_000]);
+    expect(result.sshAppServerForced).toBe(true);
+    expect(isCodexRestartResponse(result)).toBe(true);
+  });
+
+  test("uses SIGKILL only after both waits and verifies a replacement", async () => {
+    const { ssh, io, events, now, setOwner } = fixture();
+    const signals: number[] = [];
+    ssh.stop = ({ pid }, signal) => {
+      events.push(`stop:${pid}:${signal}`);
+      signals.push(now());
+      if (signal === "SIGKILL") setOwner(null);
+    };
+    const result = await performCodexRestart(io);
+    expect(events).toEqual(["sync", "stop:41:SIGTERM", "stop:41:SIGTERM", "stop:41:SIGKILL", "start", "ready"]);
+    expect(signals).toEqual([1_000, 6_000, 9_000]);
+    expect(result.success).toBe(true);
+    expect(result.sshAppServerForced).toBe(true);
+  });
+
+  test("does not escalate or spawn a replacement if the socket owner changes and the old server is still alive", async () => {
+    const { ssh, io, events, now, replacement, setOwner } = fixture();
+    ssh.stop = ({ pid }, signal) => { events.push(`stop:${pid}:${signal}`); };
+    ssh.sameProcess = () => true;
+    const sleep = ssh.sleep;
+    ssh.sleep = async ms => {
+      await sleep(ms);
+      if (now() >= 6_000) setOwner(replacement);
+    };
+    const result = await performCodexRestart(io);
+    expect(events).toEqual(["sync", "stop:41:SIGTERM"]);
+    expect(result.success).toBe(false);
+    expect(result.surviving).toEqual([41]);
+  });
+
+  test("reports a survivor and does not start a duplicate if even SIGKILL cannot verify exit", async () => {
+    const { ssh, io, events, now } = fixture();
+    ssh.stop = ({ pid }, signal) => { events.push(`stop:${pid}:${signal}`); };
+    const result = await performCodexRestart(io);
+    expect(events).toEqual(["sync", "stop:41:SIGTERM", "stop:41:SIGTERM", "stop:41:SIGKILL"]);
+    expect(now()).toBe(10_500);
+    expect(result.success).toBe(false);
+    expect(result.surviving).toEqual([41]);
+  });
+
+  test("a scheduled link restart never signals a server that cannot be confirmed idle", async () => {
+    const { ssh, events } = fixture();
+    ssh.idle = async () => false;
+    const result = await handleRestartScopeAfterWrite({ appServers: true, desktopApp: false, allowForce: false }, {
+      log() {}, error() {},
+    }, ssh, noLocalServers);
+    expect(events).toEqual([]);
+    expect(result.restartIncomplete).toBe(true);
+    expect(result.restartWithheld).toBe(true);
+    // A pinned sync reports that refusal to its Home; the interactive CLI still fails.
+    expect(connectedSyncRestartReport(result, true)).toBe("withheld");
+    expect(connectedSyncRestartReport(result, false)).toBe("incomplete");
+  });
+
+  test("an owner change or an unverified outcome is never reported as an idle refusal", async () => {
+    const changed = fixture();
+    const other: SshAppServerOwner = { pid: 77, startedAtMs: 300, socket: "/tmp/control.sock" };
+    let reads = 0;
+    const original = changed.ssh.owner;
+    // The first read selects the owner; the rotation's own read then sees another server on the socket.
+    changed.ssh.owner = async () => reads++ === 0 ? original() : { kind: "owned", owner: other };
+    const busy = await handleRestartScopeAfterWrite({ appServers: true, desktopApp: false, allowForce: false }, { log() {}, error() {} }, changed.ssh, noLocalServers);
+    expect(changed.events).toEqual([]);
+    expect([busy.restartIncomplete, busy.restartWithheld]).toEqual([true, undefined]);
+    expect(connectedSyncRestartReport(busy, true)).toBe("incomplete");
+
+    const timedOut = fixture();
+    timedOut.ssh.stop = ({ pid }, signal) => { timedOut.events.push(`stop:${pid}:${signal}`); };
+    const pending = await handleRestartScopeAfterWrite({ appServers: true, desktopApp: false, allowForce: false }, { log() {}, error() {} }, timedOut.ssh, noLocalServers);
+    expect(connectedSyncRestartReport(pending, true)).toBe("incomplete");
+    expect(connectedSyncRestartReport({}, true)).toBe("complete");
+  });
+
+  test("a scheduled link restart never escalates after an idle server times out", async () => {
+    const { ssh, events, now } = fixture();
+    ssh.stop = ({ pid }, signal) => { events.push(`stop:${pid}:${signal}`); };
+    const result = await handleRestartScopeAfterWrite({ appServers: true, desktopApp: false, allowForce: false }, {
+      log() {}, error() {},
+    }, ssh, noLocalServers);
+    expect(events).toEqual(["stop:41:SIGTERM"]);
+    expect(now()).toBe(6_000);
+    expect(result.restartIncomplete).toBe(true);
+  });
+
+  test("does not claim success if the replacement is unreachable", async () => {
+    const { ssh, io, events } = fixture();
+    ssh.ready = async () => false;
+    io.desktopPickerState = async () => "stale";
+    io.restartDesktopApp = async () => {
+      events.push("desktop");
+      return { attempted: true, relaunch: "started", stopped: [60], surviving: [] };
+    };
+    const result = await performCodexRestart(io);
+    expect(result.success).toBe(false);
+    expect(result.sshAppServer).toBe("replacement_unverified");
+    expect(result.desktopApp?.relaunch).toBe("started");
+    expect(events.at(-1)).toBe("desktop");
+    expect(result.failed).toEqual([41]);
+    expect(isCodexRestartResponse(result)).toBe(true);
+  });
+
+  test("retains unknown local enumeration alongside a verified SSH replacement", async () => {
+    const { io } = fixture();
+    io.collectState = () => ({ state: "unknown", catalogMtimeMs: null, processes: [] });
+    const result = await performCodexRestart(io);
+    expect(result.stateBefore).toBe("unknown");
+    expect(result.code).toBe("enumeration_unavailable");
+    expect(result.stopped).toEqual([41]);
+    expect(result.sshAppServer).toBe("restarted");
+    expect(isCodexRestartResponse(result)).toBe(true);
+  });
+
+  test("still syncs and restarts an independent stale desktop when SSH ownership is unknown", async () => {
+    const { ssh, io, events } = fixture();
+    ssh.owner = async () => ({ kind: "unknown" });
+    io.desktopPickerState = async () => "stale";
+    io.restartDesktopApp = async () => {
+      events.push("desktop");
+      return { attempted: true, relaunch: "started", stopped: [60], surviving: [] };
+    };
+    const result = await performCodexRestart(io);
+    expect(events).toEqual(["sync", "desktop"]);
+    expect(result.sshAppServer).toBe("unverified");
+    expect(result.desktopApp?.relaunch).toBe("started");
+  });
+
+  test("uses the executable from process discovery for a desktop bundle in a path with spaces", async () => {
+    const { io } = fixture();
+    const executable = "/Volumes/My Disk/Applications/Codex.app/Contents/Resources/codex";
+    io.listProcesses = () => [{ ...proc(60, `${executable} app-server --listen stdio://`), executable }];
+    io.readStartMs = () => new Map([[60, 1]]);
+    io.restart = targets => ({ requested: targets.map(p => p.pid), stopped: targets.map(p => p.pid), surviving: [], failed: [] });
+    const result = await performCodexRestart(io);
+    expect(result.stopped).toEqual([41, 60]);
+    expect(result.sshAppServerPid).toBe(41);
+  });
+
+  test("explicit CLI sync preserves non-bundle app-server targets and excludes the new SSH listener", async () => {
+    const { ssh, events } = fixture();
+    const result = await handleRestartScopeAfterWrite({ appServers: true, desktopApp: false }, {
+      log() {}, error() {},
+    }, ssh, {
+      platform: "darwin", getuid: () => 501,
+      listSnapshots: () => [
+        { pid: 42, uid: 501, commandLine: "/tmp/codex app-server --listen unix://" },
+        { pid: 60, uid: 501, commandLine: "/usr/local/bin/node /usr/local/bin/codex app-server" },
+      ],
+      kill: (pid, signal) => events.push(`stop:${pid}:${signal}`),
+      isAlive: () => true, waitExit: () => true,
+    });
+    expect(result.sshAppServerRestarted).toBe(true);
+    expect(result.appServers?.restart?.stopped).toEqual([60]);
+    expect(events).toEqual(["stop:41:SIGTERM", "start", "ready", "stop:60:SIGTERM"]);
+  });
+
+  test("reuses a replacement started by an SSH client during reconnect", async () => {
+    const { ssh, io, events, replacement, setOwner } = fixture();
+    ssh.stop = ({ pid }, signal) => { events.push(`stop:${pid}:${signal}`); setOwner(replacement); };
+    const result = await performCodexRestart(io);
+    expect(events).toEqual(["sync", "stop:41:SIGTERM", "ready"]);
+    expect(result.success).toBe(true);
   });
 });

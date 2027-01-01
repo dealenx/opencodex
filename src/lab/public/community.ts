@@ -5,7 +5,7 @@ import { ensureLabDirs, labCommunityDir } from "../paths";
 import { validateCommunityEvidenceAuthorities } from "./community-authority";
 import { communityBundleFileName } from "./community-files";
 import { privateRegularFileSize, readPrivateRegularFile } from "./file-safety";
-import { withPublicEvidenceMutationLock } from "./mutation-lock";
+import { isMutationLockEntryName, withPublicEvidenceMutationLock } from "./mutation-lock";
 import { recordLocalPublicOrigin } from "./origin";
 import {
   cleanupStalePrivateFileStages,
@@ -31,7 +31,6 @@ const MAX_DEPTH = 8;
 const MAX_OBJECT_KEYS = 64;
 const MAX_ARRAY_ELEMENTS = 512;
 const MAX_GENERIC_STRING_BYTES = 384 * 1024;
-const COMMUNITY_MUTATION_LOCK_NAME = ".mutation-lock";
 const COMMUNITY_BUNDLE_FILE_RE = /^bundle-([0-9a-f]{64})-([0-9a-f]{64})\.json$/;
 const COMMUNITY_REVOCATION_FILE_RE = /^revocation-([0-9a-f]{64})\.json$/;
 
@@ -134,10 +133,6 @@ function bundleObjectPath(publisherKeyId: string, bundleId: string, configDir?: 
   );
 }
 
-function revocationObjectPath(revocationId: string, configDir?: string): string {
-  return join(labCommunityDir(configDir), `revocation-${assertId(revocationId)}.json`);
-}
-
 function readBounded(path: string): Buffer {
   cleanupStalePrivateFileStages(path);
   return readPrivateRegularFile(path, COMMUNITY_FILE_OPTIONS);
@@ -148,7 +143,7 @@ function cacheUsage(configDir?: string): { names: string[]; bytes: number } {
   const dir = labCommunityDir(configDir);
   cleanupStalePrivateFileStagesInDir(dir);
   const names = readdirSync(dir)
-    .filter((name) => name !== COMMUNITY_MUTATION_LOCK_NAME && !isPrivateFileStageName(name))
+    .filter((name) => !isMutationLockEntryName(name) && !isPrivateFileStageName(name))
     .sort();
   if (names.length > MAX_CACHE_FILES) {
     throw new PublicEvidenceValidationError("community_cache_bound", "community cache file bound exceeded");
@@ -172,7 +167,6 @@ function assertCacheCanAdd(byteCount: number, configDir?: string): void {
 
 function persistAtLocked(
   path: string,
-  kind: "bundle" | "revocation",
   value: unknown,
   configDir?: string,
   onCommit?: () => void,
@@ -187,7 +181,7 @@ function persistAtLocked(
     try {
       const existing = readBounded(path);
       if (!existing.equals(bytes)) {
-        throw new PublicEvidenceValidationError("community_conflict", `${kind} identity already exists with different bytes`);
+        throw new PublicEvidenceValidationError("community_conflict", "bundle identity already exists with different bytes");
       }
     } catch (error) {
       if (error instanceof PublicEvidenceValidationError) throw error;
@@ -197,7 +191,7 @@ function persistAtLocked(
       if (!published.created) {
         const raced = readBounded(path);
         if (!raced.equals(bytes)) {
-          throw new PublicEvidenceValidationError("community_conflict", `${kind} identity already exists with different bytes`);
+          throw new PublicEvidenceValidationError("community_conflict", "bundle identity already exists with different bytes");
         }
       } else {
         created = true;
@@ -219,14 +213,13 @@ function persistAtLocked(
 
 function persistAt(
   path: string,
-  kind: "bundle" | "revocation",
   value: unknown,
   configDir?: string,
   onCommit?: () => void,
 ): { path: string; created: boolean } {
   return withPublicEvidenceMutationLock(
     configDir,
-    () => persistAtLocked(path, kind, value, configDir, onCommit),
+    () => persistAtLocked(path, value, configDir, onCommit),
   );
 }
 
@@ -284,35 +277,11 @@ export function importCommunityEvidenceBundle(
   ensureLabDirs(configDir);
   const stored = persistAt(
     bundleObjectPath(bundle.publisher.keyId, bundle.bundleId, configDir),
-    "bundle",
     bundle,
     configDir,
     () => restoreOwnPublisherOrigin(bundle, configDir),
   );
   return { ...stored, status: "cryptographically_valid", bundleId: bundle.bundleId, publisherKeyId: bundle.publisher.keyId };
-}
-
-function readCommunityEvidenceBundleForPublisherLocked(
-  bundleId: string,
-  publisherKeyId: string,
-  configDir?: string,
-): PublicEvidenceBundleV1 {
-  const bundle = readVerifiedBundleAt(bundleObjectPath(publisherKeyId, bundleId, configDir));
-  if (bundle.bundleId !== bundleId || bundle.publisher.keyId !== publisherKeyId) {
-    throw new PublicEvidenceValidationError("community_identity_mismatch", "stored community bundle does not match filename identity");
-  }
-  return bundle;
-}
-
-export function readCommunityEvidenceBundleForPublisher(
-  bundleId: string,
-  publisherKeyId: string,
-  configDir?: string,
-): PublicEvidenceBundleV1 {
-  return withPublicEvidenceMutationLock(
-    configDir,
-    () => readCommunityEvidenceBundleForPublisherLocked(bundleId, publisherKeyId, configDir),
-  );
 }
 
 type RevocationMetadata = {
@@ -357,55 +326,6 @@ function resolveTargetBundle(
     );
   }
   return fullyMatching[0]!;
-}
-
-function findTargetBundleLocked(revocation: unknown, configDir?: string): PublicEvidenceBundleV1 {
-  const names = files(configDir);
-  const raw = revocation as RevocationMetadata;
-  const publisherKeyId = typeof raw?.publisher?.keyId === "string" ? assertId(raw.publisher.keyId) : null;
-  const directBundleIds = Array.isArray(raw?.targets)
-    ? [...new Set(raw.targets.filter((target) => target.kind === "bundle" && typeof target.id === "string").map((target) => target.id as string))]
-    : [];
-  if (publisherKeyId && directBundleIds.length === 1) {
-    try {
-      return readCommunityEvidenceBundleForPublisherLocked(
-        assertId(directBundleIds[0]!),
-        publisherKeyId,
-        configDir,
-      );
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        throw new PublicEvidenceValidationError(
-          "revocation_target",
-          "revocation target bundle not found",
-        );
-      }
-      throw error;
-    }
-  }
-  return resolveTargetBundle(revocation, bundlesFromNames(names, configDir));
-}
-
-export function importCommunityEvidenceRevocation(
-  raw: unknown,
-  configDir?: string,
-): { created: boolean; status: "cryptographically_valid"; revocationId: string; path: string } {
-  const parsed = boundedInput(raw);
-  ensureLabDirs(configDir);
-  return withPublicEvidenceMutationLock(configDir, () => {
-    const targetBundle = findTargetBundleLocked(parsed, configDir);
-    const verified = verifyPublicEvidenceRevocation(parsed, targetBundle);
-    if (verified.status !== "cryptographically_valid") {
-      throw new PublicEvidenceValidationError(verified.status, verified.detail ?? "community revocation verification failed");
-    }
-    const stored = persistAtLocked(
-      revocationObjectPath(verified.revocation.revocationId, configDir),
-      "revocation",
-      verified.revocation,
-      configDir,
-    );
-    return { ...stored, status: "cryptographically_valid", revocationId: verified.revocation.revocationId };
-  });
 }
 
 function communityFingerprint(names: readonly string[], configDir?: string): string {

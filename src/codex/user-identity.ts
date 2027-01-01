@@ -19,6 +19,8 @@ import { isAbsolute, join, resolve } from "node:path";
 
 import { resolveTrustedWindowsPowerShellExe } from "../lib/windows-elevation";
 import { WINDOWS_PRINCIPAL_LOOKUP_TIMEOUT_MS } from "../lib/windows-user-principal";
+import { resolveWindowsCurrentSid } from "./windows-current-sid";
+import { resolveWindowsLocalAppData } from "./windows-local-appdata";
 
 import type {
   ResolveCodexCoordinatorDatabasePath,
@@ -209,10 +211,11 @@ export function decodeWindowsIdentityPowerShellOutputForTests(output: Uint8Array
 /**
  * Per-process memo for the Windows lookups.
  *
- * Both values -- the effective token's SID and its known-folder local AppData --
+ * Both helper values -- the effective token's SID and its known-folder local AppData --
  * are fixed for the lifetime of a process: neither can change without a new logon
  * token, and the lookups deliberately ignore the environment, so nothing a caller
- * does between two calls can alter the answer. Each call otherwise spawns a fresh
+ * does between two calls can alter the answer. The native x64 SID and known-folder
+ * paths avoid this helper entirely. Each fallback call otherwise spawns a fresh
  * PowerShell, roughly 150ms for the SID and 310ms for the folder, and the
  * coordinator asks for both on every config write and lock acquisition. That cost
  * pushed real multi-process injection tests past their budget while proving
@@ -257,12 +260,49 @@ function powershellValue(expression: string): string {
   return value;
 }
 
-function resolveWindowsSid(): string {
-  const sid = powershellValue(
-    "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
-  );
+const WINDOWS_SID_EXPRESSION = "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value";
+
+/**
+ * Windows x64 reads the token SID in-process (`windows-current-sid.ts`, #7544);
+ * the PowerShell helper runs only where `bun:ffi` cannot. Every failure either
+ * path reports — a helper timeout, a native API error — refuses.
+ */
+function resolveWindowsSidWith(
+  powershellLookup: () => string,
+  nativeLookup?: (() => string) | null,
+): string {
+  let sid: string;
+  try {
+    sid = nativeLookup === undefined
+      ? resolveWindowsCurrentSid(powershellLookup)
+      : resolveWindowsCurrentSid(powershellLookup, nativeLookup);
+  } catch (cause) {
+    if (cause instanceof CodexUserIdentityRefusal) throw cause;
+    refuse("Windows effective-account lookup failed.", cause);
+  }
   if (!SID_PATTERN.test(sid)) refuse("Windows effective-account lookup returned an invalid SID.");
   return sid.toUpperCase();
+}
+
+function resolveWindowsSid(): string {
+  return resolveWindowsSidWith(() => powershellValue(WINDOWS_SID_EXPRESSION));
+}
+
+/** Test-only: the SID resolution and refusal mapping with both lookups injected. */
+export function resolveWindowsSidForTests(
+  powershellLookup: () => string,
+  nativeLookup: (() => string) | null,
+): string {
+  return resolveWindowsSidWith(powershellLookup, nativeLookup);
+}
+
+function windowsLocalAppData(): string {
+  try {
+    return resolveWindowsLocalAppData(() => powershellValue(windowsLocalAppDataExpression()));
+  } catch (cause) {
+    if (cause instanceof CodexUserIdentityRefusal) throw cause;
+    refuse("Windows LocalAppData resolution failed.", cause);
+  }
 }
 
 export const resolveEffectiveUserIdentity: ResolveEffectiveUserIdentity = () => {
@@ -342,15 +382,8 @@ export type CoordinatorNamespaceProbe =
   | { readonly status: "ok"; readonly root: string }
   | { readonly status: "missing" };
 
-/**
- * Read-only namespace probe for diagnostics (`ocx doctor`).
- *
- * Unlike the runtime resolvers, this never creates the root or the lock
- * directories: a doctor run must observe the namespace, not initialize it.
- * A missing namespace is reported as `missing` instead of refused, so a fresh
- * machine does not read as a broken one; an existing but unsafe namespace is
- * refused exactly like the creating path would refuse it.
- */
+// Unlike the runtime resolvers, this never creates the root or the lock directories: a doctor run
+// must observe the namespace, not initialize it.
 export function probeCodexCoordinatorNamespace(identity: UserIdentity): CoordinatorNamespaceProbe {
   if (identity.platform === "posix") {
     const root = join(resolveTrustedPosixTmp(), `opencodex-runtime-v1-${identity.uid}`);
@@ -374,7 +407,7 @@ export function probeCodexCoordinatorNamespace(identity: UserIdentity): Coordina
   }
 
   if (!SID_PATTERN.test(identity.sid)) refuse("The coordinator identity contains an invalid SID.");
-  const localAppData = powershellValue(windowsLocalAppDataExpression());
+  const localAppData = windowsLocalAppData();
   if (!isAbsolute(localAppData)) refuse("Windows LocalAppData resolution returned a relative path.");
   const root = resolve(localAppData, "OpenCodex", "Runtime", "v1", identity.sid.toUpperCase());
   let entry;
@@ -404,10 +437,10 @@ export function probeCodexCoordinatorNamespace(identity: UserIdentity): Coordina
 
 function resolveWindowsRuntimeRoot(identity: Extract<UserIdentity, { platform: "win32" }>): string {
   if (!SID_PATTERN.test(identity.sid)) refuse("The coordinator identity contains an invalid SID.");
-  const localAppData = powershellValue(windowsLocalAppDataExpression());
+  const localAppData = windowsLocalAppData();
   if (!isAbsolute(localAppData)) refuse("Windows LocalAppData resolution returned a relative path.");
 
-  // The SID and known-folder values come from the effective token/.NET OS APIs,
+  // The SID and known-folder values come from effective-token OS APIs,
   // never USERPROFILE or LOCALAPPDATA. WP11 adds descriptor/reparse/ACL checks at
   // the stable-database open boundary where those checks can cover SQLite too.
   const root = resolve(localAppData, "OpenCodex", "Runtime", "v1", identity.sid.toUpperCase());
@@ -491,18 +524,7 @@ export const resolveCodexCoordinatorDatabasePath: ResolveCodexCoordinatorDatabas
   return join(locks, `${homeDigest}.sqlite`);
 };
 
-/**
- * K's FINAL database path. Never the native coordinator path.
- *
- * Catalog serialization is a different ownership surface from the native
- * coordinator N: `K -> C` is a legal order and `N -> K` nests, so sharing one
- * database would make the required nesting self-contend. The two live in
- * sibling directories under the same per-user runtime root — same identity
- * namespace, same environment-independent parent, distinct exclusion.
- *
- * Consumers use the returned path verbatim and append nothing
- * (`005_contract.md:1256-1330`).
- */
+/** K's FINAL database path. Never the native coordinator path. */
 export const resolveCodexCatalogSerializationDatabasePath:
   ResolveCodexCatalogSerializationDatabasePath = (identity, canonicalCodexHome) => {
     if (!isAbsolute(canonicalCodexHome)) {
@@ -523,16 +545,6 @@ export const resolveCodexCatalogSerializationDatabasePath:
     return join(locks, `${homeDigest}.sqlite`);
   };
 
-/**
- * H's FINAL database path.
- *
- * Keyed by the canonical state DB in addition to the canonical home, unlike N and
- * K. One `CODEX_HOME` can name a different `state_5.sqlite` — `model_catalog_json`
- * has the same shape of indirection for catalogs — and two operations against
- * different history databases are not the same exclusion. Hashing only the home
- * would serialize them together, and hashing the raw request path would let two
- * spellings of one database take different locks.
- */
 export const resolveCodexHistorySerializationDatabasePath:
   ResolveCodexHistorySerializationDatabasePath = (
     identity,

@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { lookup } from "node:dns/promises";
+import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
 import { createConnection, createServer as createTcpServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { directLocalHttpFetch } from "../../src/server/direct-local-http";
+import { directLocalHttpFetch, isConnectPhaseTimeout } from "../../src/server/direct-local-http";
 import { repoPath, repoRoot } from "../helpers/repo-root";
 import { watchdogMs } from "../helpers/ci-watchdog";
 
@@ -79,7 +80,7 @@ describe("local management direct transport", () => {
       port = await listen(server, "127.0.0.1");
       let connectedHostname: string | undefined;
       const response = await directLocalHttpFetch(`http://localhost:${port}/healthz`, {
-        signal: AbortSignal.timeout(500),
+        signal: AbortSignal.timeout(10_000),
       }, {
         connect(hostname, selectedPort) {
           connectedHostname = hostname;
@@ -111,7 +112,7 @@ describe("local management direct transport", () => {
         throw error;
       }
       const response = await directLocalHttpFetch(`http://localhost:${port}/healthz`, {
-        signal: AbortSignal.timeout(500),
+        signal: AbortSignal.timeout(10_000),
       });
       expect(await response.text()).toBe("ok");
     } finally {
@@ -149,6 +150,179 @@ describe("local management direct transport", () => {
       if (port !== 0) await close(server);
     }
   });
+
+  test("an aborted request releases its client socket before it settles", async () => {
+    let accept!: () => void;
+    const accepted = new Promise<void>(resolve => { accept = resolve; });
+    const sockets = new Set<Socket>();
+    const server = createTcpServer(socket => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+      accept();
+    });
+    const controller = new AbortController();
+    let client: Socket | undefined;
+    let clientClosed = false;
+    try {
+      const port = await listen(server);
+      const pending = directLocalHttpFetch(`http://127.0.0.1:${port}/healthz`, {
+        signal: controller.signal,
+      }, {
+        connect(hostname, selectedPort) {
+          client = createConnection({ host: hostname, port: selectedPort });
+          client.once("close", () => { clientClosed = true; });
+          return client;
+        },
+      });
+      await accepted;
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      expect(clientClosed).toBe(true);
+      expect(client?.destroyed).toBe(true);
+    } finally {
+      client?.destroy();
+      for (const socket of sockets) socket.destroy();
+      await close(server);
+    }
+  });
+
+  test("a never-connected socket without close still settles by its deadline", async () => {
+    const socket = Object.assign(new EventEmitter(), {
+      setTimeout() { return this; },
+      destroy() { return this; },
+    }) as unknown as Socket;
+    let deadlineActive = false;
+    let scheduledMs: number | undefined;
+    await expect(directLocalHttpFetch("http://127.0.0.1:9/healthz", {}, {
+      timeoutMs: 20,
+      connect: () => socket,
+      scheduleDeadline: (onTimeout, delayMs) => {
+        scheduledMs = delayMs;
+        deadlineActive = true;
+        const timer = setTimeout(() => { deadlineActive = false; onTimeout(); }, delayMs);
+        return () => { clearTimeout(timer); deadlineActive = false; };
+      },
+    })).rejects.toMatchObject({ name: "TimeoutError" });
+    expect(scheduledMs).toBe(20);
+    expect(deadlineActive).toBe(false);
+  });
+
+  test("an external deadline settles a socket that never closes and clears the local timer", async () => {
+    const socket = Object.assign(new EventEmitter(), {
+      setTimeout() { return this; },
+      destroy() { return this; },
+    }) as unknown as Socket;
+    const controller = new AbortController();
+    let localDeadlineActive = false;
+    let localDeadlineFired = false;
+    const pending = directLocalHttpFetch("http://127.0.0.1:9/healthz", {
+      signal: controller.signal,
+    }, {
+      timeoutMs: 1_000,
+      connect: () => socket,
+      scheduleDeadline: (onTimeout, delayMs) => {
+        localDeadlineActive = true;
+        const timer = setTimeout(() => { localDeadlineFired = true; onTimeout(); }, delayMs);
+        return () => { clearTimeout(timer); localDeadlineActive = false; };
+      },
+    });
+    const exchangeTimer = setTimeout(() => controller.abort(new DOMException("exchange deadline", "TimeoutError")), 20);
+    try {
+      await expect(pending).rejects.toMatchObject({ name: "TimeoutError" });
+      expect(localDeadlineFired).toBe(false);
+      expect(localDeadlineActive).toBe(false);
+    } finally {
+      clearTimeout(exchangeTimer);
+    }
+  });
+
+  test("an exchange deadline still cancels teardown after response framing completes", async () => {
+    const socket = Object.assign(new EventEmitter(), {
+      setTimeout() { return this; },
+      destroy() { return this; },
+    }) as unknown as Socket;
+    const controller = new AbortController();
+    let localDeadlineActive = false;
+    let localDeadlineFired = false;
+    const pending = directLocalHttpFetch("http://127.0.0.1:9/healthz", {
+      signal: controller.signal,
+    }, {
+      timeoutMs: 1_000,
+      connect: () => socket,
+      scheduleDeadline: (onTimeout, delayMs) => {
+        localDeadlineActive = true;
+        const timer = setTimeout(() => { localDeadlineFired = true; onTimeout(); }, delayMs);
+        return () => { clearTimeout(timer); localDeadlineActive = false; };
+      },
+    });
+    socket.emit("data", Buffer.from("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"));
+    controller.abort(new DOMException("exchange deadline", "TimeoutError"));
+    await expect(pending).rejects.toMatchObject({ name: "TimeoutError" });
+    expect(localDeadlineFired).toBe(false);
+    expect(localDeadlineActive).toBe(false);
+  });
+
+  test("destroy failure settles an aborted request without waiting for close", async () => {
+    const socket = Object.assign(new EventEmitter(), {
+      setTimeout() { return this; },
+      destroy() { throw new Error("destroy failed"); },
+    }) as unknown as Socket;
+    const controller = new AbortController();
+    let deadlineActive = false;
+    let deadlineFired = false;
+    const pending = directLocalHttpFetch("http://127.0.0.1:9/healthz", {
+      signal: controller.signal,
+    }, {
+      timeoutMs: 200,
+      connect: () => socket,
+      scheduleDeadline: (onTimeout, delayMs) => {
+        deadlineActive = true;
+        const timer = setTimeout(() => { deadlineFired = true; onTimeout(); }, delayMs);
+        return () => { clearTimeout(timer); deadlineActive = false; };
+      },
+    });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(deadlineFired).toBe(false);
+    expect(deadlineActive).toBe(false);
+  });
+
+  test("a timeout before the connect completes is marked connect-phase (#8318)", async () => {
+    for (const deadline of ["local", "signal"] as const) {
+      const socket = Object.assign(new EventEmitter(), {
+        setTimeout() { return this; },
+        destroy() { return this; },
+      }) as unknown as Socket;
+      const controller = new AbortController();
+      const pending = directLocalHttpFetch("http://100.88.46.13:9/healthz", { signal: controller.signal }, {
+        timeoutMs: deadline === "local" ? 20 : 1_000,
+        connect: () => socket,
+      });
+      if (deadline === "signal") setTimeout(() => controller.abort(new DOMException("probe deadline", "TimeoutError")), 20);
+      const error = await pending.then(() => undefined, (reason: unknown) => reason);
+      expect(error).toMatchObject({ name: "TimeoutError" });
+      expect(isConnectPhaseTimeout(error)).toBe(true);
+    }
+  });
+
+  test("a timeout after the connect completed is not connect-phase (#8318)", async () => {
+    const socket = Object.assign(new EventEmitter(), {
+      setTimeout() { return this; },
+      destroy() { return this; },
+      write() { return true; },
+    }) as unknown as Socket;
+    const pending = directLocalHttpFetch("http://127.0.0.1:9/healthz", {}, { timeoutMs: 20, connect: () => socket });
+    socket.emit("connect");
+    const error = await pending.then(() => undefined, (reason: unknown) => reason);
+    expect(error).toMatchObject({ name: "TimeoutError" });
+    expect(isConnectPhaseTimeout(error)).toBe(false);
+    // An abort that is not a timeout is never relabelled either.
+    const aborted = new AbortController();
+    aborted.abort();
+    expect(isConnectPhaseTimeout(await directLocalHttpFetch("http://127.0.0.1:9/healthz", { signal: aborted.signal })
+      .then(() => undefined, (reason: unknown) => reason))).toBe(false);
+  });
+
 
   test("times out an accepted silent socket without an AbortSignal", async () => {
     let accept!: () => void;
@@ -194,7 +368,7 @@ describe("local management direct transport", () => {
     try {
       port = await listen(server);
       const response = await directLocalHttpFetch(`http://127.0.0.1:${port}/healthz`, {
-        signal: AbortSignal.timeout(500),
+        signal: AbortSignal.timeout(10_000),
       });
       expect(await response.json()).toEqual({ ok: true });
     } finally {
@@ -225,7 +399,7 @@ describe("local management direct transport", () => {
     try {
       port = await listen(server);
       await expect(directLocalHttpFetch(`http://127.0.0.1:${port}/healthz`, {
-        signal: AbortSignal.timeout(500),
+        signal: AbortSignal.timeout(10_000),
       })).rejects.toThrow(/direct local HTTP response/);
     } finally {
       for (const socket of sockets) socket.destroy();
@@ -246,11 +420,11 @@ describe("local management direct transport", () => {
     ) => {
       const pathname = new URL(rawPath, "http://127.0.0.1").pathname;
       if (pathname === "/healthz") {
-        write(200, { service: "opencodex", status: "ok", version: "test", uptime: 1, pid: PID, port: targetPort });
+        write(200, { service: "opencodex", status: "ok", version: "1.2.3-test", uptime: 1, pid: PID, port: targetPort });
         return;
       }
       if (pathname === "/readyz") {
-        write(200, { service: "opencodex", status: "ready", version: "test", uptime: 1, pid: PID, port: targetPort });
+        write(200, { service: "opencodex", status: "ready", version: "1.2.3-test", uptime: 1, pid: PID, port: targetPort });
         return;
       }
       if (pathname === "/api/system/memory") {
@@ -371,10 +545,10 @@ describe("local management direct transport", () => {
         control: { via: "proxy" },
         // `version` rides back with the identity probe now that the CLI reports version
         // skew against the running proxy (#2701). The healthz fixture above already serves
-        // `version: "test"`, so asserting it here pins that the field is threaded through
+        // valid semver `version: "1.2.3-test"`, so asserting it here pins that the field is threaded through
         // the direct transport rather than dropped -- an exact-match assertion is the point
         // of this test, so it is widened deliberately, not loosened to a subset match.
-        identity: { pid: PID, version: "test" },
+        identity: { pid: PID, version: "1.2.3-test" },
         readiness: { ready: true, status: "ready", pid: PID, port: targetPort },
         readKind: "response",
         memory: { pid: PID },

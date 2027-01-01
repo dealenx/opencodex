@@ -1,3 +1,4 @@
+import { discoverRuntimeCapabilities } from "../server/runtime-discovery";
 import { findLiveProxy, probeHostname } from "../server/proxy-liveness";
 import { DEBUG_ENV, type DebugSettingsView } from "../lib/debug-settings";
 import { runningProxyUpdateHeaders } from "../oauth/login-cli";
@@ -10,6 +11,15 @@ async function requireLiveProxy() {
     console.error("Proxy is not running. Start it with: ocx start");
     process.exit(1);
   }
+  if (live.role === "client") {
+    // Debug capture is the serving proxy's; a connected client has no management API (#6957).
+    const { readLinkChildContext, linkChildRefusal } = await import("./link-child");
+    const link = readLinkChildContext();
+    console.error(link ? linkChildRefusal(link, "ocx debug")
+      : "This listener runs in the client role and has no management API. Run this command on its serving hub. No request was sent.");
+    process.exit(1);
+  }
+  await discoverRuntimeCapabilities(live);
   return live;
 }
 
@@ -17,7 +27,7 @@ async function fetchDebugSettings(): Promise<DebugSettingsView> {
   const live = await requireLiveProxy();
   try {
     const res = await fetch(`http://${probeHostname(live.hostname)}:${live.port}/api/debug`, {
-      headers: runningProxyUpdateHeaders(),
+      headers: runningProxyUpdateHeaders(), proxy: false,
     });
     if (!res.ok) {
       console.error(`Failed to read debug settings (${res.status})`);
@@ -34,7 +44,7 @@ async function putDebugSettings(body: Record<string, unknown>): Promise<DebugSet
   const live = await requireLiveProxy();
   const res = await fetch(`http://${probeHostname(live.hostname)}:${live.port}/api/debug`, {
     method: "PUT",
-    headers: runningProxyUpdateHeaders(),
+    headers: runningProxyUpdateHeaders(), proxy: false,
     body: JSON.stringify(body),
   });
   if (!res.ok) {
@@ -76,7 +86,7 @@ async function printProviderLogs(follow: boolean): Promise<void> {
 
   let after = 0;
   try {
-    const res = await fetch(`${base}?limit=500`, { headers: runningProxyUpdateHeaders() });
+    const res = await fetch(`${base}?limit=500`, { headers: runningProxyUpdateHeaders(), proxy: false });
     if (!res.ok) {
       console.error(`Failed to read debug logs (${res.status})`);
       process.exit(1);
@@ -94,7 +104,7 @@ async function printProviderLogs(follow: boolean): Promise<void> {
   while (true) {
     await new Promise(resolve => setTimeout(resolve, 1000));
     try {
-      const res = await fetch(`${base}?after=${after}&limit=500`, { headers: runningProxyUpdateHeaders() });
+      const res = await fetch(`${base}?after=${after}&limit=500`, { headers: runningProxyUpdateHeaders(), proxy: false });
       if (!res.ok) continue;
       const entries = await res.json() as { seq: number; line: string }[];
       for (const entry of entries) console.log(entry.line);
@@ -111,7 +121,7 @@ async function printUsageLogs(follow: boolean): Promise<void> {
 
   let after = 0;
   try {
-    const res = await fetch(`${base}?limit=500`, { headers: runningProxyUpdateHeaders() });
+    const res = await fetch(`${base}?limit=500`, { headers: runningProxyUpdateHeaders(), proxy: false });
     if (!res.ok) {
       console.error(`Failed to read usage debug logs (${res.status})`);
       process.exit(1);
@@ -130,7 +140,7 @@ async function printUsageLogs(follow: boolean): Promise<void> {
   while (true) {
     await new Promise(resolve => setTimeout(resolve, 1000));
     try {
-      const res = await fetch(`${base}?after=${after}&limit=500`, { headers: runningProxyUpdateHeaders() });
+      const res = await fetch(`${base}?after=${after}&limit=500`, { headers: runningProxyUpdateHeaders(), proxy: false });
       if (!res.ok) continue;
       const entries = await res.json() as { seq: number; line: string }[];
       for (const entry of entries) console.log(entry.line);

@@ -1,51 +1,65 @@
+import { putCodexPoolStrategy } from "../pool-settings";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useT } from "../i18n/shared";
+import { useT } from "../i18n/translation-context";
 import {
   DEFAULT_ACCOUNT_POOL_STRATEGY,
   DEFAULT_ACCOUNT_POOL_STICKY_LIMIT,
   normalizeAccountPoolStickyLimit,
   normalizeAccountPoolStrategy,
   parseAccountPoolStickyLimitDraft,
-  putCodexPoolStrategy,
+  
   type AccountPoolStrategy,
 } from "../account-pool-strategy";
 import AccountPoolStrategyControls from "./AccountPoolStrategyControls";
 import type { CodexAccountLoadObserver } from "../hooks/useCodexAccountPool";
 
+type ActiveStrategy = {
+  accountPoolStrategy?: unknown;
+  accountPoolStickyLimit?: unknown;
+  autoSwitchThreshold?: unknown;
+};
+
+async function fetchActiveStrategy(apiBase: string): Promise<ActiveStrategy> {
+  const res = await fetch(`${apiBase}/api/codex-auth/active`);
+  if (!res.ok) throw new Error("load");
+  return res.json();
+}
+
 function strategyFieldsFromActive(value: unknown): {
   strategy: AccountPoolStrategy;
   stickyLimit: number;
+  threshold?: number;
 } | null {
   if (!value || typeof value !== "object") return null;
   const row = value as Record<string, unknown>;
-  if (!("accountPoolStrategy" in row) && !("accountPoolStickyLimit" in row)) return null;
+  if (!("accountPoolStrategy" in row) && !("accountPoolStickyLimit" in row) && !("autoSwitchThreshold" in row)) return null;
+  const threshold = typeof row.autoSwitchThreshold === "number" ? row.autoSwitchThreshold : undefined;
   return {
     strategy: normalizeAccountPoolStrategy(row.accountPoolStrategy),
     stickyLimit: normalizeAccountPoolStickyLimit(row.accountPoolStickyLimit),
+    threshold,
   };
 }
 
-/**
- * Codex account-pool rotation strategy controls.
- * Prefers the shared /active read from the account-pool controller (no blocked wait).
- * Falls back to its own GET only when no shared observer is wired.
- */
 export default function CodexPoolStrategySetting({
   apiBase,
   subscribeLoadObserver,
   readLastActive,
   onStrategyResolved,
+  threshold: propThreshold,
 }: {
   apiBase: string;
   subscribeLoadObserver?: (observer: CodexAccountLoadObserver) => () => void;
   readLastActive?: () => unknown;
   onStrategyResolved?: (strategy: AccountPoolStrategy) => void;
+  threshold?: number;
 }) {
   const t = useT();
   // Seed defaults immediately — never gate the control chrome on a network round-trip.
   const [strategy, setStrategy] = useState<AccountPoolStrategy>(DEFAULT_ACCOUNT_POOL_STRATEGY);
   const [stickyLimit, setStickyLimit] = useState(DEFAULT_ACCOUNT_POOL_STICKY_LIMIT);
   const [stickyDraft, setStickyDraft] = useState(String(DEFAULT_ACCOUNT_POOL_STICKY_LIMIT));
+  const [serverThreshold, setServerThreshold] = useState<number | undefined>(undefined);
   const [hydrated, setHydrated] = useState(false);
   const hydratedRef = useRef(false);
   const [saving, setSaving] = useState(false);
@@ -56,12 +70,12 @@ export default function CodexPoolStrategySetting({
   const [loadError, setLoadError] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const applyServer = useCallback((json: {
-    accountPoolStrategy?: unknown;
-    accountPoolStickyLimit?: unknown;
-  }) => {
+  const applyServer = useCallback((json: ActiveStrategy) => {
     const nextStrategy = normalizeAccountPoolStrategy(json.accountPoolStrategy);
     const nextSticky = normalizeAccountPoolStickyLimit(json.accountPoolStickyLimit);
+    if (typeof json.autoSwitchThreshold === "number") {
+      setServerThreshold(json.autoSwitchThreshold);
+    }
     setStrategy(nextStrategy);
     onStrategyResolved?.(nextStrategy);
     setStickyLimit(nextSticky);
@@ -78,27 +92,22 @@ export default function CodexPoolStrategySetting({
     applyServer({
       accountPoolStrategy: fields.strategy,
       accountPoolStickyLimit: fields.stickyLimit,
+      autoSwitchThreshold: fields.threshold,
     });
   }, [applyServer]);
 
-  const load = useCallback(async () => {
-    try {
-      const res = await fetch(`${apiBase}/api/codex-auth/active`);
-      if (!res.ok) throw new Error("load");
-      const payload = await res.json() as {
-        accountPoolStrategy?: unknown;
-        accountPoolStickyLimit?: unknown;
-      };
+  const load = useCallback(() => fetchActiveStrategy(apiBase)
+    .then(payload => {
       // A save started while this GET was in flight — retry once after it settles.
       if (savingRef.current) {
         deferredActiveRefreshRef.current = true;
         return;
       }
       applyServer(payload);
-    } catch {
+    })
+    .catch(() => {
       if (!savingRef.current) setLoadError(true);
-    }
-  }, [apiBase, applyServer]);
+    }), [apiBase, applyServer]);
 
   const scheduleDeferredActiveRefresh = useCallback(() => {
     if (!deferredActiveRefreshRef.current) return;
@@ -112,10 +121,6 @@ export default function CodexPoolStrategySetting({
     });
   }, [load]);
 
-  // Shared /active observer (preferred): same payload the pool already fetched.
-  // Ignore stale polls that started before a PUT bumped revision; mid-save reads
-  // arm one post-save /active refresh instead of being dropped forever.
-  // Replay readLastActive on subscribe so late mounts hydrate without waiting a poll.
   useEffect(() => {
     if (!subscribeLoadObserver) return;
     const observer: CodexAccountLoadObserver = {
@@ -146,9 +151,6 @@ export default function CodexPoolStrategySetting({
   // Standalone fallback when no shared controller observer is wired (keeps tests without observer green).
   useEffect(() => {
     if (subscribeLoadObserver) return;
-    // Not a synchronous cascade: load() reaches `await fetch(...)` before it touches any
-    // setter, so state never updates during this effect's own render pass.
-    // eslint-disable-next-line react-hooks/set-state-in-effect, react/react-compiler
     void load();
   }, [load, subscribeLoadObserver]);
 
@@ -171,7 +173,7 @@ export default function CodexPoolStrategySetting({
     setSaving(true);
     setError(null);
     revisionRef.current += 1;
-    const result = await putCodexPoolStrategy(apiBase, next);
+    const result = await putCodexPoolStrategy(apiBase, next, undefined, { strategy: previousStrategy, stickyLimit: previousSticky });
     revisionRef.current += 1;
     if (result.ok) {
       setStrategy(result.strategy);
@@ -212,7 +214,9 @@ export default function CodexPoolStrategySetting({
       )}
       {!loadError && (
         <AccountPoolStrategyControls
+          codex
           strategy={strategy}
+          threshold={propThreshold !== undefined ? propThreshold : serverThreshold}
           stickyDraft={stickyDraft}
           disabled={controlsDisabled}
           strategySelectId="codex-pool-strategy"

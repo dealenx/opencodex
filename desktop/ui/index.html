@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OpenCodex</title>
+    <link rel="stylesheet" href="shared.css" nonce="__TAURI_STYLE_NONCE__" />
+    <style>
+      main { width: min(26rem, 100%); display: grid; justify-items: center; text-align: center; animation: rise .4s cubic-bezier(.22, 1, .36, 1) both; }
+      .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 36px; }
+      .brand-mark { width: 30px; }
+      .brand-name { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+      .indicator { position: relative; width: 36px; height: 36px; margin-bottom: 20px; }
+      .spinner { position: absolute; inset: 4px; border-radius: 50%; border: 2px solid var(--line-strong); border-top-color: var(--fg); animation: spin .8s linear infinite; }
+      .status-mark { position: absolute; inset: 0; display: none; place-items: center; border-radius: 10px; font-size: 16px; font-weight: 600; }
+      main[data-state="failed"] .spinner, main[data-state="consent"] .spinner, main[data-state="idle"] .indicator { display: none; }
+      main[data-state="failed"] .status-mark { display: grid; color: var(--danger); background: var(--danger-soft); }
+      main[data-state="consent"] .status-mark { display: grid; color: var(--fg); background: var(--surface); box-shadow: inset 0 0 0 1px var(--line); }
+      #headline { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; min-height: 1.5em; }
+      #detail { margin: 4px 0 0; min-height: 1.4em; max-width: 22rem; color: var(--fg-muted); font-size: 13px; overflow-wrap: anywhere; }
+      .progress { width: 180px; height: 4px; margin-top: 20px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
+      .progress-bar { height: 100%; width: 0; border-radius: inherit; background: var(--fg); transition: width .35s cubic-bezier(.22, 1, .36, 1); }
+      #stepCount { margin: 8px 0 0; min-height: 1.3em; color: var(--fg-subtle); font: 11px/1.3 var(--font-code); font-variant-numeric: tabular-nums; }
+      main:not([data-state="running"]) .progress, main:not([data-state="running"]) #stepCount { display: none; }
+      #steps { width: 100%; margin-top: 16px; text-align: left; }
+      #steps summary { display: flex; align-items: center; gap: 4px; width: max-content; height: var(--control-h-sm); margin: 0 auto; padding: 0 10px; border-radius: 8px; color: var(--fg-muted); font-size: 12px; font-weight: 500; cursor: pointer; list-style: none; user-select: none; transition: background-color .15s, color .15s; }
+      #steps summary::-webkit-details-marker { display: none; }
+      #steps summary:hover { color: var(--fg); background: var(--accent-soft); }
+      #steps summary::after { content: ""; width: 6px; height: 6px; margin: -3px 0 0 2px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); transition: transform .15s; }
+      #steps[open] summary::after { margin-top: 3px; transform: rotate(-135deg); }
+      #phases { margin: 10px 0 0; padding: 6px; list-style: none; display: grid; gap: 2px; border-radius: 12px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--line); }
+      #phases li { display: flex; gap: 10px; align-items: center; min-height: 30px; padding: 0 10px; border-radius: 8px; color: var(--fg-subtle); font-size: 13px; }
+      #phases li .mark { flex: none; width: 14px; height: 14px; display: grid; place-items: center; font-size: 11px; font-weight: 700; }
+      #phases li[data-state="pending"] .mark::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+      #phases li[data-state="active"] { color: var(--fg); font-weight: 500; background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); }
+      #phases li[data-state="active"] .mark::before { content: ""; width: 11px; height: 11px; border-radius: 50%; border: 1.5px solid var(--line-strong); border-top-color: var(--fg); animation: spin .8s linear infinite; }
+      #phases li[data-state="done"] { color: var(--fg-muted); }
+      #phases li[data-state="done"] .mark { color: var(--success); }
+      #phases li[data-state="failed"] { color: var(--danger); font-weight: 500; background: var(--danger-soft); }
+      .card { width: 100%; margin-top: 24px; padding: 16px; border-radius: 12px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--line); text-align: left; }
+      #failure { display: grid; gap: 12px; }
+      #failure[hidden], #consent[hidden] { display: none; }
+      #consent { display: grid; gap: 12px; }
+      #consent p { margin: 0; font-size: 13px; }
+      #consentLead { font-weight: 600; }
+      #consentTarget { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); font-size: 12px; }
+      #consentTarget dt { color: var(--fg-muted); }
+      #consentTarget dd { margin: 0; font-family: var(--font-code); font-weight: 400; overflow-wrap: anywhere; }
+      #consentNote, #consentVersions { color: var(--fg-muted); font-size: 12px !important; }
+      button { background: var(--accent); color: var(--on-accent); box-shadow: none; }
+      button:hover:not([disabled]) { background: var(--accent-hover); }
+      button.secondary { background: var(--raised); color: var(--fg); box-shadow: inset 0 0 0 1px var(--line-strong); }
+      button.secondary:hover:not([disabled]) { background: var(--surface-2); }
+      summary:focus-visible, textarea:focus-visible { outline: 2px solid var(--highlight); outline-offset: 2px; }
+      #copyState { color: var(--fg-muted); font-size: 12px; }
+      textarea { width: 100%; min-height: 9rem; resize: vertical; font: 11.5px/1.55 var(--font-code); border-radius: 8px; border: 0; box-shadow: inset 0 0 0 1px var(--line); padding: 10px 12px; background: var(--raised); color: inherit; }
+      @keyframes spin { to { transform: rotate(360deg); } }
+      @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+      @keyframes breathe { 50% { opacity: .35; } }
+      @media (prefers-reduced-motion: reduce) {
+        main { animation: none; }
+        .spinner, #phases li[data-state="active"] .mark::before { animation: breathe 1.6s ease-in-out infinite; }
+        .progress-bar, #steps summary, #steps summary::after { transition: none; }
+      }
+      html[data-host-hidden] *,
+      html[data-host-hidden] *::before,
+      html[data-host-hidden] *::after {
+        animation: none !important;
+        transition: none !important;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="titlebar" hidden></div>
+    <main data-state="running" aria-busy="true">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <h1 class="brand-name">OpenCodex</h1>
+      </div>
+      <div class="indicator" aria-hidden="true">
+        <div class="spinner"></div>
+        <div class="status-mark" id="statusMark"></div>
+      </div>
+      <p id="headline" role="status" aria-live="polite">Starting OpenCodex…</p>
+      <p id="detail"></p>
+      <div class="progress" aria-hidden="true"><div class="progress-bar" id="progressBar"></div></div>
+      <p id="stepCount"></p>
+      <details id="steps">
+        <summary>Details</summary>
+        <ol id="phases"></ol>
+      </details>
+      <div id="consent" class="card" hidden>
+        <p id="consentLead">A runtime is already listening. Take it over?</p>
+        <dl id="consentTarget">
+          <dt>Port</dt><dd id="consentPort"></dd>
+          <dt>Configuration home</dt><dd id="consentHome"></dd>
+          <dt>Current owner</dt><dd id="consentOwner"></dd>
+        </dl>
+        <p id="consentNote">Taking over stops that runtime, starts the runtime bundled with this app, and records this app as the owner. A CLI <code>ocx service start</code> then refuses; a plain <code>ocx start</code> from a terminal is not blocked yet.</p>
+        <p id="consentVersions" hidden></p>
+        <div class="actions">
+          <button id="takeOver" type="button">Take over</button>
+          <button id="stayGuest" class="secondary" type="button">Stay a guest</button>
+        </div>
+      </div>
+      <div id="failure" class="card" hidden>
+        <div class="actions">
+          <button id="retry" type="button">Retry</button>
+          <button id="copy" class="secondary" type="button">Copy diagnostic</button>
+          <span id="copyState"></span>
+        </div>
+        <textarea id="diagnostic" readonly spellcheck="false"></textarea>
+      </div>
+    </main>
+    <!--
+  The startup surface is inlined rather than loaded from a second file, and that is a
+  correctness requirement rather than a packaging preference.
+
+  The webview is not served the policy in tauri.conf.json. The shell appends its own hashes
+  and nonces to script-src, and a hash or nonce in that directive makes any inline allowance
+  inert, so every script has to be named. The shell nonce injector matches script[src^=http]
+  only, so a page that loads its script by relative path is never named -- and on a platform
+  where the asset origin does not satisfy self, that page renders as static markup with no
+  way to say so. Measured on Linux: the asset was served 200 as text/javascript, and not one
+  line of it ran. An inline script carrying the token does run there.
+-->
+    <script nonce="__TAURI_SCRIPT_NONCE__">
+// The bootstrap page is the startup surface. It does not probe anything itself: the shell owns the
+// sequence, its deadline and its diagnostic, and this page renders what it is told. The phase list
+// is asked for rather than written here, so a state added in the shell appears without a second
+// edit — and one removed cannot leave a row behind.
+//
+// What each row shows comes from the shell too, including the states already finished. Rebuilding
+// that history from events would be wrong: the first states finish in milliseconds, so a page whose
+// listener attached a moment late would show a run in progress with nothing behind it.
+//
+// Nothing here uses alert, confirm or prompt. The embedded webview implements none of the
+// WKUIDelegate panel methods on macOS, so a platform dialog is silently declined and the user sees
+// nothing at all. Every message this page has goes into the page — including its own failures,
+// because a surface that cannot report is the problem this file exists to fix.
+
+const bridge = window.__TAURI__;
+const invoke = bridge && bridge.core && bridge.core.invoke;
+const listen = bridge && bridge.event && bridge.event.listen;
+
+// The shell owns the sequence and its deadline. The page has no deadline of its own: an invoke
+// whose command never answers returns a promise that neither settles nor rejects, and the page
+// then keeps its initial markup forever - the headline still says the run is starting, the
+// checklist is empty, and the only thing on screen is a Retry button with an empty diagnostic.
+// That is indistinguishable from a hung product. Bounding the handshake turns the silence into a
+// failure the page can report and the user can copy.
+const HANDSHAKE_DEADLINE_MS = 5000;
+
+function withDeadline(work, what) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error('the shell did not answer ' + what + ' within ' + HANDSHAKE_DEADLINE_MS + ' ms'));
+    }, HANDSHAKE_DEADLINE_MS);
+    Promise.resolve(work).then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
+const headline = document.querySelector("#headline");
+const detail = document.querySelector("#detail");
+const phaseList = document.querySelector("#phases");
+const failure = document.querySelector("#failure");
+const retry = document.querySelector("#retry");
+const copy = document.querySelector("#copy");
+const copyState = document.querySelector("#copyState");
+const diagnostic = document.querySelector("#diagnostic");
+const consent = document.querySelector("#consent");
+const consentPort = document.querySelector("#consentPort");
+const consentHome = document.querySelector("#consentHome");
+const consentOwner = document.querySelector("#consentOwner");
+const consentVersions = document.querySelector("#consentVersions");
+const takeOver = document.querySelector("#takeOver");
+const stayGuest = document.querySelector("#stayGuest");
+const surface = document.querySelector("main");
+const titlebar = document.querySelector("#titlebar");
+const statusMark = document.querySelector("#statusMark");
+const progressBar = document.querySelector("#progressBar");
+const stepCount = document.querySelector("#stepCount");
+const steps = document.querySelector("#steps");
+
+const MARKS = { done: "✓", failed: "✕", active: "", pending: "" };
+
+let phases = [];
+
+// One surface state drives the spinner, the progress bar and the status mark together, so the
+// spinner can never keep turning over a failure or a question the user has to answer.
+function setSurface(state) {
+  surface.dataset.state = state;
+  surface.setAttribute("aria-busy", state === "running" ? "true" : "false");
+  statusMark.textContent = state === "failed" ? "✕" : state === "consent" ? "?" : "";
+  if (state === "failed") steps.open = true;
+}
+
+function render(progress) {
+  const completed = new Set((progress && progress.completed) || []);
+  const failedPhase = (progress && progress.failedPhase) || null;
+  const current = progress && progress.phase;
+  phaseList.replaceChildren();
+  for (const phase of phases) {
+    let state = "pending";
+    if (phase.id === failedPhase) {
+      state = "failed";
+    } else if (phase.id === current) {
+      state = "active";
+    } else if (completed.has(phase.id)) {
+      state = "done";
+    }
+    const row = document.createElement("li");
+    row.dataset.state = state;
+    const mark = document.createElement("span");
+    mark.className = "mark";
+    mark.textContent = MARKS[state];
+    const label = document.createElement("span");
+    label.textContent = phase.label;
+    row.append(mark, label);
+    phaseList.append(row);
+  }
+  const total = phases.length;
+  const finished = phases.filter((phase) => completed.has(phase.id)).length;
+  const position = phases.findIndex((phase) => phase.id === current);
+  const step = position >= 0 ? position + 1 : finished;
+  progressBar.style.width = total ? Math.round((Math.max(finished, step - 0.5) / total) * 100) + "%" : "0";
+  stepCount.textContent = total && step > 0 && !failedPhase ? step + " / " + total : "";
+}
+
+function apply(progress) {
+  if (!progress) return;
+  headline.textContent = progress.label;
+  detail.textContent = progress.detail || "";
+  consent.hidden = !progress.consent;
+  if (progress.consent) {
+    consentPort.textContent = progress.consent.port;
+    consentHome.textContent = progress.consent.home;
+    consentOwner.textContent = progress.consent.owner;
+    consentVersions.hidden = !progress.consent.versionNote;
+    consentVersions.textContent = progress.consent.versionNote || "";
+    takeOver.disabled = false;
+    stayGuest.disabled = false;
+  }
+  const failed = progress.phase === "failed";
+  const ready = progress.phase === "ready";
+  setSurface(failed ? "failed" : progress.consent ? "consent" : ready ? "idle" : "running");
+  failure.hidden = !failed;
+  retry.disabled = !progress.canRetry;
+  if (failed) {
+    diagnostic.value = progress.diagnostic || "";
+    copyState.textContent = "";
+  }
+  render(progress);
+}
+
+function reportPageFailure(message, error) {
+  const cause = error && error.message ? error.message : String(error);
+  setSurface("failed");
+  headline.textContent = "OpenCodex could not read its own startup state.";
+  detail.textContent = message;
+  failure.hidden = false;
+  retry.disabled = false;
+  diagnostic.value = [message, cause].join("\n");
+}
+
+async function copyDiagnostic() {
+  const text = diagnostic.value;
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    copyState.textContent = "Copied to the clipboard.";
+    return;
+  } catch {
+    // A webview without clipboard access is the reason the text is on screen in the first place.
+  }
+  diagnostic.focus();
+  diagnostic.select();
+  let copied = false;
+  try {
+    copied = document.execCommand("copy");
+  } catch {
+    copied = false;
+  }
+  copyState.textContent = copied
+    ? "Copied to the clipboard."
+    : "The text above is selected — copy it with your keyboard.";
+}
+
+retry.addEventListener("click", async () => {
+  if (!invoke) return;
+  copyState.textContent = "";
+  retry.disabled = true;
+  try {
+    await invoke("retry_startup");
+  } catch (error) {
+    reportPageFailure("The retry could not be sent to the shell.", error);
+  }
+});
+copy.addEventListener("click", copyDiagnostic);
+
+// Both buttons make the same call; the only difference is the answer. Disabling both stops a
+// second click deciding a prompt the shell has already moved past.
+function decide(approved) {
+  takeOver.disabled = true;
+  stayGuest.disabled = true;
+  invoke("decide_takeover", { approved }).catch((error) => {
+    takeOver.disabled = false;
+    stayGuest.disabled = false;
+    reportPageFailure("The decision could not be sent to the shell.", error);
+  });
+}
+takeOver.addEventListener("click", () => decide(true));
+stayGuest.addEventListener("click", () => decide(false));
+
+async function start() {
+  if (!invoke || !listen) {
+    setSurface("idle");
+    headline.textContent = "This page is the OpenCodex desktop shell's startup surface.";
+    detail.textContent = "Open it from the OpenCodex app.";
+    return;
+  }
+  try {
+    phases = (await withDeadline(invoke("startup_phases"), "startup_phases")).filter((phase) => !phase.terminal);
+    render(null);
+    // The listener goes on before the snapshot is read, so a transition landing between the two is
+    // delivered rather than lost.
+    await withDeadline(listen("startup-phase", (event) => apply(event.payload)), "the startup-phase subscription");
+    apply(await withDeadline(invoke("startup_snapshot"), "startup_snapshot"));
+  } catch (error) {
+    reportPageFailure("The startup surface could not reach the shell.", error);
+  }
+}
+
+// The strip exists so the overlay title bar keeps the window movable on macOS. Other
+// platforms keep native decorations, so it stays hidden there.
+const macWebview = typeof navigator === "object" && /Mac OS X|Macintosh/.test(navigator.userAgent || "");
+if (invoke && macWebview) {
+  titlebar.hidden = false;
+  titlebar.addEventListener("mousedown", (event) => {
+    if (event.button === 0 && event.target === titlebar) {
+      invoke("plugin:window|start_dragging").catch(() => {});
+    }
+  });
+  titlebar.addEventListener("dblclick", (event) => {
+    if (event.target === titlebar) {
+      invoke("plugin:window|toggle_maximize").catch(() => {});
+    }
+  });
+}
+
+function syncHostHidden() {
+  const hidden = document.visibilityState === "hidden" || window.__OPENCODEX_HOST_VISIBLE__ === false;
+  document.documentElement.toggleAttribute("data-host-hidden", hidden);
+}
+document.addEventListener("visibilitychange", syncHostHidden);
+window.addEventListener("opencodex:host-visibility", (event) => {
+  if (typeof event.detail === "boolean") window.__OPENCODEX_HOST_VISIBLE__ = event.detail;
+  syncHostHidden();
+});
+syncHostHidden();
+
+start();
+</script>
+  </body>
+</html>

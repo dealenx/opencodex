@@ -1,30 +1,24 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import type { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { promptForAdminToken } from "../src/admin-token-dialog";
-import { setActiveLocale } from "../src/i18n/shared";
+import { loadLocaleCatalog } from "../src/i18n/loader";
+import { setActiveLocale } from "../src/i18n/translation-context";
 
-const globals = ["document", "window", "navigator", "localStorage", "HTMLElement"] as const;
-let previousGlobals: Record<(typeof globals)[number], unknown>;
+let dom: DomHarness;
 let testWindow: Window;
 
 beforeEach(() => {
   setActiveLocale("en");
-  previousGlobals = Object.fromEntries(globals.map((key) => [key, Reflect.get(globalThis, key)])) as typeof previousGlobals;
-  testWindow = new Window({ url: "https://dashboard.example/" });
-  Object.defineProperties(globalThis, {
-    document: { configurable: true, value: testWindow.document },
-    window: { configurable: true, value: testWindow },
-    navigator: { configurable: true, value: testWindow.navigator },
-    localStorage: { configurable: true, value: testWindow.localStorage },
-    HTMLElement: { configurable: true, value: testWindow.HTMLElement },
-  });
+  dom = installDom({ url: "https://dashboard.example/", windowGlobals: ["HTMLElement"], reactActEnvironment: false });
+  testWindow = dom.window;
 });
 
 afterEach(() => {
-  setActiveLocale("en");
-  testWindow.close();
-  for (const key of globals) {
-    Object.defineProperty(globalThis, key, { configurable: true, value: previousGlobals[key] });
+  try {
+    setActiveLocale("en");
+  } finally {
+    dom.restore();
   }
 });
 
@@ -112,6 +106,7 @@ test("keeps the dialog open for whitespace and rejected tokens until one is acce
 test("uses the active UI locale instead of re-detecting browser storage", async () => {
   localStorage.setItem("ocx-lang", "en");
   setActiveLocale("ko");
+  await loadLocaleCatalog("ko");
 
   const pending = promptForAdminToken(async () => "accepted");
   const dialog = document.querySelector<HTMLDialogElement>("#opencodex-admin-token-dialog")!;
@@ -181,6 +176,35 @@ test("notice display rules are scoped so a hidden notice cannot paint", async ()
 });
 
 /* #3353 — a bare password box explained nothing. */
+/* #8338 — a valid token behind a TLS-terminating proxy was reported as unverifiable. */
+test("a Remember refusal explains the address and lets the user sign in without it", async () => {
+  const calls: Array<[string, boolean | undefined]> = [];
+  const pending = promptForAdminToken(async (token, remember) => {
+    calls.push([token, remember]);
+    return remember ? "remember-unsupported" : "accepted";
+  });
+  const dialog = document.querySelector<HTMLDialogElement>("#opencodex-admin-token-dialog")!;
+  const form = dialog.querySelector<HTMLFormElement>("form")!;
+  const password = form.elements.namedItem("password") as HTMLInputElement;
+  const remember = form.querySelector<HTMLInputElement>('input[name="remember-device"]')!;
+  remember.checked = true;
+  password.value = "valid-token";
+  form.dispatchEvent(new testWindow.Event("submit", { bubbles: true, cancelable: true }));
+  await Promise.resolve();
+  await Promise.resolve();
+  const alert = dialog.querySelector<HTMLElement>('[role="alert"]')!;
+  expect(alert.textContent).toContain("cannot remember this device");
+  expect(alert.textContent).not.toContain("could not be verified");
+  expect(remember.checked).toBe(false);
+  expect(remember.disabled).toBe(true);
+  expect(dialog.isConnected).toBe(true);
+  // The refusal is about the address, so the typed token stays for a one-submit retry.
+  expect(password.value).toBe("valid-token");
+  form.dispatchEvent(new testWindow.Event("submit", { bubbles: true, cancelable: true }));
+  expect(await pending).toBe("valid-token");
+  expect(calls).toEqual([["valid-token", true], ["valid-token", false]]);
+});
+
 test("the dialog explains the credential and links the setup guide", async () => {
   const pending = promptForAdminToken(async () => "accepted");
   const dialog = document.querySelector<HTMLDialogElement>("#opencodex-admin-token-dialog")!;

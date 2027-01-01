@@ -27,7 +27,7 @@ Codex, doğrudan geçiş olmayan bir yönlendirilmiş model için barındırıla
    barındırılan araç seçenekleri sidecar çağrısı için tutulur.
 2. Yönlendirilen modeli küçük bir **ajan döngüsünde** çalıştırır. Model
    `web_search`'i çağırdığında opencodex seçilen sidecar arka ucunu kullanır:
-   OpenAI varsayılan olarak `gpt-5.6-luna` ile barındırılan `web_search`'i
+   OpenAI varsayılan olarak `gpt-6-luna` ile barındırılan `web_search`'i
    çalıştırır; Anthropic varsayılan olarak `claude-sonnet-5` ile
    `web_search_20250305`'i çalıştırır. xAI varsayılan olarak `grok-4.6` ile hosted
    `web_search` çalıştırır ve `xSearch.enabled` true olduğunda aynı isteğe `x_search` ekler.
@@ -63,9 +63,10 @@ olsun veya olmasın, atomik `web_search` kararı için yalnızca arama kararı
 olayları (araç çağrıları ve ilk araç çağrısı sınırından sonraki her şey)
 arabelleğe alınmış olarak kalır.
 
-Enjekte edilen sonuç, güvenilmeyen bir veri sınırına sarılır, uzunlukla
-sınırlandırılır ve kaynak URL'ye göre tekilleştirilir. Yapılandırılmış çıktı
-turlarında (`json_schema` / `json_object`), düzyazı yerine kompakt JSON olarak
+opencodex arama sonuçlarını güvenilmeyen veri olarak işaretler ve uzunluklarını sınırlar.
+Birlikte işlenen sorguların sonuçlarında aynı URL birden fazla kez görünebilir. Bu sorgular için
+ayrıca oluşturulan kaynak listesinde her URL yalnızca bir kez yer alır. Yapılandırılmış çıktı
+turlarında (`json_schema` / `json_object`) sonuçlar kompakt JSON olarak
 teslim edilir. Salt metin yönlendirilen modeller için arama modeline ilgili
 görselleri kelimelerle açıklaması ve kaynak URL'lerini eklemesi de söylenir.
 
@@ -107,15 +108,19 @@ Yönlendirilen model sağlayıcısının `noVisionModels` listesinde yer aldığ
 bu model için `modelInputModalities` ile salt metin olarak bildirildiğinde ve bir
 istek görsel taşıdığında, opencodex kullanılabilir bir vision sidecar planı varsa
 ana çağrıdan **önce** her görseli açıklar ve onu metinle değiştirir. Kullanılabilir
-bir plan yoksa ham görsel salt metin arka ucuna iletilmek yerine kaldırılır. Model
-kataloğu sidecar kapsamında olan her model için görsel girdisini bildirir. Kombolar,
-her üye görselleri yerel olarak veya bir sidecar üzerinden kabul ettiğinde ve kombonun
+bir plan yoksa ham görsel salt metin arka ucuna iletilmek yerine kaldırılır.
+`visionSidecar.enabled: false` olduğunda model kataloğu, özel kayıtlar ve kombo üyeleri
+dahil salt metin modellere sidecar destekli görsel girdisi eklemez. Yerel görsel desteği
+ve açıkça yapılandırılmış görsel modaliteleri korunur. `enabled` belirtilmezse sidecar
+destekli görsel girdisinin bildirilmesi açık kalır; katalogda görünmesi, sidecar kimlik
+bilgilerinin veya kapasitesinin kullanılabilir olduğunu doğrulamaz. Kombolar,
+her üye görselleri yerel olarak veya etkinleştirilmiş bir sidecar üzerinden kabul ettiğinde ve kombonun
 `imageInput` ayarı devre dışı olmadığında görsel girdisini bildirir; böylece Codex
 uygulaması gibi istemciler, sidecar çalışmadan önce ekleri engellemek yerine kabul eder.
 `visionSidecar.model` olmadığında veya boş
-olduğunda, OpenAI yürütme yolu, Kontrol Paneli ve yönetim API'si `gpt-5.4-mini`
+olduğunda, OpenAI yürütme yolu, Kontrol Paneli ve yönetim API'si `gpt-6-luna`
 geri dönüşünü kullanır. Başlangıç hala açıkça kalıcı hale getirilmiş eski bir
-`gpt-5.4-mini` değerini `gpt-5.6-luna`'ya geçirir; bu geçiş, bulunmayan bir
+`gpt-5.4-mini` değerini `gpt-6-luna`'ya geçirir; bu geçiş, bulunmayan bir
 model alanına değil, saklanan bir değere uygulanır.
 
 - Görseller, Codex'in `view_image`'ı da dahil olmak üzere kullanıcı, geliştirici
@@ -153,7 +158,7 @@ model alanına değil, saklanan bir değere uygulanır.
 
 Yönetim API'si ve Kontrol Paneli seçicisi artık gerçekten görsel girdisi kabul
 edebilen modelleri listeler. Eşleşen arka uç kullanılabilir olduğunda
-`gpt-5.6-luna` (OpenAI) ve `claude-haiku-4-5` (Anthropic) her zaman temel
+`gpt-6-luna` (OpenAI) ve `claude-haiku-4-5` (Anthropic) her zaman temel
 seçenekler olarak sunulur. `PUT /api/sidecar-settings`, salt metin olduğu
 bilinen bir modeli reddeder, ancak özel veya katalog öncesi adların çalışmaya
 devam etmesi için bilinmeyen bir kimliği yine de kabul eder.
@@ -163,7 +168,7 @@ devam etmesi için bilinmeyen bir kimliği yine de kabul eder.
   "visionSidecar": {
     "enabled": true,
     "backend": "openai",
-    "model": "gpt-5.6-luna",
+    "model": "gpt-6-luna",
     "reasoning": "medium",
     "maxDescriptionsPerTurn": 8,
     "timeoutMs": 45000
@@ -178,7 +183,7 @@ Bir model, sağlayıcı başına salt metin olarak işaretlenir:
   "providers": {
     "ollama-cloud": {
       "baseUrl": "https://ollama.com/v1",
-      "noVisionModels": ["glm-5.2", "gpt-oss", "qwen3-coder", "deepseek-v4-pro"]
+      "noVisionModels": ["glm-5.2", "gpt-oss", "qwen3-coder", "deepseek-v4-flash"]
     }
   }
 }
@@ -196,10 +201,21 @@ akıl yürütmeyi, zaman aşımını ve sınırı korur.
 atlanan anahtarları değiştirmeden bırakır. `timeoutMs` çalışma zamanı tamsayı
 sınırlarını kullanır (1–2147483647 ms).
 
+Vizyon'un geçerli açma/kapatma durumunu `PUT /api/sidecar-settings` üzerinden değiştirmek, kayıttan sonra yönetilen kataloğu ve önbelleği yeniler; `catalogRefreshPending=true`, yenilemenin tamamlanmadığını bildirir ve istemci onayı anlamına gelmez.
+
+Web arama sidecar kartı aynı denetim yapısını taşır: model seçicisinin ilk satırı **Kapalı (Off)**'dır.
+Kapatmak OpenCodex'in `web_search` yakalamasını durdurur ve Codex entegrasyonu
+`~/.codex/config.toml` dosyasına `web_search = "disabled"` yazar; çünkü Codex kendi
+modu aksini söyleyene kadar yerleşik barındırılan `web_search` aracını bildirmeye devam eder ve
+tek arama yolu bir MCP arama sunucusu olacaksa bu gerekir. Yeniden açmak bu satırı kaldırır ve Codex
+günlüğüne kaydedilmiş operatörün kendi kök `web_search` satırını geri getirir. Yazma işlemi
+yönetilen bir `~/.codex/config.toml` (`ocx sync`) gerektirir; gerçekleşmezse kontrol
+paneli kartı uyarır ve `ocx agent sidecar web --enabled off` sonucu bildirir.
+
 Dosyayı doğrudan düzenlemeyi tercih ediyorsanız `config.json` içinde yine de
 `enabled: false` ayarlayabilirsiniz. Anthropic-OAuth araması ve görsel
 açıklaması mevcut Claude Code OAuth parmak izi emsalini yeniden kullanır, ancak
 hedeflenen hesap ve iş yükü ile kapsamlı bir şekilde test edilmelidir.
 
-Her alan için [Yapılandırma referansı](/tr/reference/configuration/#sidecars)
+Her alan için [Yapılandırma referansı](/tr/reference/configuration/server/#sidecarlar)
 bölümüne bakın.

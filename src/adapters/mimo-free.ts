@@ -6,15 +6,17 @@ import { recordOwnedConfigPath } from "../lib/config-ownership";
 import type { OcxProviderConfig, OcxParsedRequest } from "../types";
 import { createOpenAIChatAdapter } from "./openai-chat";
 import type { ProviderAdapter, AdapterRequest, IncomingMeta } from "./base";
+import { createAdapterPhysicalSend } from "./physical-send";
+import { SendBudgetExhaustedError } from "../lib/upstream-retry";
 
 const BOOTSTRAP_URL = "https://api.xiaomimimo.com/api/free-ai/bootstrap";
-export const MIMO_CHAT_URL = "https://api.xiaomimimo.com/api/free-ai/openai/chat";
+const MIMO_CHAT_URL = "https://api.xiaomimimo.com/api/free-ai/openai/chat";
 
 /**
  * Anti-abuse gate: the free chat endpoint returns 403 "Illegal access" unless
  * a system message contains this exact string as a substring.
  */
-export const MIMO_SYSTEM_MARKER =
+const MIMO_SYSTEM_MARKER =
   "You are MiMoCode, an interactive CLI tool that helps users with software engineering tasks.";
 
 // Chrome-like User-Agent required by the upstream anti-abuse gate.
@@ -52,14 +54,9 @@ function isCanonicalMimoFreeEndpoint(baseUrl: string): boolean {
   }
 }
 
-/**
- * Anonymous per-install client id for the bootstrap `client` field. A random UUID
- * persisted under the config dir (OPENCODEX_HOME-aware) — deliberately NOT derived
- * from machine attributes (hostname/username/CPU), which would be a stable
- * pseudonymous device fingerprint. Delete the file to rotate the id.
- */
+/** Anonymous per-install client id for the bootstrap `client` field. */
 let cachedClientId: string | null = null;
-export function getMimoClientId(): string {
+function getMimoClientId(): string {
   if (cachedClientId) return cachedClientId;
   const dir = getConfigDir();
   const file = join(dir, "mimo-client-id");
@@ -82,11 +79,6 @@ export function getMimoClientId(): string {
   return fresh;
 }
 
-/** Test hook: clear the in-process client-id cache (file state is the test's concern). */
-export function resetMimoClientIdCache(): void {
-  cachedClientId = null;
-}
-
 function parseJwtExp(jwt: string): number {
   try {
     const parts = jwt.split(".");
@@ -103,11 +95,10 @@ export function resetMimoJwtCache(): void {
   inFlightJwt = null;
 }
 
-async function fetchJwt(signal?: AbortSignal): Promise<string> {
-  // Bounded bootstrap: request-abort propagates, and a stalled bootstrap can never
-  // hang past BOOTSTRAP_TIMEOUT_MS.
+async function fetchJwt(): Promise<string> {
+  // Bounded bootstrap: a stalled bootstrap can never hang past BOOTSTRAP_TIMEOUT_MS. It carries
+  // no caller signal because concurrent requests share it; each caller aborts its own wait.
   const timeout = AbortSignal.timeout(BOOTSTRAP_TIMEOUT_MS);
-  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
   const response = await fetch(BOOTSTRAP_URL, {
     method: "POST",
     redirect: "manual",
@@ -116,7 +107,7 @@ async function fetchJwt(signal?: AbortSignal): Promise<string> {
       "User-Agent": randomUserAgent(),
     },
     body: JSON.stringify({ client: getMimoClientId() }),
-    signal: combined,
+    signal: timeout,
   });
   if (!response.ok) {
     try { await response.body?.cancel(); } catch { /* already consumed */ }
@@ -157,32 +148,49 @@ async function fetchJwt(signal?: AbortSignal): Promise<string> {
   return data.jwt;
 }
 
-export async function getMimoJwt(signal?: AbortSignal): Promise<string> {
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
+/** Wait for the shared bootstrap, or stop waiting when this caller aborts; the bootstrap keeps running. */
+function awaitForCaller(shared: Promise<string>, signal?: AbortSignal): Promise<string> {
+  if (!signal) return shared;
+  if (signal.aborted) return Promise.reject(abortReason(signal));
+  return new Promise<string>((resolve, reject) => {
+    const onAbort = () => reject(abortReason(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    shared.then(
+      jwt => { signal.removeEventListener("abort", onAbort); resolve(jwt); },
+      error => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
+
+async function getMimoJwt(signal?: AbortSignal): Promise<string> {
   if (cachedJwt && Date.now() < jwtExpiresAt - JWT_EXPIRY_BUFFER_MS) {
     return cachedJwt;
   }
+  if (signal?.aborted) throw abortReason(signal);
   // Single-flight: concurrent callers await the same bootstrap instead of issuing
-  // parallel bootstraps.
+  // parallel bootstraps. One caller aborting must not fail the others, so the shared
+  // bootstrap is bound only to its timeout and each caller races it against its own signal.
   if (!inFlightJwt) {
-    inFlightJwt = (async () => {
-      try {
-        const jwt = await fetchJwt(signal);
-        cachedJwt = jwt;
-        jwtExpiresAt = parseJwtExp(jwt);
-        return jwt;
-      } finally {
-        inFlightJwt = null;
-      }
-    })();
+    const shared = fetchJwt().then(jwt => {
+      cachedJwt = jwt;
+      jwtExpiresAt = parseJwtExp(jwt);
+      return jwt;
+    });
+    inFlightJwt = shared;
+    // Registered before any waiter, so the slot is cleared first; it also handles a failure that
+    // arrives after every waiter has left. A reset during the flight owns the slot and is kept.
+    const release = () => { if (inFlightJwt === shared) inFlightJwt = null; };
+    shared.then(release, release);
   }
-  return inFlightJwt;
+  return awaitForCaller(inFlightJwt, signal);
 }
 
-/**
- * Idempotently prepend the MiMo anti-abuse system marker if it is not already present.
- * The marker must appear in a system message; we prepend one if the request has none with it.
- */
-export function injectMimoSystemMarker(body: unknown): unknown {
+/** Idempotently prepend the MiMo anti-abuse system marker if it is not already present. */
+function injectMimoSystemMarker(body: unknown): unknown {
   if (!body || typeof body !== "object") return body;
   const parsed = body as Record<string, unknown>;
   const messages = parsed["messages"];
@@ -199,13 +207,7 @@ export function injectMimoSystemMarker(body: unknown): unknown {
   return { ...parsed, messages: [{ role: "system", content: MIMO_SYSTEM_MARKER }, ...messages] };
 }
 
-/**
- * Creates the MiMo Free adapter. Wraps openai-chat's request builder to inject:
- *   1. JWT from the bootstrap endpoint (cached, auto-refreshed).
- *   2. Anti-abuse system marker in the request body.
- *   3. Required headers (User-Agent, X-Mimo-Source, x-session-affinity).
- * On 401/403, flushes the JWT cache and retries once via fetchResponse.
- */
+/** Creates the MiMo Free adapter. */
 export function createMimoFreeAdapter(provider: OcxProviderConfig): ProviderAdapter {
   if (!isCanonicalMimoFreeEndpoint(provider.baseUrl)) {
     throw new Error(
@@ -221,11 +223,11 @@ export function createMimoFreeAdapter(provider: OcxProviderConfig): ProviderAdap
     name: "mimo-free",
 
     async buildRequest(parsed: OcxParsedRequest, incoming: IncomingMeta): Promise<AdapterRequest> {
-      const jwt = await getMimoJwt();
+      const jwt = await getMimoJwt(incoming?.abortSignal);
 
       // Let the base adapter build the wire body (handles reasoning, tools, etc.)
       // but override the URL and headers after.
-      const baseReq = base.buildRequest(parsed, incoming) as AdapterRequest;
+      const baseReq = await base.buildRequest(parsed, incoming);
       const baseBody = JSON.parse(baseReq.body as string) as unknown;
       const markedBody = injectMimoSystemMarker(baseBody);
 
@@ -248,33 +250,44 @@ export function createMimoFreeAdapter(provider: OcxProviderConfig): ProviderAdap
     },
 
     async fetchResponse(request: AdapterRequest, ctx): Promise<Response> {
-      const response = await fetch(request.url, {
+      const send = createAdapterPhysicalSend(ctx);
+      const response = await send({ url: request.url, dispatch: executor => executor(request.url, {
         method: request.method,
         redirect: "manual",
         headers: request.headers as Record<string, string>,
         body: request.body,
         signal: ctx?.abortSignal,
-      });
+      }) });
 
       // Retry predicate: 401 (expired/invalid JWT) retries ONCE with a fresh token.
       // 403 is NOT retried — Xiaomi uses it for anti-abuse "Illegal access" and there is
       // no documented token-expiry signature that would mark a 403 as retryable.
       if (response.status === 401) {
-        // Drain the first response body before issuing the retry.
-        try { await response.body?.cancel(); } catch { /* already consumed */ }
-        resetMimoJwtCache();
-        const freshJwt = await getMimoJwt(ctx?.abortSignal);
-        const retryHeaders = {
-          ...(request.headers as Record<string, string>),
-          "Authorization": `Bearer ${freshJwt}`,
-        };
-        return fetch(request.url, {
-          method: request.method,
-          redirect: "manual",
-          headers: retryHeaders,
-          body: request.body,
-          signal: ctx?.abortSignal,
-        });
+        let retryHeaders = request.headers;
+        try {
+          return await send({ url: request.url, sendClass: "auth-recovery", recovery: "oauth-401",
+            beforeDispatch: async () => {
+              // Drain the first response body and refresh the JWT only after admission: a refused replay
+              // still returns THIS response to the caller, body intact.
+              try { void response.body?.cancel().catch(() => {}); } catch { /* already consumed */ }
+              resetMimoJwtCache();
+              const freshJwt = await getMimoJwt(ctx?.abortSignal);
+              retryHeaders = {
+                ...(request.headers as Record<string, string>),
+                "Authorization": `Bearer ${freshJwt}`,
+              };
+            },
+            dispatch: executor => executor(request.url, {
+              method: request.method,
+              redirect: "manual",
+              headers: retryHeaders,
+              body: request.body,
+              signal: ctx?.abortSignal,
+            }) });
+        } catch (error) {
+          if (error instanceof SendBudgetExhaustedError) return response;
+          throw error;
+        }
       }
 
       return response;

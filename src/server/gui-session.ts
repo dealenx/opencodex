@@ -1,6 +1,9 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { OcxConfig } from "../types";
-import { canonicalGuiBrowserOrigin } from "../lib/gui-pair-capability";
+import { canonicalGuiBrowserOrigin, isWildcardStandalone, standaloneGuiPairingOriginFor } from "../lib/gui-pair-capability";
+import { authorizationCredential } from "../lib/authorization-scheme";
+import { desktopGuiBinding, desktopGuiOrigin } from "../lib/desktop-gui-origin";
+import { currentRequestIsLocal } from "../lib/request-peer-scope";
 import {
   isAllowedManagementOrigin,
   isApiAuthRequired,
@@ -11,15 +14,20 @@ import {
 
 export type GuiSessionIssuance =
   | "loopback"
+  | "remembered-admin"
   | "tailscale-identity"
   | "pairing";
 
 export interface GuiSessionRecord {
+  persistentDigest?: string;
+  persistentExpiresAt?: number;
   serverOrigin: string;
   browserOrigin: string;
   csrfToken: string;
   expiresAt: number;
   issuance: GuiSessionIssuance;
+  /** Process-local marker; never accepted from a browser. */
+  localPairing?: true;
 }
 
 export interface GuiSessionBootstrap extends GuiSessionRecord {
@@ -31,16 +39,20 @@ export interface GuiPairingGrantRecord {
   browserOrigin: string;
   expiresAt: number;
   failedAttempts?: number;
+  localPairing?: true;
+  /** Only the signed Desktop route may create this process-local purpose. */
+  desktopPurpose?: true;
+  desktopBinding?: string;
 }
 
-export interface PairingAttemptContext {
+interface PairingAttemptContext {
   ingress: "public" | "hub-management";
   peerAddress: string | null;
   tailscaleUser: string | null;
   browserOrigin: string;
 }
 
-export type PairingAttemptResult =
+type PairingAttemptResult =
   | { allowed: true }
   | { allowed: false; retryAfterSeconds: number; reason: "grant" | "source" | "capacity" };
 type PairingAttemptRefusal = Extract<PairingAttemptResult, { allowed: false }>;
@@ -55,17 +67,17 @@ export interface GuiSessionRequestContext {
   now?: number;
 }
 
-export type GuiSessionAdmission =
+type GuiSessionAdmission =
   | { ok: true; principal: "gui-session"; session: GuiSessionRecord }
-  | { ok: false; reason: "missing" | "expired" | "server-origin" | "browser-origin" | "csrf" };
+  | { ok: false; reason: "missing" | "expired" | "server-origin" | "peer" | "browser-origin" | "csrf" };
 
 export const LOOPBACK_GUI_SESSION_TTL_MS = 5 * 60_000;
 export const REMOTE_GUI_SESSION_TTL_MS = 12 * 60 * 60_000;
 export const GUI_PAIRING_GRANT_TTL_MS = 5 * 60_000;
-export const GUI_SESSION_LIMIT = 128;
-export const GUI_PAIRING_GRANT_LIMIT = 128;
-export const GUI_PAIRING_GRANT_RATE_LIMIT = 8;
-export const GUI_PAIRING_GRANT_RATE_WINDOW_MS = 60_000;
+const GUI_SESSION_LIMIT = 128;
+const GUI_PAIRING_GRANT_LIMIT = 128;
+const GUI_PAIRING_GRANT_RATE_LIMIT = 8;
+const GUI_PAIRING_GRANT_RATE_WINDOW_MS = 60_000;
 
 const pairingGrantCreations = new WeakMap<GuiSessionState, number[]>();
 const pairingSourceAttempts = new WeakMap<GuiSessionState, Map<string, { failures: number; windowStartedAt: number }>>();
@@ -125,12 +137,13 @@ function evictOldestSession(state: GuiSessionState): void {
   }
 }
 
-function mintSession(
+export function mintSession(
   serverOrigin: string,
   browserOrigin: string,
   issuance: GuiSessionIssuance,
   state: GuiSessionState,
   now: number,
+  localPairing = false,
 ): GuiSessionBootstrap {
   pruneExpired(state, now);
   evictOldestSession(state);
@@ -142,8 +155,9 @@ function mintSession(
     serverOrigin,
     browserOrigin,
     csrfToken: randomBytes(32).toString("base64url"),
-    expiresAt: now + (issuance === "loopback" ? LOOPBACK_GUI_SESSION_TTL_MS : REMOTE_GUI_SESSION_TTL_MS),
+    expiresAt: now + (issuance === "loopback" || localPairing ? LOOPBACK_GUI_SESSION_TTL_MS : REMOTE_GUI_SESSION_TTL_MS),
     issuance,
+    ...(localPairing ? { localPairing: true as const } : {}),
   };
   state.sessions.set(token, session);
   return {
@@ -239,10 +253,8 @@ function findPairingGrant(
   state: GuiSessionState,
 ): [string, GuiPairingGrantRecord] | null {
   const digest = pairingGrantDigest(grant);
-  for (const [candidate, record] of state.pairingGrants) {
-    if (equalSecret(candidate, digest)) return [candidate, record];
-  }
-  return null;
+  const record = state.pairingGrants.get(digest);
+  return record ? [digest, record] : null;
 }
 
 function consumeGrantRateSlot(state: GuiSessionState, now: number): void {
@@ -253,20 +265,46 @@ function consumeGrantRateSlot(state: GuiSessionState, now: number): void {
   pairingGrantCreations.set(state, recent);
 }
 
+/** Requests already seen with a local peer. A request keeps one TCP peer for its whole life. */
+const localPeerRequests = new WeakSet<Request>();
+
+/**
+ * Whether the current request may use standalone pairing on this bind. A literal loopback listener
+ * is unreachable from elsewhere. A wildcard listener is not, so there the listener must have
+ * recorded a kernel-observed loopback peer with no sign of a reverse proxy; Host, Origin and
+ * X-Forwarded-For cannot supply that, and a call outside a recorded request is refused.
+ *
+ * Pass `req` when it can outlive its handler: a stream that rechecks its session from a timer runs
+ * outside the recorded scope, and the answer established at admission still holds for that request.
+ */
+export function standalonePairingPeerAllowed(config: OcxConfig, req?: Request): boolean {
+  if (!isWildcardStandalone(config) || (req && localPeerRequests.has(req))) return true;
+  if (!currentRequestIsLocal()) return false;
+  if (req) localPeerRequests.add(req);
+  return true;
+}
+
 export function createGuiPairingGrant(
   browserOrigin: string,
   config: OcxConfig,
   state: GuiSessionState,
   now = Date.now(),
+  desktopPurpose = false,
 ): { grant: string; browserOrigin: string; serverOrigin: string; expiresAt: number } {
   const canonicalBrowserOrigin = canonicalGuiBrowserOrigin(browserOrigin);
-  const serverOrigin = canonicalHttpOrigin(config.hub?.managementPublicOrigin);
+  const localOrigin = desktopPurpose ? desktopGuiOrigin(config, browserOrigin)
+    : standaloneGuiPairingOriginFor(config, canonicalBrowserOrigin);
+  const localPairing = localOrigin !== null && canonicalBrowserOrigin === localOrigin;
+  const serverOrigin = config.runtimeRole === "hub"
+    ? canonicalHttpOrigin(config.hub?.managementPublicOrigin) : localOrigin;
   if (
-    config.runtimeRole !== "hub"
-    || !canonicalBrowserOrigin
+    !canonicalBrowserOrigin
     || canonicalBrowserOrigin !== browserOrigin
     || !serverOrigin
-    || !isRemoteGuiBrowserOriginAllowed(canonicalBrowserOrigin, config)
+    || !standalonePairingPeerAllowed(config)
+    || (desktopPurpose && !localPairing)
+    || (config.runtimeRole === "hub"
+      ? !isRemoteGuiBrowserOriginAllowed(canonicalBrowserOrigin, config) : !localPairing)
   ) throw new TypeError("remote GUI origin is not allowed");
   pruneExpired(state, now);
   consumeGrantRateSlot(state, now);
@@ -278,7 +316,9 @@ export function createGuiPairingGrant(
     digest = pairingGrantDigest(grant);
   } while (state.pairingGrants.has(digest));
   const expiresAt = now + GUI_PAIRING_GRANT_TTL_MS;
-  state.pairingGrants.set(digest, { browserOrigin: canonicalBrowserOrigin, serverOrigin, expiresAt });
+  state.pairingGrants.set(digest, { browserOrigin: canonicalBrowserOrigin, serverOrigin, expiresAt,
+    ...(desktopPurpose ? { desktopPurpose: true as const, desktopBinding: desktopGuiBinding(config) } : {}),
+    ...(localPairing ? { localPairing: true as const } : {}) });
   return { grant, browserOrigin: canonicalBrowserOrigin, serverOrigin, expiresAt };
 }
 
@@ -318,7 +358,8 @@ export function consumeGuiPairingGrant(
   now = Date.now(),
   attemptContext?: PairingAttemptContext,
 ): GuiSessionBootstrap | PairingAttemptRefusal | null {
-  if (req.method !== "POST" || hasAlternateCredential(req) || config.runtimeRole !== "hub") return null;
+  const localOrigin = standaloneGuiPairingOriginFor(config, canonicalGuiBrowserOrigin(req.headers.get("Origin")));
+  if (req.method !== "POST" || hasAlternateCredential(req) || (config.runtimeRole !== "hub" && !localOrigin)) return null;
   // Scheme check FIRST, before the grant is parsed or looked up.
   //
   // A grant is single-use, so consuming one and then refusing to mint would burn the
@@ -335,29 +376,33 @@ export function consumeGuiPairingGrant(
   const grant = strictPairingGrantBody(body);
   const browserOrigin = canonicalGuiBrowserOrigin(req.headers.get("Origin"));
   if (!grant || !browserOrigin) return null;
+  // Unlike the hub path, standalone redemption never accepts a proxy-origin claim:
+  // both origins must be the same admitted loopback origin and the kernel peer must be local.
+  if (localOrigin && (destination !== localOrigin || browserOrigin !== localOrigin
+    || attemptContext?.ingress !== "public"
+    || !standalonePairingPeerAllowed(config)
+    || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(attemptContext.peerAddress ?? ""))) return null;
   const context = attemptContext ?? {
     ingress: "public",
     peerAddress: null,
     tailscaleUser: null,
     browserOrigin,
   };
-  const sourceRecord = attemptContext
-    ? pairingSourceAttempts.get(state)?.get(pairingSourceKey(context))
-    : undefined;
-  if (sourceRecord && sourceRecord.windowStartedAt + PAIRING_SOURCE_WINDOW_MS > now
-    && sourceRecord.failures >= PAIRING_SOURCE_FAILURE_LIMIT) {
-    return {
-      allowed: false,
-      retryAfterSeconds: Math.max(1, Math.ceil((sourceRecord.windowStartedAt + PAIRING_SOURCE_WINDOW_MS - now) / 1000)),
-      reason: "source",
-    };
-  }
+  // Source throttling is only a cost bound for invalid guesses. Look up the grant
+  // first so callers sharing a proxy address cannot lock out a valid redemption.
   const found = findPairingGrant(grant, state);
   if (!found) {
+    // Cross-origin browser requests must not create limiter state as a side effect.
+    if (localOrigin ? browserOrigin !== localOrigin : !isRemoteGuiBrowserOriginAllowed(browserOrigin, config)) return null;
     const source = recordSourceFailure(state, context, now);
     return attemptContext && !source.allowed ? source : null;
   }
   const [digest, record] = found;
+  // A Desktop grant adds only its own scope to an existing session, never ordinary pairing.
+  if (record.desktopPurpose) return null;
+  // A live role/config change must not turn a hub grant into local operator consent, or vice versa.
+  if (record.localPairing ? !localOrigin || record.serverOrigin !== localOrigin
+    : config.runtimeRole !== "hub") return null;
   if (record.expiresAt <= now) {
     state.pairingGrants.delete(digest);
     return null;
@@ -378,7 +423,7 @@ export function consumeGuiPairingGrant(
   // the session is actually minted from.
   if (!isPairingTransportPermitted(record.serverOrigin)) return null;
   state.pairingGrants.delete(digest);
-  return mintSession(record.serverOrigin, record.browserOrigin, "pairing", state, now);
+  return mintSession(record.serverOrigin, record.browserOrigin, "pairing", state, now, record.localPairing === true);
 }
 
 /**
@@ -387,7 +432,7 @@ export function consumeGuiPairingGrant(
  * Loopback plaintext is admissible because the bytes never leave the machine. Non-loopback
  * plaintext is not, and no configuration re-opens it.
  */
-function isPairingTransportPermitted(origin: string): boolean {
+export function isPairingTransportPermitted(origin: string): boolean {
   let url: URL;
   try {
     url = new URL(origin);
@@ -400,7 +445,7 @@ function isPairingTransportPermitted(origin: string): boolean {
 
 function requestCredential(req: Request): string | null {
   return req.headers.get("x-opencodex-api-key")?.trim()
-    || req.headers.get("authorization")?.replace(/^Bearer\s+/i, "").trim()
+    || authorizationCredential(req.headers)
     || null;
 }
 
@@ -429,6 +474,12 @@ export function authorizeGuiSessionRequest(
     state.sessions.delete(token);
     return { ok: false, reason: "expired" };
   }
+  if (session.localPairing && standaloneGuiPairingOriginFor(config, session.serverOrigin) === null) {
+    state.sessions.delete(token);
+    return { ok: false, reason: "server-origin" };
+  }
+  // A copied token must not work from another machine, but the attempt must not sign the operator out.
+  if (session.localPairing && !standalonePairingPeerAllowed(config, req)) return { ok: false, reason: "peer" };
   if (managementRequestOrigin(req, config) !== session.serverOrigin) {
     return { ok: false, reason: "server-origin" };
   }
@@ -444,6 +495,6 @@ export function authorizeGuiSessionRequest(
     const csrf = req.headers.get("x-opencodex-csrf-token")?.trim();
     if (!csrf || !equalSecret(csrf, session.csrfToken)) return { ok: false, reason: "csrf" };
   }
-  if (session.issuance !== "loopback") session.expiresAt = now + REMOTE_GUI_SESSION_TTL_MS;
+  if (session.issuance !== "loopback" && !session.localPairing) session.expiresAt = Math.min(now + REMOTE_GUI_SESSION_TTL_MS, session.persistentExpiresAt ?? Infinity);
   return { ok: true, principal: "gui-session", session };
 }

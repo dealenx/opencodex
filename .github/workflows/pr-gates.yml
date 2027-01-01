@@ -1,0 +1,79 @@
+name: PR gates
+
+# The write-capable jobs run as local reusable workflows.
+#   enforce   -> enforce-pr-target.yml (one job: type label, hygiene, and target, description and readiness)
+#   ci-labels -> pr-ci-labels.yml      (only when ci:full, ci:train, ci:windows, ci:macos or ci:no-reuse changes: CI reads them again)
+#   stop-ci   -> pr-close-cancel.yml   (only when the pull request is merged or closed: its CI runs stop)
+# The last two hold actions: write, which the gate must not have, so they stay separate jobs.
+#
+# Trust boundary. pull_request_target and status always load this workflow from
+# the repository default branch (`dev`), and a `./` reusable workflow loads from
+# the same commit as its caller, so no PR can change which gate code runs. The
+# gates still check out their scripts from a fixed ref and never run PR head
+# code. Only GITHUB_TOKEN is used; nothing is passed as a secret.
+on:
+  pull_request_target:
+    # Every action but `closed` runs the gate. `closed` only stops CI.
+    types: [opened, reopened, edited, labeled, unlabeled, ready_for_review, synchronize, closed]
+  # CodeRabbit's legacy commit status wakes the target gate; resolve-pr inside
+  # enforce-pr-target.yml accepts only the trusted CodeRabbit success status.
+  status:
+
+# No default token. Each caller job grants exactly what its gate's jobs request;
+# a callee can only lower that ceiling.
+permissions: {}
+
+# No workflow-level concurrency: each gate owns its group on its own job, so a
+# job this run skips never enters a group.
+jobs:
+  ci-labels:
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      contains(fromJSON('["labeled", "unlabeled"]'), github.event.action) &&
+      contains(fromJSON('["ci:full", "ci:train", "ci:windows", "ci:macos", "ci:no-reuse"]'), github.event.label.name)
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write
+    uses: ./.github/workflows/pr-ci-labels.yml
+
+  stop-ci:
+    if: github.event_name == 'pull_request_target' && github.event.action == 'closed'
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write
+    uses: ./.github/workflows/pr-close-cancel.yml
+
+  enforce:
+    # No caller filter: the callee decides which events reach the write-capable job.
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: ./.github/workflows/enforce-pr-target.yml
+
+  bloat-review:
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      (contains(fromJSON('["opened", "reopened", "synchronize", "ready_for_review"]'), github.event.action) ||
+       (github.event.action == 'edited' && github.event.changes.base != null))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: bloat-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const { reviewDiff } = require("./.github/scripts/pr-bloat-triggers.cjs");
+            await reviewDiff({ github, context, core });

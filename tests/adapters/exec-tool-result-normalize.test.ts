@@ -1,16 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { createResponsesPassthroughAdapter } from "../../src/adapters/openai-responses";
+import { createOpenAIChatAdapter } from "../../src/adapters/openai-chat";
+import { createResponsesPassthroughAdapter } from "../../src/adapters/openai-responses/passthrough";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import { parseRequest } from "../../src/responses/parser";
 import {
   CODE_MODE_HOST_CONTRACT_SENTENCE,
   CODE_MODE_HOST_FAILURE_GUIDANCE,
+  EMPTY_EXEC_OUTPUT_MESSAGE,
+  EMPTY_EXEC_OUTPUT_REGEX,
   annotateCodeModeHostFailure,
+  isEmptyExecToolResult,
+  normalizeEmptyExecToolResultText,
 } from "../../src/adapters/exec-tool-result-normalize";
 
-// Live host strings (Codex 0.153.2, probed 2026-09-07) and the rule each one names. The pre-call
-// sentence and these rows are one contract in one module; a model must never be told one thing
-// before the call and another after.
 describe("code-mode host failure annotation", () => {
   test.each(CODE_MODE_HOST_FAILURE_GUIDANCE.map(row => [row.marker, row.guidance] as const))(
     "annotates an exec result carrying %p regardless of case",
@@ -107,8 +109,176 @@ describe("code-mode host failure annotation", () => {
     expect(CODE_MODE_HOST_CONTRACT_SENTENCE).toContain("`*** End Patch`");
     expect(CODE_MODE_HOST_CONTRACT_SENTENCE).toContain("no `import`");
     expect(CODE_MODE_HOST_CONTRACT_SENTENCE).toContain("write_stdin");
-    // Never shows the decorated marker as a copyable literal (same rule as the nudge tests).
     expect(CODE_MODE_HOST_CONTRACT_SENTENCE).not.toContain("*** Begin Patch ***");
   });
 });
 
+describe("Qwen sFNX Code Mode session polling", () => {
+  const model = "qwen3.8-flash-sfnx-arena";
+  const adapter = createOpenAIChatAdapter({ adapter: "openai-chat", baseUrl: "https://local.example/v1" });
+  const exec = { type: "custom", name: "exec", description: "Run JavaScript" };
+  const receipt = { chunk_id: "abc", wall_time_seconds: 1, output: "", session_id: 12345 };
+  const pending = JSON.stringify(receipt);
+  const completed = JSON.stringify({ ...receipt, exit_code: 0 });
+  const marker = "<command_sessions>running 12345</command_sessions>";
+  const developer = (...parts: string[]) => ({ role: "developer", content: parts.map(text => ({ type: "input_text", text })) });
+  const call = { type: "custom_tool_call", name: "exec", call_id: "call_poll", input: "text(result)" };
+  const result = { type: "custom_tool_call_output", call_id: call.call_id, output: pending };
+  const user = { role: "user", content: "Next task" };
+
+  function translateInput(input: unknown[], overrides: Record<string, unknown> = {}) {
+    const parsed = parseRequest({ model, stream: true, tools: [exec], input, ...overrides });
+    const { messages } = JSON.parse(adapter.buildRequest(parsed).body) as {
+      messages: Array<{ role: string; content: string }>;
+    };
+    return messages;
+  }
+
+  function translate(output: string, tail: unknown[] = [], overrides: Record<string, unknown> = {}) {
+    return translateInput([call, { ...result, output }, ...tail], overrides);
+  }
+
+  test("shows how to poll the latest pending receipt inside exec", () => {
+    const output = "Script completed\nOutput:\n" + completed + "\n" + pending;
+    const messages = translate(output);
+    expect(messages.at(-1)?.role).toBe("tool");
+    expect(messages.at(-1)?.content).toStartWith(output);
+    expect(messages.at(-1)?.content).toContain('text(await tools.write_stdin({session_id: 12345, chars: ""}))');
+  });
+
+  test.each([
+    ["No output yet", marker, true],
+    [pending, "<command_sessions>none</command_sessions>", false],
+    [pending, "<command_sessions>running 456</command_sessions>", false],
+  ] as const)("reads the same Desktop status in one or more text parts (%#)", (output, status, poll) => {
+    const messages = translate(output, [developer(status)]);
+    expect(messages.at(-2)?.role).toBe("tool");
+    if (poll) expect(messages.at(-2)?.content).toContain("tools.write_stdin({session_id: 12345");
+    else expect(messages.at(-2)?.content).toBe(output);
+    expect(messages.at(-1)?.content).toBe(status);
+    const split = status.indexOf(">") + 1;
+    expect(translate(output, [developer(status.slice(0, split), status.slice(split))])).toEqual(messages);
+  });
+
+  test.each([
+    { input: [call, result, user] },
+    { input: [call, user, result] },
+    { input: [call, { ...result, output: "Script running" }, user, result] },
+    { input: [call, { ...result, output: "Script running" }, user, { ...call, call_id: "call_other" }, result] },
+  ])("never revives a call from a previous user turn (%#)", ({ input }) => {
+    const messages = translateInput(input);
+    expect(messages).toContainEqual(user);
+    expect(JSON.stringify(messages)).not.toContain("tools.write_stdin({session_id: 12345");
+  });
+
+  test("polls an exec call issued after the latest user message", () => {
+    const current = translateInput([user, call, result]);
+    expect(current.at(-1)?.content).toContain("tools.write_stdin({session_id: 12345");
+  });
+
+  test("polls a pending receipt after a yield for the same call", () => {
+    const messages = translate("Script running", [result]);
+    expect(messages.filter(message => message.role === "tool")).toHaveLength(1);
+    expect(messages.at(-1)?.content).toContain("tools.write_stdin({session_id: 12345");
+    expect(translate(pending, [{ ...result, output: completed }]).at(-1)?.content).not.toContain("write_stdin");
+  });
+
+  test("keeps XML from the upstream model as text", async () => {
+    translate(pending);
+    const content = "<tool_call>\n<function=tools__write_stdin>\n</function>\n</tool_call>";
+    const frame = JSON.stringify({ choices: [{ delta: { content }, finish_reason: "stop" }] });
+    const budget = createTranslatorBudget();
+    try {
+      const stream = new Response("data: " + frame + "\n\ndata: [DONE]\n\n");
+      const events = [];
+      for await (const event of adapter.parseStream(stream, budget)) events.push(event);
+      expect(events.filter(event => event.type === "text_delta").map(event => event.text).join("")).toBe(content);
+      expect(events.some(event => event.type === "tool_call_start")).toBe(false);
+    } finally {
+      budget.dispose();
+    }
+  });
+
+  test.each([
+    [pending + "\n" + completed, []],
+    [completed, [developer(marker)]],
+    [pending, [developer(marker), developer("", "<command_sessions>none</command_sessions>")]],
+    [pending, [developer("<command_sessions>running 12345, 456</command_sessions>")]],
+    [pending, [developer("<command_sessions>running 12345 (in use)</command_sessions>")]],
+    [pending, [developer("<command_sessions>running 12345678901234567890</command_sessions>")]],
+    [JSON.stringify({ ...receipt, session_id: "12345" }), []],
+    [JSON.stringify({ ...receipt, session_id: -1 }), []],
+    [JSON.stringify({ session_id: 12345 }), []],
+    [marker, []],
+    ["No output yet", [developer("Example: " + marker)]],
+  ] as const)("leaves completed, stale or unverified results alone (%#)", (output, tail) => {
+    expect(translate(output, [...tail]).find(message => message.role === "tool")?.content).toBe(output);
+  });
+
+  test.each([
+    { model: "qwen3.8-flash" },
+    { tool_choice: "none" },
+    { tools: [exec, { type: "function", name: "other" }], tool_choice: { type: "function", name: "other" } },
+    { tools: [{ type: "namespace", name: "sandbox", tools: [exec] }] },
+    { tools: [] },
+    { tools: [{ type: "function", name: "exec", parameters: { type: "object" } }] },
+    { tools: [exec, { type: "function", name: "exec_command", parameters: { type: "object" } }] },
+  ])("requires the affected model and an available Code Mode exec (%#)", overrides => {
+    expect(translate(pending, [], overrides).at(-1)?.content).toBe(pending);
+  });
+});
+
+describe("empty exec output wrapper detection", () => {
+  test("recognizes each optional section and their combinations", () => {
+    for (const text of [
+      "Script completed\nWall time 0.1 seconds\nOutput:\n",
+      "Script completed\nWall time 0.1 seconds\nOutput:\n<empty>\n",
+      "Command finished\nOutput:\n",
+      "Execution finished\n\n\nWall time 1s\n\nOutput:\n\n<empty>\n\n",
+      "Wall time 5s\n",
+      "Wall time 5s\nOutput:\n<empty>",
+      "Output:<empty>",
+      "Output:\n\n\n",
+      "<empty>",
+      "\n\n\n",
+    ]) {
+      expect(EMPTY_EXEC_OUTPUT_REGEX.test(text)).toBe(true);
+    }
+    for (const text of [
+      "Script completed",
+      "Script completed\nreal output\n",
+      "Script failed\nOutput:\n",
+      "Output: hi\n",
+      "text\n<empty>",
+      "x<empty>",
+      "Script completed\nWall time\nOutput:\n<empty>x",
+      "Wall time\n<empty> trailing",
+    ]) {
+      expect(EMPTY_EXEC_OUTPUT_REGEX.test(text)).toBe(false);
+    }
+  });
+
+  // The previous pattern let adjacent `\n+`/`\s*` quantifiers repartition a newline block
+  // combinatorially; these inputs keep that a timeout-scale regression rather than a silent one.
+  test("stays linear on pathological whitespace runs", () => {
+    const newlines = "\n".repeat(200_000);
+    const start = performance.now();
+    expect(EMPTY_EXEC_OUTPUT_REGEX.test(`Script completed\n${newlines}!`)).toBe(false);
+    expect(EMPTY_EXEC_OUTPUT_REGEX.test(`Output:${newlines}`)).toBe(true);
+    expect(EMPTY_EXEC_OUTPUT_REGEX.test(`Script completed\nWall time x\n${newlines}trailing`)).toBe(false);
+    // Generous bound: the previous pattern hung on this shape; a second is far above linear cost.
+    expect(performance.now() - start).toBeLessThan(1_000);
+  });
+
+  test("real path trims before matching, so a lone trailing newline is not empty", () => {
+    for (const text of ["Wall time 5s\n", "Script completed\n"]) {
+      expect(EMPTY_EXEC_OUTPUT_REGEX.test(text)).toBe(true);
+      expect(normalizeEmptyExecToolResultText(text, { toolName: "exec" })).toBeUndefined();
+      expect(isEmptyExecToolResult(text, { toolName: "exec" })).toBe(false);
+    }
+    expect(normalizeEmptyExecToolResultText(
+      "Script completed\nWall time 0.1 seconds\nOutput:\n",
+      { toolName: "exec" },
+    )).toBe(EMPTY_EXEC_OUTPUT_MESSAGE);
+  });
+});

@@ -12,14 +12,14 @@ import {
 } from "node:fs";
 import type { Stats } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { sameFileIdentity } from "../../lib/file-identity";
 
-export type PrivateFileCommitFault = "before_publish" | "parent_directory_sync" | null;
+type PrivateFileCommitFault = "before_publish" | "parent_directory_sync" | null;
 let privateFileCommitFaultForTests: PrivateFileCommitFault = null;
-let privateFileCleanupSyncFaultForTests = false;
 const PRIVATE_STAGE_RE = /^\..+\.(\d+)\.[0-9a-f-]{36}\.tmp$/;
-export const PRIVATE_FILE_STAGE_RETENTION_MS = 24 * 60 * 60 * 1000;
+const PRIVATE_FILE_STAGE_RETENTION_MS = 24 * 60 * 60 * 1000;
 
-export interface PrivateFilePublishOptions {
+interface PrivateFilePublishOptions {
   /** Validate or harden the empty stage before caller-controlled bytes are written. */
   prepareStage?: (stagePath: string) => void;
 }
@@ -126,9 +126,6 @@ export function cleanupStalePrivateFileStagesInDir(dir: string): void {
   // A stale stage can be the hard-link witness for a final name that was linked
   // before a crash or directory-sync failure. Make that final directory entry
   // durable before removing any such witness.
-  if (process.platform !== "win32" && privateFileCleanupSyncFaultForTests) {
-    throw new Error("synthetic private-file cleanup parent directory sync failure");
-  }
   fsyncParentStrict(join(dir, "."));
 
   let changed = false;
@@ -152,7 +149,7 @@ export function cleanupStalePrivateFileStages(finalPath: string): void {
 function cleanupPublishedPrivateFileStages(finalPath: string): void {
   let finalStats;
   try {
-    finalStats = lstatSync(finalPath);
+    finalStats = lstatSync(finalPath, { bigint: true });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     throw error;
@@ -166,9 +163,9 @@ function cleanupPublishedPrivateFileStages(finalPath: string): void {
     if (!name.startsWith(prefix) || !PRIVATE_STAGE_RE.test(name)) continue;
     const stagePath = join(dir, name);
     try {
-      const stageStats = lstatSync(stagePath);
+      const stageStats = lstatSync(stagePath, { bigint: true });
       if (!stageStats.isFile() || stageStats.isSymbolicLink()) continue;
-      if (stageStats.dev !== finalStats.dev || stageStats.ino !== finalStats.ino) continue;
+      if (!sameFileIdentity(stageStats, finalStats)) continue;
       unlinkSync(stagePath);
       changed = true;
     } catch (error) {
@@ -253,9 +250,4 @@ export function publishPrivateFileExclusive(
 /** Test-only fault seam at the atomic publication point. Import this module directly in tests. */
 export function setPrivateFileCommitFaultForTests(fault: PrivateFileCommitFault): void {
   privateFileCommitFaultForTests = fault;
-}
-
-/** Test-only fault seam for strict stale-stage cleanup durability. */
-export function setPrivateFileCleanupSyncFaultForTests(enabled: boolean): void {
-  privateFileCleanupSyncFaultForTests = enabled;
 }

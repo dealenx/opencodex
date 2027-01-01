@@ -27,6 +27,25 @@ genel model kimliği birkaç hedef arasından seçim yapması gerektiğinde
 
 Kimlik bilgisi taşıyan model, görsel, video ve arama istekleri, aynı origin içindeki yönlendirmeler dâhil HTTP yönlendirmelerini otomatik izlemez. Yönlendiren bir adres yerine son API URL’sini yapılandırın. Sunucu, kimlik bilgilerini veya istek gövdesini yönlendirme hedefine yeniden göndermez. Mevcut hata işleme ve yanıt aktarma davranışı korunur; native Responses ve compact yolları, özgün 3xx ve `Location` değerini istemciye döndürebilir. İstemcinin yönlendirme davranışı bu sunucu aktarım politikasından ayrıdır.
 
+## xAI policy refusals
+
+Bazı xAI Chat Completions retleri, HTTP 200 ve `finish_reason: content_filter` yerine `I can't help with that request.` gibi tam bir ret cümlesiyle HTTP 403 olarak gelir. Codex 403'ü taşıma hatası sayar; kullanıcı turu kaydedilmez ve aynı istek yeniden gönderilir.
+
+Kombo olmayan bir Responses isteğinde OpenCodex, izin listesindeki bu 403'ü `status: "incomplete"` ve `incomplete_details.reason: "content_filter"` içeren bir HTTP 200 Responses yanıtına dönüştürür. Dönüştürme openai-chat bağdaştırıcı yolunda ve openai-responses geçişinde (grok-4.6 / grok-4.5 OAuth) çalışır. Akış da aynı incomplete sınırını kullanır. Boş veya yalnızca boşluk içeren 403 gövdeleri hata olarak kalır. Abonelik, kredi, yetki ve `not allowed to use this model` 403'leri hata olarak kalır. Kombo yük devretmesi özgün HTTP 403'ü görmeye devam eder.
+
+## Bildirilmemiş araç çağrıları
+
+Responses uç noktasında, bir istek araç kataloğu bildirdiğinde, bu kataloğun dışında istemci tarafından çalıştırılan bir aracı çağıran native passthrough yanıtı, çağrıyı aktarmak yerine turu başarısız kılar: `undeclared_tool_call` hata kodlu bir `response.failed` olayı ve ardından `data: [DONE]`; arabelleğe alınmış JSON aynı kodla HTTP 502 döndürür. Ret, yanıt devam durumuna girmeden önce gerçekleşir ve yalnızca `authMode: "forward"` sağlayıcıları veya bildirilmiş kataloğu olmayan istekler için devre dışıdır.
+
+Chat Completions ve Messages uç noktaları ertelenmiş araç kataloglarını destekler: bu istemciler kataloğun yalnızca bir bölümünü bildirebilir ve kalanını çalışma zamanında kendi araç kayıt defterleri aracılığıyla keşfedebilir — tam bildirim sınırına çevrilmiş katalog anlık görüntüsü değil bu kayıt defteri sahiptir. Bildirilen listenin dışındaki bir çağrı, istemcinin doğrulaması için aktarılır; açıkça boş `tools: []` üzerine kurulan bir çağrı yine de reddedilir, çünkü boş bir bildirimin altında ertelenmiş kayıt defteri bulunmaz. Bu retler de her bağlantıda `undeclared_tool_call` kodunu korur:
+
+- **Chat Completions:** kodu taşıyan OpenAI biçimli bir `error` nesnesi içeren `data:` çerçevesi gönderilir; ardından başarılı tamamlanma veya `[DONE]` olmadan akış kapatılır. Arabelleğe alınmış JSON kodla birlikte HTTP 502 döndürür.
+- **Messages:** gövdesi `{ "type": "error", "error": { "type": "api_error", "code": "undeclared_tool_call", ... } }` olan bir Anthropic `event: error` çerçevesi gönderilir; başarılı `message_stop` veya `[DONE]` gönderilmez. Arabelleğe alınmış JSON kodla birlikte HTTP 502 `api_error` döndürür. Deterministik bir katalog ihlali asla yeniden denenebilir `overloaded_error` (HTTP 529) olarak raporlanmaz.
+
+Ayrıca, her gelen bağlantıda sağlayıcının `default.` ad alanlı çağrısı, isteğin bildirdiği yalın araç adına normalleştirilir (`default.Read` → `Read`).
+
+Native Messages, `tools: []` ile birlikte sistem mesajlarındaki satır içi araç tanımlarını da tanır. Bu adlar kalıcı olarak kaldırılana kadar çağrılabilir; ilgisiz istemci araçlarına izin vermez. Barındırılan MCP çağrıları ve sunucu araçlarının argüman akışları native biçimlerini korur.
+
 ## Uç nokta genel bakışı
 
 | İstemci yüzeyi | Uç nokta | Başarılı akışsız sonuç | Başarılı akış veya soket sonucu |
@@ -74,6 +93,17 @@ olayı gibi Responses olaylarını yayar. Normal bir akış `data: [DONE]` ile b
 `stream: false` veya `stream` olmadığında aynı adaptör olayları tek bir
 Responses JSON nesnesinde toplanır. Her iki form da seçilen modeli, çıktı
 öğelerini, terminal durumunu ve kullanımı korur.
+
+Canonical ChatGPT Codex rotasının yukarı akışı yalnızca SSE kabul ettiğinden,
+yalnızca yukarı akış isteği `stream: true` kullanır. OpenCodex terminal akışı
+sınırlı boyutlar içinde doğrular ve istemcinin istediği JSON biçimine katlar;
+açık bir `store` değeri değişmez. Doğrulama başarısız olursa HTTP 200 ile kısmi
+JSON yerine hata döner. Sınırlar çerçeve başına 4 MiB, transcript ve yeniden
+oluşturma kaynağı için ayrı ayrı 32 MiB, 100.000 SSE çerçevesi ve 10.000 yeniden
+oluşturulmuş çıktı öğesidir. `stallTimeoutSec` hem ilk body byte'ını hem de
+sonraki sessiz aralıkları sınırlar. Değer `0` olduğunda veya yerel upstream için
+varsayılan olarak devre dışı bırakıldığında hemen zaman aşımına uğramaz; yalnızca
+bağımsız 15 dakikalık toplam tur sınırı kalır. Streaming istemcileri değişmez.
 
 İstemciye yönelik Responses SSE çerçeveleri, SSE blok sınırlayıcısından önceki
 ham bayt cinsinden ölçülen çerçeve başına 4 MiB ile sınırlandırılmıştır. HTTP
@@ -181,6 +211,10 @@ araçlarını, araç seçimini, görselleri, akıl yürütme çabasını ve dest
 yanıt formatlarını çevirir; normal Responses yönlendirme işlem hattını
 çalıştırır; ardından sonucu geri çevirir.
 
+Bir istek `api.openai.com` adresindeki OpenAI Responses API'ye gittiğinde, 1 ile 15 arasındaki çıktı sınırı (`max_completion_tokens`, yoksa `max_tokens`),
+bu API'nin kabul ettiği en küçük değer olan 16 olarak gönderilir. Yanıt bu durumda en çok 16 token olabilir.
+Diğer değerler değişmez.
+
 Yapılandırılmış çıktı bu çevirinin bir parçasıdır: `json_object` veya
 `json_schema` içeren `response_format`, yönlendirilen `openai-chat` modellerine
 iletilir. `POST /v1/responses` üzerinde eşdeğer istek alanı `text.format`'tır:
@@ -197,6 +231,14 @@ Akışsız çıktı `object: "chat.completion"` içerir. Akışlı çıktı `obj
 çağrısı ve kullanım bilgileri kaynak olayların bunları taşıdığı yerlere geri
 çevrilir.
 
+Bu uç noktadaki hata yanıtları ve akış hata çerçeveleri proxy tarafından yazılmış mesajlar kullanır.
+Proxy, sağlayıcı hatasını hız sınırına ulaşıldı, kota veya kredi tükendi, bağlam penceresi aşıldı,
+model kullanılamıyor, konum desteklenmiyor veya hesap doğrulaması gerekiyor gibi sabit bir duruma
+ayırır ve o durumun sabit mesajını döndürür. Politika retleri, yeniden gönderim retleri ve proxy
+sınırlarının kendi sabit mesajları vardır. HTTP durumu, `error.type`, `error.code` ve `Retry-After`
+anlamını korur; bu nedenle `context_length_exceeded`, `insufficient_quota` veya
+`rate_limit_exceeded` gibi kodlara göre dallanan istemciler önceki gibi davranır.
+
 Dahili yürütme yolu Responses tabanlı olduğundan bir sağlayıcı adaptörü daha dar
 bir özellik kümesi uygulayabilir. Örneğin seçilen adaptör tarafından temsil
 edilemeyen bir istek özelliği anlamı sessizce değiştirilmek yerine bir hata
@@ -207,6 +249,10 @@ olarak döndürülür.
 Bu uç noktalar Claude Code ve uyumlu istemciler tarafından kullanılan Anthropic
 Messages lehçesini konuşur. Çoğu istek Responses'a çevrilir, normal şekilde
 yönlendirilir, ardından Anthropic JSON veya Anthropic SSE'ye geri çevrilir.
+
+Çevrilen bir istek `api.openai.com` adresindeki OpenAI Responses API'ye gittiğinde, 1 ile 15 arasındaki `max_tokens` değeri,
+bu API'nin kabul ettiği en küçük değer olan 16 olarak gönderilir. Yanıt bu durumda en çok 16 token olabilir.
+Diğer değerler değişmez.
 
 Yerel Anthropic doğrudan geçişi yalnızca bunların tümü doğru olduğunda uygundur:
 
@@ -265,7 +311,7 @@ erişim kimlik bilgilerini gönderir; yönetici belirteci veya profil yüklemesi
 Girdiler Codex katalog satırları değil, hub'ın verdiği Desktop yapılandırma modelleridir.
 
 Bu biçim `ids=cli` veya herhangi bir `client_version` ile kullanılırsa HTTP 400 döner. Biçim
-seçicisi yoksa yukarıdaki olağan sözleşmeler değişmez. Claude kapalıysa
+seçicisi yoksa yukarıdaki olağan sözleşmeler değişmez. Messages API kapalıysa
 `{ "version": 1, "models": [] }` döner; bağlı Desktop apply bunu kullanılamaz sayar ve yeni
 profil yazmaz. Sürüm 1 yerine olağan katalog döndüren eski hub'lar desteklenmez; yerel üretilmiş
 kimliklere geçilmez.
@@ -280,6 +326,10 @@ kesmek hub anahtarını otomatik iptal etmez. [Desktop kılavuzuna](/tr/guides/c
 Thinking yeniden gönderimi ve önbellek, ayrı [#3719](https://github.com/lidge-jun/opencodex/issues/3719) işidir.
 
 ## `POST /v1/live` ve Realtime yan bandı
+
+Aşağıdaki hesap bağlantısı yerel Codex istemcileri içindir. Harici API anahtarıyla dikte ve GPT-Live kullanımı için [İngilizce ses API belirtimine](/reference/proxy-formats/#streaming-dictation) bakın.
+
+Connections > API keys altında Dikte ve Canlı Ses bölümleri bulunur. Veri anahtarı yalnızca form belleğinde tutulur. Dikte seçilen dosyayı gönderir; ses bağlantısı kontrolü mikrofon kullanmadan oturum onayını bekler. Yapılandırılmış olması bağlantının başarılı olduğu anlamına gelmez.
 
 `POST /v1/live`, ChatGPT/Codex App Frameless çağrı oluşturma yüzeyini kabul
 eder. `POST /v1/realtime/calls`, OpenAI Realtime çağrı oluşturma yüzeyini kabul
@@ -341,6 +391,8 @@ Responses ailesi ve Chat istekleri, özel başlıkta veya Bearer alanında bir p
 
 Anahtarı olmayan ve OAuth kullanmayan bir Cursor rotası, çağıranın ayrı bearer’ını kullanabilir; proxy sırrını veya otomatik eklenen ChatGPT main kimlik bilgisini kullanamaz. Combo/policy seçimi ve gerçekleşen shadow/thread-spawn rota değişiklikleri, çağıranın ham kimlik bilgilerini yeni hedeflere aktarmaz. Kanonik OpenAI yönlendirmesi, dahili rota değişikliğinden sonra çağıranın proxy anahtarı olmayan tek bearer’ını yalnızca JWT’si bir ChatGPT hesap claim’i içeriyorsa ve açıkça belirtilmiş herhangi bir hesap başlığı bu claim ile eşleşiyorsa geri yükleyebilir. Çağıranın kimlik doğrulamasını isteğe bağlı OpenAI sidecar’larına iletmek için tek bir JWT ve onunla eşleşen, açıkça belirtilmiş bir `chatgpt-account-id` gerekir. Opaque bearer’lar, açıkça belirtilmiş bir hesap başlığı olsa bile rota değişikliklerinden sonra geri yüklenmez. Diğer durumlarda son hedefin kendi yapılandırılmış, OAuth veya kayıtlı kimlik bilgisi bulunmalıdır; aksi hâlde istek yerel olarak başarısız olur. Rota değişmeden yalnızca thread-spawn işaretinin bulunması kimlik bilgilerini kaldırmaz.
 
+Yapılandırılmış anahtarı olmayan Cursor'a gönderilen Chat isteğinde, kayıtlı main kimliğiyle isteğe bağlı tamamlama ancak bir OpenAI yardımcısı gerçekten planlandığında ve kanonik Direct adayı bulunduğunda yapılır. İlgisiz bir Cursor isteği bu yoldan native main üzerinde sahiplik almaz ve profil geçişini geciktirmez. Yardımcı kimlik bilgileri başlangıç ve profil geçişi korumalarına uyar ve Cursor bearer'ından ayrı tutulur. Pool ve belirli hesaba yönelen yardımcılar mevcut hesap seçimini korur.
+
 Claude replay, main kimlik bilgisini yalnızca ilgili turn tarafından sahipliği alınmış bir bellek snapshot’ında tutar ve yalnızca son hedef kanonik bir ChatGPT rotasıysa geri yükler.
 
 :::caution
@@ -383,3 +435,22 @@ okuyamazsa opencodex bu sağlayıcıya okunamayan baytlar göndermek yerine
 `unreadable_encrypted_agent_task` ile başarısız olur. Çalışan görevleri
 etrafındaki istemci davranışı için [Alt Ajan
 Arayüzü](/tr/guides/sub-agent-surface/) sayfasına bakın.
+
+### Mevcut bir konuşmada sağlayıcı değiştirmek
+
+Yeniden gönderilen bir akıl yürütme öğesi, yalnızca onu üreten sağlayıcı ve kimlik bilgisinin
+okuyabildiği bir `encrypted_content` taşır. opencodex konuşmaya en son başka bir sağlayıcının hizmet
+verdiğini biliyorsa bu blob'u göndermeden önce kaldırır ve öğenin özetini korur. O sağlayıcı farklı bir
+uç nokta veya kimlik bilgisi de kullandıysa öğenin `rs_…` kimliği de kaldırılır, çünkü yeni hedefin
+bulamayacağı bir öğeyi gösterir. opencodex bunu bilemediğinde, örneğin proxy yeniden başlatıldıktan
+sonra, yeni hedef blob'u reddeder: OpenAI ve Azure OpenAI `400 invalid_encrypted_content` döndürür.
+opencodex bu durumda isteği önceki sağlayıcının akıl yürütme durumu olmadan, yani blob ve `rs_…` kimliği
+olmadan yalnızca bir kez yeniden gönderir; aksi hâlde yanıt `Item with id 'rs_…' not found` olurdu.
+
+Bu kurtarma Responses protokolünü konuşan her adaptör için geçerlidir, bu nedenle `openai-responses` ve
+`azure-openai` aynı şekilde davranır. Başarılı bir kurtarmadan sonra aynı hedefteki sonraki turlar,
+sonraki beş dakika boyunca bu durumu ilk gönderimden önce kaldırır. Yeniden gönderim, isteğin normal
+gönderim bütçesinden düşülür. Sıradan bir 400 ve bir 429 bu yolla yeniden gönderilmez; 5xx de öyle, tek
+bir dar istisnayla: şifreli araç çıktısı taşıyan bir istek için gövdesi tam olarak o şifre çözme reddi
+olan bir 502 aynı tek yeniden gönderimi alır. İkinci ret istemciye değiştirilmeden ulaşır. Bu durumda
+hedef sağlayıcıda yeni bir konuşma başlatın.

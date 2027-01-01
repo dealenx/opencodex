@@ -1,3 +1,6 @@
+import { carryReplayRefusal, isNonReplayableResponse, markResponseNonReplayable } from "./upstream-retry";
+import { carryPacedStream, pacedQueuingStrategy } from "./paced-stream";
+
 export const TRANSLATOR_MAX_CALL_ARGUMENT_BYTES = 2 * 1024 * 1024;
 export const TRANSLATOR_MAX_TURN_BYTES = 32 * 1024 * 1024;
 export const TRANSLATOR_MAX_SSE_EVENT_BYTES = 32 * 1024 * 1024;
@@ -21,7 +24,7 @@ export type TranslatorBufferKind =
   | "cursor_kv"
   | "request_copies";
 
-export type ExternallyCappedKind = "passthrough_serialization" | "mcp_payload";
+export type ExternallyCappedKind = "passthrough_serialization" | "mcp_payload" | "provider_image_upload";
 
 export class TranslatorBudgetExceededError extends Error {
   readonly code = "translation_buffer_limit";
@@ -65,17 +68,14 @@ export interface TranslatorBudget {
   releaseRetained(bytes: number, scope: { kind: TranslatorBufferKind; callId?: string }): void;
   observeAcceptedRequestCopy(bytes: number): () => void;
   observeExternallyCapped(kind: ExternallyCappedKind, bytes: number): () => void;
+  /** Bytes a new hard reservation can acquire; observation-only copies do not spend this limit. */
+  availableTurnBytes(): number;
   snapshot(): TranslatorBudgetSnapshot;
   dispose(): void;
 }
 
 const retainedEventOwnership = new WeakMap<object, { budget: TranslatorBudget; bytes: number }>();
 
-/**
- * Charge one event appended to an incrementally materialized adapter-event batch.
- * The newest event owns the closing array bracket; moving that byte from the old
- * tail keeps in-order release accounting equal to the still-retained JSON array.
- */
 export function retainTranslatedEvent<T extends object>(
   event: T,
   budget: TranslatorBudget,
@@ -105,21 +105,17 @@ export function retainTranslatedEvent<T extends object>(
   retainedEventOwnership.set(event, { budget, bytes: serializedBytes + 2 });
 }
 
-/**
- * Charge a materialized adapter-event batch and attach its lease to the events themselves.
- * A copied event array (for example terminal-guard collection) preserves the event objects, so
- * the response builder can consume each source lease immediately after its replacement lands.
- */
 export function retainTranslatedEventBatch<T extends object>(events: T[], budget: TranslatorBudget): void {
   if (events.length === 0) return;
-  const serialized = events.map(event => JSON.stringify(event));
-  const totalBytes = Buffer.byteLength(`[${serialized.join(",")}]`);
+  // Preserve atomic batch admission without retaining serialized strings or joining a second copy.
+  const eventBytes = events.map(event => Buffer.byteLength(JSON.stringify(event)));
+  const totalBytes = eventBytes.reduce((total, bytes) => total + bytes, events.length + 1);
   budget.chargeRetained(totalBytes, { kind: "retained_collectors" });
   for (let index = 0; index < events.length; index++) {
     const delimiterBytes = index === events.length - 1 ? 2 : 1;
     retainedEventOwnership.set(events[index]!, {
       budget,
-      bytes: Buffer.byteLength(serialized[index]!) + delimiterBytes,
+      bytes: eventBytes[index]! + delimiterBytes,
     });
   }
 }
@@ -190,6 +186,7 @@ class Budget implements TranslatorBudget {
   }
 
   openCall(id: string): void {
+    if (this.disposed) return;
     if (!this.calls.has(id)) {
       this.calls.set(id, { logicalBytes: 0, physicalBytes: 0 });
       aggregateActiveCalls += 1;
@@ -209,6 +206,7 @@ class Budget implements TranslatorBudget {
     bytes: number,
     scope: { kind: TranslatorBufferKind; callId?: string },
   ): TranslatorTransientReservation {
+    if (this.disposed) return { commitRetained() {}, release() {} };
     const admitted = normalizeBytes(bytes);
     if (scope.callId && admitted > this.maxCallArgumentBytes) {
       this.reject("tool_args", this.maxCallArgumentBytes);
@@ -221,6 +219,7 @@ class Budget implements TranslatorBudget {
     return {
       commitRetained: () => {
         if (state !== "reserved") return;
+        if (this.disposed) { state = "released"; return; }
         state = "committed";
         if (!scope.callId) return;
         const call = this.calls.get(scope.callId) ?? { logicalBytes: 0, physicalBytes: 0 };
@@ -233,6 +232,7 @@ class Budget implements TranslatorBudget {
       release: () => {
         if (state !== "reserved") return;
         state = "released";
+        if (this.disposed) return;
         this.charged.set(scope.kind, Math.max(0, (this.charged.get(scope.kind) ?? 0) - admitted));
         this.hardChargedBytes = Math.max(0, this.hardChargedBytes - admitted);
         this.changed();
@@ -241,6 +241,7 @@ class Budget implements TranslatorBudget {
   }
 
   chargeRetained(delta: number, scope: { kind: TranslatorBufferKind; callId?: string }): void {
+    if (this.disposed) return;
     const admitted = normalizeBytes(delta);
     if (scope.callId) {
       const call = this.calls.get(scope.callId) ?? { logicalBytes: 0, physicalBytes: 0 };
@@ -278,6 +279,7 @@ class Budget implements TranslatorBudget {
   }
 
   private observe(bytes: number): () => void {
+    if (this.disposed) return () => {};
     const observed = normalizeBytes(bytes);
     this.observedBytes += observed;
     this.changed();
@@ -296,6 +298,10 @@ class Budget implements TranslatorBudget {
 
   observeExternallyCapped(_kind: ExternallyCappedKind, bytes: number): () => void {
     return this.observe(bytes);
+  }
+
+  availableTurnBytes(): number {
+    return this.maxTurnBytes - this.hardChargedBytes;
   }
 
   snapshot(): TranslatorBudgetSnapshot {
@@ -359,7 +365,6 @@ export function translatorAggregateCurrentBytesForTests(): number {
   return aggregateCurrentBytes;
 }
 
-/** Clears process-wide translator diagnostics and disposes leaked test budgets. */
 export function resetTranslatorAggregateForTests(): void {
   for (const budget of liveBudgets) budget.dispose();
   aggregateCurrentBytes = 0;
@@ -368,7 +373,7 @@ export function resetTranslatorAggregateForTests(): void {
   aggregateOverflows = 0;
 }
 
-export function finalizeTranslatorBudgetResponse(response: Response, budget: TranslatorBudget): Response {
+export function finalizeTranslatorBudgetResponse(response: Response, budget: TranslatorBudget, signal?: AbortSignal): Response {
   if (!response.body) {
     budget.dispose();
     return response;
@@ -378,9 +383,12 @@ export function finalizeTranslatorBudgetResponse(response: Response, budget: Tra
   const finalize = () => {
     if (finalized) return;
     finalized = true;
+    signal?.removeEventListener("abort", finalize);
     budget.dispose();
   };
-  return new Response(new ReadableStream<Uint8Array>({
+  // The transport owns cancellation and terminal precedence. Abort releases only
+  // accounting here, including when no consumer ever pulls or cancels this body.
+  const body = carryPacedStream(response.body, new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         const result = await reader.read();
@@ -394,7 +402,15 @@ export function finalizeTranslatorBudgetResponse(response: Response, budget: Tra
       }
     },
     async cancel(reason) {
-      try { await reader.cancel(reason); } finally { finalize(); }
+      finalize();
+      await reader.cancel(reason);
     },
-  }), { status: response.status, statusText: response.statusText, headers: response.headers });
+  }, pacedQueuingStrategy(response.body)));
+  if (signal?.aborted) finalize();
+  else signal?.addEventListener("abort", finalize, { once: true });
+  const finalizedResponse = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+  // Preserve both replay suppression and refusal provenance across the rebuild
+  // so deferred logging can distinguish synthetic refusals from upstream 429s.
+  if (isNonReplayableResponse(response)) markResponseNonReplayable(finalizedResponse);
+  return carryReplayRefusal(response, finalizedResponse);
 }

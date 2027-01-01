@@ -1,9 +1,11 @@
 import { removeDesktop3pStandardPivot, writeDesktop3pConfig } from "../../src/claude/desktop-3p";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import * as configIO from "../../src/config";
+import { repoPath } from "../helpers/repo-root";
 import { saveConfig, loadConfig, readConfigDiagnostics, atomicWriteFile } from "../../src/config";
 import { withClientLifecycleSync, type ClientLifecycleHeld } from "../../src/client/lifecycle-lock";
 import { serviceApiTokenFingerprint, writeServiceApiTokenFile, replaceServiceApiTokenFile, writeTokenBackup, serviceApiTokenBackupPath, removeServiceApiTokenFileIfOwned } from "../../src/lib/service-secrets";
@@ -69,6 +71,28 @@ afterEach(() => {
 });
 
 describe("connection-owned Desktop projection store", () => {
+  test("client-writers off: an apply leaves no trace, while key replacement and restore still work", () => {
+    const setOff = (disabled: string[]) => writeFileSync(join(dir, "ocx", "feature-safety.json"), JSON.stringify({ version: 1, disabled }));
+    initial({ custom: "preserved" });
+    const files = () => readdirSync(library).sort().map(name => [name, readFileSync(join(library, name), "utf8")]);
+    const before = files();
+    const state = readdirSync(join(dir, "ocx")).sort();
+    setOff(["client-writers"]);
+    expect(apply()).toEqual({ ok: false, changed: false, reason: "client_writers_disabled" });
+    expect(files()).toEqual(before);
+    expect(readdirSync(join(dir, "ocx")).filter(name => name !== "feature-safety.json").sort()).toEqual(state);
+    setOff([]);
+    expect(apply()).toMatchObject({ ok: true, changed: true });
+    setOff(["client-writers"]);
+    const next = "ocx_data_store_fixture_next";
+    writeTokenBackup(fingerprint);
+    replaceServiceApiTokenFile(next);
+    const config = loadConfig(); config.client!.tokenFingerprint = serviceApiTokenFingerprint(next); saveConfig(config);
+    expect(locked(held => replaceRemoteDesktopCredential(held, { owner, expectedTokenFingerprint: fingerprint, replacementKey: next }))).toMatchObject({ ok: true });
+    expect(locked(held => restoreRemoteDesktopStore(held, { owner, knownTokenFingerprints: [fingerprint, serviceApiTokenFingerprint(next)] }))).toMatchObject({ ok: true, status: "restored" });
+    expect(profile()).toEqual({ custom: "preserved" });
+  });
+
   test("facade dependencies use the real fixture lock and release it before the next call", () => {
     const config = loadConfig(); delete config.client; config.runtimeRole = "standalone"; saveConfig(config);
     initial({ custom: true });
@@ -358,5 +382,92 @@ describe("connection-owned Desktop projection store", () => {
     locked(held => writeDesktopDisconnectReceipt(held, current, complete));
     expect(readDesktopDisconnectReceipt()).toMatchObject({ kind: "valid", value: { phase: "complete" } });
     expect(inspectRemoteDesktopCleanup().kind).toBe("absent");
+  });
+
+  test.skipIf(process.platform === "win32")("a regular-to-FIFO swap during a store read is refused and classified unsafe", () => {
+    const target = join(library, "original.json");
+    const fifo = join(dir, "store-read-replacement");
+    writeFileSync(target, "{}\n");
+    expect(spawnSync("mkfifo", [fifo], { timeout: 5000 }).status).toBe(0);
+    // Bound the parent even if a regression reintroduces a blocking open: the child swaps the
+    // regular profile for the FIFO at the shared reader's open, then performs the store read.
+    // "unsafe" is the store's classification of the reader refusal; "conflict" would mean only
+    // the post-read identity recheck fired, and a hang is killed by the child timeout.
+    const code = `import { spyOn } from "bun:test";
+      import * as fs from "node:fs";
+      import { StoreIO } from ${JSON.stringify(repoPath("src/claude/desktop-remote-store-io.ts"))};
+      import { DesktopStoreError } from ${JSON.stringify(repoPath("src/claude/desktop-remote-store-state.ts"))};
+      const open = fs.openSync;
+      spyOn(fs, "openSync").mockImplementation((path, flags, mode) => {
+        if (path === ${JSON.stringify(target)}) fs.renameSync(${JSON.stringify(fifo)}, path);
+        return open(path, flags, mode);
+      });
+      try {
+        new StoreIO().read(${JSON.stringify(target)});
+        console.log("read_not_refused");
+      } catch (error) {
+        console.log(error instanceof DesktopStoreError ? error.reason : "unexpected_error");
+      }`;
+    const child = spawnSync(process.execPath, ["--no-env-file", "-e", code], {
+      env: { ...process.env }, encoding: "utf8", timeout: 10000, maxBuffer: 1024 * 1024,
+    });
+    expect(child.error).toBeUndefined();
+    expect(child.status).toBe(0);
+    expect(child.stdout.trim()).toBe("unsafe");
+    expect(lstatSync(target).isFIFO()).toBe(true);
+  }, 20000);
+
+  test("Claude Desktop sealing inferenceGatewayApiKey to __sealed__:v1:... does not trigger profile_edited or block re-apply/restore", () => {
+    initial({ custom: true });
+    expect(apply()).toMatchObject({ ok: true, status: "applied" });
+    const meta = read(join(library, "_meta.json"));
+    const targetId = meta.appliedId as string;
+    const profileFilePath = join(library, `${targetId}.json`);
+    const current = read(profileFilePath);
+    atomicWriteFile(profileFilePath, JSON.stringify({ ...current, inferenceGatewayApiKey: "__sealed__:v1:ZmFrZS1zZWFsZWQta2V5" }));
+
+    expect(inspectRemoteDesktopStore(owner)).toMatchObject({ kind: "active" });
+    expect(apply()).toMatchObject({ ok: true, status: "applied" });
+
+    const reapplied = read(profileFilePath);
+    atomicWriteFile(profileFilePath, JSON.stringify({ ...reapplied, inferenceGatewayApiKey: "__sealed__:v1:ZmFrZS1zZWFsZWQta2V5" }));
+    expect(locked(held => restoreRemoteDesktopStore(held, { owner, knownTokenFingerprints: [fingerprint] }))).toMatchObject({ ok: true, status: "restored" });
+  });
+
+  test("locateLegacy recognizes sealed opencodex profile after state directory reset", () => {
+    initial({ custom: true });
+    expect(apply()).toMatchObject({ ok: true, status: "applied" });
+    const meta = read(join(library, "_meta.json"));
+    const targetId = meta.appliedId as string;
+    const profileFilePath = join(library, `${targetId}.json`);
+    const current = read(profileFilePath);
+    atomicWriteFile(profileFilePath, JSON.stringify({ ...current, inferenceGatewayApiKey: "__sealed__:v1:ZmFrZS1zZWFsZWQta2V5" }));
+
+    rmSync(join(dir, "ocx", "desktop-remote"), { recursive: true, force: true });
+    expect(inspectRemoteDesktopStore(owner)).toMatchObject({ kind: "legacy_current_connection" });
+    expect(apply()).toMatchObject({ ok: true, status: "applied" });
+  });
+
+  test("a sealed key rotates to the replacement, but a sealed profile with an edited managed field still conflicts", () => {
+    const sealed = "__sealed__:v1:ZmFrZS1zZWFsZWQta2V5";
+    initial(remote());
+    expect(apply().ok).toBe(true);
+    atomicWriteFile(join(library, "original.json"), JSON.stringify({ ...profile(), inferenceGatewayApiKey: sealed }));
+    writeTokenBackup(fingerprint);
+    const replacementKey = "ocx_data_store_fixture_replacement";
+    const pending = loadConfig();
+    pending.client!.pendingOperation = { kind: "rotate", rotationId: "fixture-rotation", newKeyIssuedAt: owner.connectedAt, oldKeyBackupPath: serviceApiTokenBackupPath() };
+    saveConfig(pending);
+    replaceServiceApiTokenFile(replacementKey);
+    expect(locked(held => replaceRemoteDesktopCredential(held, { owner, expectedTokenFingerprint: fingerprint, replacementKey })).ok).toBe(true);
+    expect(hash(String(profile().inferenceGatewayApiKey))).toBe(hash(replacementKey));
+
+    // Sealing hides only the key: any other managed edit is still a conflict, never an overwrite.
+    const edited = { ...profile(), inferenceGatewayApiKey: sealed, inferenceGatewayBaseUrl: "https://other.example.test" };
+    atomicWriteFile(join(library, "original.json"), JSON.stringify(edited));
+    const before = hash(readFileSync(join(library, "original.json"), "utf8"));
+    expect(inspectRemoteDesktopStore(owner)).toMatchObject({ kind: "conflict", reason: "profile_edited" });
+    expect(locked(held => restoreRemoteDesktopStore(held, { owner, knownTokenFingerprints: [fingerprint] }))).toMatchObject({ ok: false, reason: "conflict" });
+    expect(hash(readFileSync(join(library, "original.json"), "utf8"))).toBe(before);
   });
 });

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpenCodex terminal command</title>
+  <link rel="stylesheet" href="shared.css" nonce="__TAURI_STYLE_NONCE__" />
+  <style>
+    main { width: min(36rem, 100%); }
+    .setting { display: flex; align-items: center; justify-content: space-between; gap: 16px; font-size: 14px; font-weight: 500; cursor: pointer; }
+    .setting:has(input:disabled) { cursor: default; }
+    .switch { appearance: none; -webkit-appearance: none; position: relative; flex: none; width: 34px; height: 20px; margin: 0; border: 1px solid var(--line-strong); border-radius: 999px; background: var(--surface); cursor: pointer; transition: background-color .15s, border-color .15s; }
+    .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--knob); box-shadow: 0 0 0 1px rgb(16 24 40 / 0.08), 0 1px 1px rgb(16 24 40 / 0.18); transition: transform .15s cubic-bezier(.22, 1, .36, 1), background-color .15s; }
+    .switch:checked { background: var(--accent); border-color: var(--accent); }
+    .switch:checked::after { transform: translateX(14px); background: var(--knob-on); box-shadow: none; }
+    .switch:disabled { opacity: .5; cursor: default; }
+    #state { color: var(--fg-muted); font-size: 13px; }
+    #target { color: var(--fg-muted); font-size: 12px; overflow-wrap: anywhere; }
+    #target:empty, #issues:empty { display: none; }
+    #issues { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+    #issues li { padding: 2px 8px; border-radius: 6px; background: var(--warning-soft); color: var(--warning); font: 12px/1.5 var(--font-code); }
+    #error { padding: 10px 12px; border-radius: 8px; background: var(--danger-soft); color: var(--danger); font-size: 13px; overflow-wrap: anywhere; }
+    #error[hidden] { display: none; }
+    .help { display: grid; gap: 8px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--fg-muted); font-size: 12.5px; }
+    code { color: var(--fg); }
+    #remove:hover:not([disabled]) { background: var(--danger-soft); color: var(--danger); }
+    input:focus-visible { outline: 2px solid var(--highlight); outline-offset: 2px; }
+  </style>
+</head>
+<body>
+  <div id="titlebar" hidden></div>
+  <main class="panel">
+    <header>
+      <span class="brand-mark" aria-hidden="true"></span>
+      <h1>Terminal command</h1>
+    </header>
+    <div class="body">
+      <label class="setting"><span>Use Desktop's ocx command in new terminals</span><input id="enabled" class="switch" type="checkbox" role="switch" disabled /></label>
+      <p id="state" role="status" aria-live="polite">Reading command configuration…</p>
+      <p id="target"></p>
+      <ul id="issues"></ul>
+      <p id="error" role="alert" hidden></p>
+      <div class="actions">
+        <button id="repair" type="button" disabled>Repair</button>
+        <button id="remove" type="button" disabled>Remove terminal command</button>
+        <button id="back" type="button" class="ghost" disabled>Back to dashboard</button>
+      </div>
+      <div class="help">
+        <p>After enabling or repairing, open a new terminal. Existing shells and aliases can still select another command. Use <code>type -a ocx</code> on POSIX, or <code>Get-Command ocx -All</code> and <code>where.exe ocx</code> on Windows to check.</p>
+        <p>Remove the terminal command here before uninstalling Desktop. Removing it keeps your off choice for the next launch.</p>
+      </div>
+    </div>
+  </main>
+  <script src="cli.js"></script>
+</body>
+</html>

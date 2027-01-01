@@ -100,10 +100,6 @@ describe("policy execution (RI-05)", () => {
     expect(trace.candidates[1]!.exclusions[0]!.code).toBe("capability-unsatisfied");
     expect(trace.selected.provider).toBe("a");
     expect(trace.selected.model).toBe("m1");
-    // RI-06/07/08: unknown health/quota/cost under the default "penalize"
-    // policy folds penalized floors into the score. #1837: optimize.latency is now
-    // actually spent, and an unmeasured candidate takes the neutral 0.5 rather than
-    // having its weight fall through into configuredPriority.
     expect(trace.candidates[0]!.score).toMatchObject({
       components: { configuredPriority: 1, health: 0.3, quota: 0.3, cost: 0.3, latency: 0.5 },
     });
@@ -132,6 +128,35 @@ describe("policy execution (RI-05)", () => {
     expect(route.routeKind).toBe("policy");
     expect(route.providerName).toBe("a");
     expect(route.modelId).toBe("m1");
+  });
+
+  test("policy and combo targets keep their exact model when a display name could re-decode it", () => {
+    const base = baseConfig();
+    const config = baseConfig({
+      providers: {
+        ...base.providers,
+        other: {
+          adapter: "openai-chat",
+          baseUrl: "https://other.example/v1",
+          apiKey: "ko",
+          modelDisplayNames: { "a/b": "Display-only A/B" },
+        },
+      },
+      combos: { exactcombo: { strategy: "failover", targets: [{ provider: "other", model: "a-b" }] } },
+      routingProfiles: {
+        exact: {
+          candidates: [{ provider: "other", model: "a-b" }],
+          unknownEvidence: { capability: "penalize", health: "penalize", quota: "penalize", cost: "penalize" },
+        },
+      },
+    });
+    expect(routeModel(config, "other/a-b").modelId).toBe("a/b");
+    const policy = routeModel(config, "policy/exact");
+    expect(policy.modelId).toBe("a-b");
+    expect(policy.routeDecision!.selected.model).toBe("a-b");
+    const combo = routeModel(config, "combo/exactcombo");
+    expect(combo.modelId).toBe("a-b");
+    expect(combo.combo!.target.model).toBe("a-b");
   });
 
   test("existing explicit, combo, native and default routes are unchanged", () => {
@@ -219,7 +244,6 @@ describe("policy execution (RI-05)", () => {
     // No image in the request: the request requirement is absent; b is eligible.
     const plain = routeModel(config, "policy/image");
     expect(plain.providerName).toBe("b");
-    // Image request: b's modalities are text-only -> excluded.
     expect(() => routeModel(config, "policy/image", { imageInputRequired: true })).toThrow(NoEligiblePolicyCandidateError);
   });
 
@@ -286,11 +310,9 @@ describe("policy execution (RI-05)", () => {
     };
     expect(evidenceFromBody(chat)).toEqual({ imageInputRequired: true });
 
-    // Tools remain a top-level signal.
     expect(evidenceFromBody({ model: "policy/t", tools: [{ type: "function", function: { name: "f" } }] }))
       .toEqual({ toolsRequired: true });
 
-    // Plain text-only bodies produce no evidence.
     expect(evidenceFromBody({
       model: "policy/x",
       input: [{ role: "user", type: "message", content: [{ type: "input_text", text: "hi" }] }],

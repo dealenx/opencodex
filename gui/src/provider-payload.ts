@@ -1,3 +1,10 @@
+import { canConfigureResponsesReasoningReplay } from "./responses-reasoning-replay";
+
+// Only the known vLLM mismatch has these remedies. A model override alone is not a mismatch.
+export function vllmAdapterMismatch(name: string, adapter: unknown, catalogAdapter: string | undefined) {
+  return name === "vllm" && adapter === "openai-responses" && catalogAdapter === "openai-chat";
+}
+
 export interface ProviderPayloadForm {
   name: string;
   adapter: string;
@@ -8,9 +15,13 @@ export interface ProviderPayloadForm {
   apiKeyTransport?: "x-api-key" | "bearer";
   defaultModel: string;
   allowPrivateNetwork?: boolean;
+  preserveResponsesReasoningContent?: boolean;
+  googleMode?: "vertex";
+  project?: string;
+  location?: string;
 }
 
-export interface ProviderPostPreset {
+interface ProviderPostPreset {
   id: string;
   codexAccountMode?: "direct" | "pool";
   provider?: ProviderPayload;
@@ -57,7 +68,7 @@ export function openAiAccountProviderState(
   return provider.disabled === true ? "disabled" : "ready";
 }
 
-export type CodexPresetDescriptionKey = "prov.openaiPoolDesc" | "prov.openaiDirectDesc";
+type CodexPresetDescriptionKey = "prov.openaiPoolDesc" | "prov.openaiDirectDesc";
 
 export function isReservedCodexForwardPreset(preset: ProviderPostPreset): boolean {
   return preset.id === "openai";
@@ -78,6 +89,11 @@ export interface ProviderPayload {
   authMode?: "key" | "forward" | "oauth";
   codexAccountMode?: "pool" | "direct";
   allowPrivateNetwork?: boolean;
+  preserveResponsesReasoningContent?: boolean;
+  googleMode?: "vertex";
+  project?: string;
+  location?: string;
+  liveModels?: boolean;
 }
 
 export function buildProviderPayload(form: ProviderPayloadForm): ProviderPayload {
@@ -88,6 +104,12 @@ export function buildProviderPayload(form: ProviderPayloadForm): ProviderPayload
 
   if (form.responsesPath?.trim()) {
     provider.responsesPath = form.responsesPath.trim();
+  }
+  if (form.adapter.trim() === "google" && form.googleMode === "vertex") {
+    provider.googleMode = "vertex";
+    provider.liveModels = false;
+    if (form.project?.trim()) provider.project = form.project.trim();
+    if (form.location?.trim()) provider.location = form.location.trim();
   }
   if (form.authMode === "key" || form.authMode === "forward") {
     provider.authMode = form.authMode;
@@ -103,6 +125,9 @@ export function buildProviderPayload(form: ProviderPayloadForm): ProviderPayload
   }
   if (form.allowPrivateNetwork) {
     provider.allowPrivateNetwork = true;
+  }
+  if (canConfigureResponsesReasoningReplay(form) && form.preserveResponsesReasoningContent === true) {
+    provider.preserveResponsesReasoningContent = true;
   }
 
   return provider;
@@ -129,7 +154,7 @@ function buildReservedProviderPostBody(
 }
 
 /** Stable i18n keys for OpenAI enable failures (no hardcoded UI English). */
-export type OpenAiEnableErrorKey =
+type OpenAiEnableErrorKey =
   | "codexAuth.enableOpenaiFailed"
   | "codexAuth.openaiPresetLoadFailed"
   | "codexAuth.openaiPresetUnavailable";

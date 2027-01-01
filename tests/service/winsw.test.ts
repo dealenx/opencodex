@@ -3,10 +3,12 @@ import { buildWinswXml, ensureWinswBinary, parseWinswStatus, probeScmRegistratio
 import { parseServiceArgs, serviceInstallArgs, serviceReinstallArgs } from "../../src/service";
 import { loadServiceTokenFromFile } from "../../src/lib/service-secrets";
 import { getConfigDir } from "../../src/config";
-import { mkdtempSync, readFileSync, writeFileSync} from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { isSupervisedServiceChild } from "../../src/service/service-child-ownership";
 
 const entry = { bun: "C:\\OpenCodex\\bun.exe", bunRuntimeSource: "bundled" as const, cli: "C:\\Open Codex\\cli & co\\index.ts" };
 
@@ -36,7 +38,6 @@ describe("winsw xml", () => {
     expect(xml).toContain("<domain>WORKGROUP</domain>");
     expect(xml).toContain("<user>jun</user>");
     expect(xml).toContain("<allowservicelogon>true</allowservicelogon>");
-    // v2 schema uses domain/user; v3's <username> must not appear, nor any password.
     expect(xml).not.toContain("<username>");
     expect(xml).not.toContain("<password>");
     expect(xml.toLowerCase()).not.toContain("localsystem");
@@ -46,11 +47,19 @@ describe("winsw xml", () => {
     const xml = buildWinswXml(entry, env);
 
     expect(xml).toContain('<env name="OCX_SERVICE" value="1"/>');
+    expect(xml).toContain('<env name="OCX_SERVICE_MANAGED" value="1"/>');
+    expect(isSupervisedServiceChild({
+      OCX_SERVICE: winswEnvValue(xml, "OCX_SERVICE") ?? undefined,
+      OCX_SERVICE_MANAGED: winswEnvValue(xml, "OCX_SERVICE_MANAGED") ?? undefined,
+    }, {
+      platform: "win32",
+      parentPid: () => { throw new Error("parent inspection must not run"); },
+      processCommandLine: () => { throw new Error("parent inspection must not run"); },
+    })).toBe(true);
     expect(xml).toContain('<env name="OCX_API_TOKEN_FILE"');
     expect(xml).toContain('<env name="PATH" value="C:\\bin;C:\\tools &amp; more"/>');
     expect(winswEnvValue(xml, "CODEX_SQLITE_HOME")).toBe("C:\\Users\\jun\\.codex-sqlite");
     expect(winswEnvValue(xml, "OPENCODEX_HOME")).toBe(getConfigDir());
-    // Token VALUES never land in the XML — only file pointers / non-secret budgets.
     expect(xml).not.toContain("OPENCODEX_API_AUTH_TOKEN");
     expect(xml).not.toContain("OPENCODEX_ADMIN_AUTH_TOKEN");
   });
@@ -90,6 +99,34 @@ describe("winsw xml", () => {
     expect(xml).toContain('<log mode="roll-by-size">');
     expect(xml).toContain(`<id>${WINSW_SERVICE_ID}</id>`);
   });
+  test("uses the canonical default Codex home when ~/.codex is a junction", () => {
+    const root = mkdtempSync(join(tmpdir(), "ocx-winsw-junction-"));
+    const physical = join(root, "physical-codex-home");
+    const alias = join(root, ".codex");
+    try {
+      mkdirSync(physical, { recursive: true });
+      // Directory symlinks are junctions on Windows and the same realpath case on POSIX.
+      symlinkSync(physical, alias, process.platform === "win32" ? "junction" : "dir");
+      const expected = realpathSync(physical);
+      const source = [
+        `const { buildWinswXml } = await import(${JSON.stringify(new URL("../../src/lib/winsw.ts", import.meta.url).href)});`,
+        // Run with HOME set before Bun starts so its homedir resolver targets only this fixture.
+        // Remove the test preload's explicit CODEX_HOME pin to exercise the default resolver.
+        "delete process.env.CODEX_HOME;",
+        `process.stdout.write(buildWinswXml(${JSON.stringify(entry)}, process.env, 10100));`,
+      ].join("\n");
+      const xml = execFileSync(process.execPath, ["-e", source], {
+        cwd: process.cwd(),
+        env: { ...process.env, HOME: root, USERPROFILE: root, CODEX_HOME: "" },
+        encoding: "utf8",
+      });
+      expect(winswEnvValue(xml, "CODEX_HOME")).toBe(expected);
+      expect(winswEnvValue(xml, "CODEX_HOME")).not.toBe(alias);
+    } finally {
+      removeTreeWithRetry(root);
+    }
+  });
+
   test("honors OCX_BAKE_PORT when building WinSW arguments", () => {
     const xml = buildWinswXml(entry, { ...env, OCX_BAKE_PORT: "14444" });
     expect(xml).toContain("start --port 14444");
@@ -120,7 +157,6 @@ describe("winsw status parsing", () => {
     expect(parseWinswStatus("Started")).toBe("started");
     expect(parseWinswStatus("Stopped")).toBe("stopped");
     expect(parseWinswStatus("NonExistent")).toBe("nonexistent");
-    // Unparseable output is NOT proof of absence — callers fail closed on "unknown".
     expect(parseWinswStatus("garbage")).toBe("unknown");
   });
 });
@@ -161,17 +197,14 @@ describe("winsw fail-closed lifecycle", () => {
   test("SCM probe distinguishes registered / confirmed-absent / query-failure", () => {
     // Query succeeds → registration exists.
     expect(probeScmRegistration(() => "STATE : 4 RUNNING")).toBe(true);
-    // Exit 1060 (or its stderr form) is the ONLY proof of absence.
     expect(probeScmRegistration(() => { const e = new Error("fail") as Error & { status: number }; e.status = 1060; throw e; })).toBe(false);
     expect(probeScmRegistration(() => { const e = new Error("fail") as Error & { status: number; stderr: string }; e.status = 1; e.stderr = "[SC] OpenService FAILED 1060:"; throw e; })).toBe(false);
     // sc.exe can channel the 1060 line on STDOUT (observed in service-lifecycle CI) —
     // every captured stream must be scanned, not just stderr.
     expect(probeScmRegistration(() => { const e = new Error("fail") as Error & { status: number; stdout: string }; e.status = 1; e.stdout = "[SC] OpenService FAILED 1060:"; throw e; })).toBe(false);
-    // Localized output with Bun's low-byte status still proves absence via textual 1060.
     expect(probeScmRegistration(() => { const e = new Error("fail") as Error & { status: number; stdout: string }; e.status = 36; e.stdout = "[SC] EnumQueryServicesStatus:OpenService FALHA 1060: ..."; throw e; })).toBe(false);
     expect(probeScmRegistration(() => { const e = new Error("fail") as Error & { status: number; stderr: string }; e.status = 36; e.stderr = "[SC] OpenService 1060: 지정된 서비스가 ..."; throw e; })).toBe(false);
     expect(probeScmRegistration(() => { const e = new Error("<localized> 1060") as Error & { status: number }; e.status = 1; throw e; })).toBe(false);
-    // Access denied / missing sc.exe / any other failure → error, never absence.
     expect(probeScmRegistration(() => { const e = new Error("Acesso negado") as Error & { status: number; stderr: string }; e.status = 5; e.stderr = "[SC] OpenSCManager FALHA 5: Acesso negado."; throw e; })).toBe("error");
     expect(probeScmRegistration(() => { throw new Error("spawn sc.exe ENOENT"); })).toBe("error");
   });
@@ -182,7 +215,6 @@ describe("winsw fail-closed lifecycle", () => {
     expect(fn).toContain("!existsSync(winswExePath())");
     expect(fn).toContain("probeScmRegistration()");
     expect(fn).toContain('["delete", WINSW_SERVICE_ID]');
-    // An unverifiable registration (probe "error") must abort, not silently succeed.
     expect(fn).toContain('probe === "error"');
     expect(fn).toContain("Uninstall aborted");
   });
@@ -228,15 +260,17 @@ describe("winsw install flow", () => {
 
 describe("service backend CLI parsing", () => {
   test("install --native selects the native backend", () => {
-    expect(parseServiceArgs(["install", "--native"])).toEqual({ sub: "install", backend: "native", invalid: [] });
+    expect(parseServiceArgs(["install", "--native"])).toEqual({ sub: "install", backend: "native", invalid: [], json: false });
   });
 
   test("bare service defaults to install with no backend override", () => {
-    expect(parseServiceArgs([])).toEqual({ sub: "install", backend: null, invalid: [] });
+    expect(parseServiceArgs([])).toEqual({ sub: "install", backend: null, invalid: [], json: false });
   });
 
-  test("restart aliases the existing no-admin repair path", () => {
-    expect(parseServiceArgs(["restart"])).toEqual({ sub: "repair", backend: null, invalid: [] });
+  test("restart is its own verb: parsed like repair, no backend flag, no admin path", () => {
+    // `restart` used to alias `repair`; since repair became a no-op on a healthy launchd job,
+    // `restart` carries its own verb so the darwin path can kickstart the unchanged job.
+    expect(parseServiceArgs(["restart"])).toEqual({ sub: "restart", backend: null, invalid: [], json: false });
   });
 
   test("--scheduler and unknown flags are recognized separately", () => {
@@ -254,9 +288,6 @@ describe("service backend CLI parsing", () => {
 });
 
 describe("service refresh args", () => {
-  // 260804 #970: the post-update refresh must NOT re-register. `repair` reads the
-  // installed backend itself, so it is backend-agnostic AND needs no elevation on
-  // Windows scheduler installs, where `install` always reaches `schtasks /create`.
   test("the update refresh uses repair, not a backend-specific install", () => {
     expect(serviceReinstallArgs()).toEqual(["service", "repair"]);
   });

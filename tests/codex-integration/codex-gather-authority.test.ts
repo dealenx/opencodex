@@ -1,15 +1,24 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
+  augmentRoutedModelsWithRegistryOpenAiApiRows,
   clearGatherRoutedModelsInflight,
   gatherRoutedModels,
 } from "../../src/codex/catalog";
-import { clearModelCache } from "../../src/codex/model-cache";
+import { captureProviderGather, type CatalogGatherProviderModelOutcome } from "../../src/codex/catalog/gather-capture";
+import { buildModelsRequest, OAUTH_PROVIDERS } from "../../src/oauth";
+import { saveCredential } from "../../src/oauth/store";
+import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { clearModelCache, expireModelCache, getProviderDiscoveryStatus, getStaleCached } from "../../src/codex/model-cache";
 import { PROVIDER_REGISTRY, type ProviderModelDiscoverySpec } from "../../src/providers/registry";
 import type { OcxConfig } from "../../src/types";
 import { withStubbedProviderFetch } from "../helpers/catalog-provider-fetch";
 import { withRegistryDiscovery } from "../helpers/provider-registry-discovery";
+import { forgetLiveModelRows } from "../helpers/forget-live-model-rows";
 
 const originalFetch = globalThis.fetch;
 
@@ -46,7 +55,90 @@ const strictDiscovery: ProviderModelDiscoverySpec = {
 afterEach(() => {
   globalThis.fetch = originalFetch;
   clearModelCache();
+  forgetLiveModelRows();
   clearGatherRoutedModelsInflight();
+});
+
+describe("canonical OpenAI API discovery authority", () => {
+  const provider = "openai-apikey";
+  const registryIds = PROVIDER_REGISTRY.find(entry => entry.id === provider)!.models!;
+
+  function apiConfig(liveModels: boolean): OcxConfig {
+    return withStubbedProviderFetch({
+      port: 10100,
+      defaultProvider: provider,
+      providers: {
+        [provider]: {
+          adapter: "openai-responses", baseUrl: "https://api.openai.com/v1", apiKey: "fixture-key",
+          allowPrivateNetwork: true, liveModels,
+          models: ["gpt-configured-only"], retainModels: ["gpt-retained-only"],
+        },
+      },
+    });
+  }
+
+  async function gather(config: OcxConfig, state: CatalogGatherProviderModelOutcome["state"]) {
+    const outcomes: CatalogGatherProviderModelOutcome[] = [];
+    const rows = await gatherRoutedModels(config, { providerModelOutcomes: outcomes });
+    expect(outcomes).toEqual([{ provider, state }]);
+    return rows.filter(row => row.provider === provider);
+  }
+
+  test("a failed OpenAI refresh and its cooldown keep the last live row and its metadata", async () => {
+    const config = apiConfig(true);
+    const live = { id: "gpt-future", owned_by: "fixture-owner", context_length: 98_304, max_output_tokens: 8_192 };
+    let fetches = 0;
+    globalThis.fetch = (async () => {
+      fetches++;
+      return fetches === 1 ? Response.json({ data: [live] }) : new Response(null, { status: 503 });
+    }) as typeof fetch;
+
+    const expectedRow = {
+      provider, id: live.id, owned_by: live.owned_by,
+      contextWindow: live.context_length, maxOutputTokens: live.max_output_tokens,
+    };
+    const expectedIds = [...registryIds, live.id, "gpt-retained-only"].sort();
+    async function expectRoster(state: CatalogGatherProviderModelOutcome["state"], expectedFetches: number) {
+      const rows = await gather(config, state);
+      expect(fetches).toBe(expectedFetches);
+      expect(rows.map(row => row.id).sort()).toEqual(expectedIds);
+      expect(rows.find(row => row.id === live.id)).toMatchObject(expectedRow);
+      expect(rows.some(row => row.id === "gpt-configured-only")).toBe(false);
+    }
+
+    await expectRoster("authoritative", 1);
+    await expectRoster("authoritative", 1);
+    expect(expireModelCache(provider)).toBe(true);
+    await expectRoster("degraded", 2);
+    await expectRoster("degraded", 2);
+    expect(getProviderDiscoveryStatus(provider)).toEqual({ status: "failed", reason: "http", httpStatus: 503 });
+    expect(getStaleCached(provider)).toContainEqual(expect.objectContaining(expectedRow));
+  });
+
+  test("cold OpenAI failure and static mode keep explicit ids and registry metadata", async () => {
+    let fetches = 0;
+    globalThis.fetch = (async () => {
+      fetches++;
+      return new Response(null, { status: 503 });
+    }) as typeof fetch;
+
+    const retained = "gpt-retained-only";
+    const configuredOnly = "gpt-configured-only";
+    const registryMetadata = { contextWindow: 1_050_000, maxInputTokens: 922_000 };
+    const fallback = await gather(apiConfig(true), "degraded");
+    expect(fallback.map(row => row.id).sort()).toEqual([...registryIds, configuredOnly, retained].sort());
+    expect(fallback.find(row => row.id === "gpt-6-astra")).toMatchObject(registryMetadata);
+    expect(fetches).toBe(1);
+    expect(getProviderDiscoveryStatus(provider)).toEqual({ status: "failed", reason: "http", httpStatus: 503 });
+    expect(getStaleCached(provider)).toBeNull();
+
+    const staticRows = await gather(apiConfig(false), "authoritative");
+    expect(staticRows.map(row => row.id).sort()).toEqual([...registryIds, configuredOnly, retained].sort());
+    expect(staticRows.find(row => row.id === "gpt-6-astra")).toMatchObject(registryMetadata);
+    expect(fetches).toBe(1);
+    expect(getProviderDiscoveryStatus(provider)).toBeUndefined();
+    expect(getStaleCached(provider)).toBeNull();
+  });
 });
 
 describe("catalog gather discovery-policy authority", () => {
@@ -245,6 +337,142 @@ describe("catalog gather discovery-policy authority", () => {
     }
   });
 
+  test("refreshing Copilot gathers for different accounts on the same host cannot share a flight", async () => {
+    const previous = { HOME: process.env.HOME, OPENCODEX_HOME: process.env.OPENCODEX_HOME, CODEX_HOME: process.env.CODEX_HOME };
+    const root = mkdtempSync(join(tmpdir(), "ocx-copilot-gather-same-host-"));
+    process.env.HOME = join(root, "home");
+    process.env.OPENCODEX_HOME = join(root, "opencodex");
+    process.env.CODEX_HOME = join(root, "codex");
+    const firstStarted = deferred();
+    const firstResponse = deferred();
+    const pending: Promise<Awaited<ReturnType<typeof gatherRoutedModels>>>[] = [];
+    const calls: { url: string; authorization: string | null }[] = [];
+    const config: OcxConfig = {
+      modelCacheTtlMs: 0,
+      providers: {
+        "github-copilot": {
+          ...structuredClone(OAUTH_PROVIDERS["github-copilot"]!.providerConfig),
+          fetch: async (input, init) => {
+            const authorization = new Headers(init?.headers).get("authorization");
+            calls.push({ url: String(input), authorization });
+            if (calls.length === 1) {
+              firstStarted.resolve();
+              await firstResponse.promise;
+            }
+            return Response.json({ data: [{ id: authorization === "Bearer fixture-account-a" ? "account-a-model" : "account-b-model" }] });
+          },
+        },
+      },
+    };
+    try {
+      clearModelCache();
+      clearGatherRoutedModelsInflight();
+      await saveCredential("github-copilot", {
+        accountId: "account-a", access: "fixture-account-a", refresh: "fixture-refresh-a",
+        expires: Date.now() + 3_600_000, apiBaseUrl: "https://api.githubcopilot.com",
+      });
+      pending.push(gatherRoutedModels(config));
+      await firstStarted.promise;
+
+      await saveCredential("github-copilot", {
+        accountId: "account-b", access: "fixture-account-b", refresh: "fixture-refresh-b",
+        expires: Date.now() + 3_600_000, apiBaseUrl: "https://api.githubcopilot.com",
+      });
+      pending.push(gatherRoutedModels(config));
+      await Bun.sleep(20);
+      firstResponse.resolve();
+      const [first, second] = await Promise.all(pending);
+
+      expect(calls.map(call => call.authorization)).toEqual(["Bearer fixture-account-a", "Bearer fixture-account-b"]);
+      expect(first!.map(model => model.id)).toEqual(["account-a-model"]);
+      expect(second!.map(model => model.id)).toEqual(["account-b-model"]);
+    } finally {
+      firstResponse.resolve();
+      await Promise.allSettled(pending);
+      clearGatherRoutedModelsInflight();
+      clearModelCache();
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      removeTreeWithRetry(root);
+    }
+  });
+
+  test("refreshing Copilot gathers on different account hosts cannot share a flight", async () => {
+    const previous = { HOME: process.env.HOME, OPENCODEX_HOME: process.env.OPENCODEX_HOME, CODEX_HOME: process.env.CODEX_HOME };
+    const root = mkdtempSync(join(tmpdir(), "ocx-copilot-gather-authority-"));
+    process.env.HOME = join(root, "home");
+    process.env.OPENCODEX_HOME = join(root, "opencodex");
+    process.env.CODEX_HOME = join(root, "codex");
+    const firstStarted = deferred();
+    const firstResponse = deferred();
+    const pending: Promise<Awaited<ReturnType<typeof gatherRoutedModels>>>[] = [];
+    const calls: { url: string; authorization: string | null }[] = [];
+    const config: OcxConfig = {
+      modelCacheTtlMs: 0,
+      providers: {
+        "github-copilot": {
+          ...structuredClone(OAUTH_PROVIDERS["github-copilot"]!.providerConfig),
+          fetch: async (input, init) => {
+            const url = String(input);
+            calls.push({ url, authorization: new Headers(init?.headers).get("authorization") });
+            if (calls.length === 1) {
+              firstStarted.resolve();
+              await firstResponse.promise;
+            }
+            return Response.json({ data: [{ id: url === "https://api.githubcopilot.com/models" ? "account-a-model" : "account-b-model" }] });
+          },
+        },
+      },
+    };
+    try {
+      clearModelCache();
+      clearGatherRoutedModelsInflight();
+      await saveCredential("github-copilot", {
+        accountId: "account-a", access: "fixture-account-a", refresh: "fixture-refresh-a",
+        expires: Date.now() + 3_600_000, apiBaseUrl: "https://api.githubcopilot.com",
+      });
+      const provider = config.providers["github-copilot"]!;
+      const captureA = captureProviderGather("github-copilot", provider, { kind: "refreshing" });
+      const devUrlA = buildModelsRequest(provider, undefined, "github-copilot").url;
+      pending.push(gatherRoutedModels(config));
+      await firstStarted.promise;
+
+      await saveCredential("github-copilot", {
+        accountId: "account-b", access: "fixture-account-b", refresh: "fixture-refresh-b",
+        expires: Date.now() + 3_600_000, apiBaseUrl: "https://api.business.githubcopilot.com",
+      });
+      const captureB = captureProviderGather("github-copilot", provider, { kind: "refreshing" });
+      const devUrlB = buildModelsRequest(provider, undefined, "github-copilot").url;
+      pending.push(gatherRoutedModels(config));
+      await Bun.sleep(20);
+      firstResponse.resolve();
+      const [first, second] = await Promise.all(pending);
+
+      expect(calls).toEqual([
+        { url: "https://api.githubcopilot.com/models", authorization: "Bearer fixture-account-a" },
+        { url: "https://api.business.githubcopilot.com/models", authorization: "Bearer fixture-account-b" },
+      ]);
+      expect(first!.map(model => model.id)).toEqual(["account-a-model"]);
+      expect(second!.map(model => model.id)).toEqual(["account-b-model"]);
+      expect(captureA.request.url).toBe(devUrlA);
+      expect(captureA.policy.finalUrl).toBe(devUrlA);
+      expect(captureB.request.url).toBe(devUrlB);
+      expect(captureB.policy.finalUrl).toBe(devUrlB);
+    } finally {
+      firstResponse.resolve();
+      await Promise.allSettled(pending);
+      clearGatherRoutedModelsInflight();
+      clearModelCache();
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      removeTreeWithRetry(root);
+    }
+  });
+
   /**
    * The general form of the same defect, found after credentials were fixed.
    *
@@ -364,4 +592,90 @@ describe("catalog gather discovery-policy authority", () => {
       clearModelCache("or-flight");
     }
   });
+});
+
+
+test("overlapping gathers with different explicit capability declarations stay isolated", async () => {
+  clearModelCache("together");
+  clearGatherRoutedModelsInflight();
+  const arrived = [deferred(), deferred()];
+  const release = deferred();
+  let count = 0;
+  globalThis.fetch = (async () => {
+    const index = count++;
+    arrived[index]?.resolve();
+    await release.promise;
+    return Response.json({ data: [{ id: `cap-model-${index}` }] });
+  }) as typeof fetch;
+  const a = togetherConfig();
+  const b = togetherConfig();
+  a.providers.together!.modelCapabilities = { model: { contextTier: "default" } };
+  b.providers.together!.modelCapabilities = { model: { contextTier: "long_context" } };
+  const first = gatherRoutedModels(a);
+  let second: ReturnType<typeof gatherRoutedModels> | undefined;
+  try {
+    await arrived[0]!.promise;
+    second = gatherRoutedModels(b);
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([arrived[1]!.promise, new Promise<never>((_resolve, reject) => {
+        timeout = setTimeout(() => reject(new Error("second capability gather joined the first flight")), 10_000);
+      })]);
+    } finally {
+      if (timeout !== undefined) clearTimeout(timeout);
+    }
+    expect(count).toBe(2);
+    release.resolve();
+    const [firstRows, secondRows] = await Promise.all([first, second]);
+    expect(firstRows.some(row => row.id === "cap-model-0")).toBe(true);
+    expect(secondRows.some(row => row.id === "cap-model-1")).toBe(true);
+  } finally {
+    release.resolve();
+    await Promise.allSettled([first, ...(second ? [second] : [])]);
+  }
+}, 20_000);
+
+function openAiApiCatalogConfig(overrides: Record<string, unknown> = {}): OcxConfig {
+  return {
+    port: 10100,
+    defaultProvider: "openai-apikey",
+    providers: {
+      "openai-apikey": {
+        adapter: "openai-responses",
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: "sk-test",
+        ...overrides,
+      },
+    },
+  };
+}
+
+
+describe("OpenAI API trusted catalog augmentation", () => {
+  const exactIds = [
+    "gpt-5.5", "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
+    "gpt-5.6-sol-pro", "gpt-5.6-terra-pro", "gpt-5.6-luna-pro",
+    "daybreak-red-latest", "daybreak-blue-latest",
+    "gpt-6-astra", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna",
+  ];
+
+  test("rebuilds known rows from the registry and keeps live models it does not list", () => {
+    const rows = augmentRoutedModelsWithRegistryOpenAiApiRows([
+      { provider: "openai-apikey", id: "gpt-5.6-sol", contextWindow: 1, maxInputTokens: 1, inputModalities: ["text"], reasoningEfforts: ["low"], owned_by: "live" },
+      { provider: "openai-apikey", id: "gpt-future", contextWindow: 32_768 },
+      { provider: "openai", id: "gpt-5.6-sol", contextWindow: 372_000 },
+    ], openAiApiCatalogConfig());
+
+    expect(rows.filter(row => row.provider === "openai-apikey").map(row => row.id)).toEqual([...exactIds, "gpt-future"]);
+    expect(rows.find(row => row.id === "gpt-future")?.contextWindow).toBe(32_768);
+    expect(rows.find(row => row.provider === "openai-apikey" && row.id === "gpt-5.6-sol")).toMatchObject({
+      contextWindow: 1_050_000,
+      maxInputTokens: 922_000,
+      maxOutputTokens: 128_000,
+      inputModalities: ["text", "image"],
+      reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+    });
+    expect(rows.find(row => row.provider === "openai" && row.id === "gpt-5.6-sol")?.contextWindow).toBe(372_000);
+  });
+
 });

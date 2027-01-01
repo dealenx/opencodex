@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { collapseAntigravityPublicModels } from "../../providers/antigravity-effort-families";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
@@ -28,13 +29,15 @@ import {
   targetKey,
 } from "../../combos";
 import type { NormalizedComboConfig } from "../../combos/types";
+import { comboHasSpeedPolicy } from "../../combos/speed";
+import { comboAdvertisesEffortUnion, comboAdvertisesMaxContextWindow, unionEfforts, unionStrings } from "../../combos/capability-policy";
 import { providerDestinationResolvedError } from "../../lib/destination-policy";
 import { redactSecretString } from "../../lib/redact";
 import upstreamModelsSnapshot from "../data/upstream-models.json";
 
 
 import { catalogModelSlug } from "./parsing";
-import type { CatalogModel } from "./parsing";
+import type { CatalogModel, RawEntry } from "./parsing";
 
 export const openAiApiCollisionWarnings = new Set<string>();
 
@@ -71,7 +74,7 @@ export function replaceLastComboCatalogOmissions(items: readonly ComboCatalogOmi
   lastComboCatalogOmissions = [...items];
 }
 
-export function intersectStrings(values: readonly string[][]): string[] {
+function intersectStrings(values: readonly string[][]): string[] {
   if (values.length === 0) return [];
   const rest = values.slice(1).map(value => new Set(value));
   return [...new Set(values[0])].filter(value => rest.every(set => set.has(value)));
@@ -82,17 +85,13 @@ export function intersectStrings(values: readonly string[][]): string[] {
  * resolver so the request path (src/combos/request.ts) cannot drift from what the
  * catalog advertised (#3108).
  */
-export function effectiveComboDefault(
+function effectiveComboDefault(
   configured: string | null | undefined,
   common: readonly string[],
 ): string | undefined {
   return resolveEffortAtOrBelow(configured, common);
 }
 
-/**
- * Classify a combo derivation failure. Returns `null` when the combo would catalog.
- * Callers that already know derivation failed can map the reason into diagnostics.
- */
 export function comboCatalogOmissionReason(
   combo: NormalizedComboConfig,
   members: readonly CatalogModel[],
@@ -112,11 +111,39 @@ export function comboCatalogOmissionReason(
     return "incomplete_metadata";
   }
 
-  const inputModalities = intersectStrings(
-    members.map(member => member.inputModalities ?? ["text"]),
-  );
+  const inputModalities = comboInputModalities(combo, members);
   if (inputModalities.length === 0) return "incompatible_modalities";
   return null;
+}
+
+/** Union dispatch cannot verify video support on the selected wire. */
+function comboInputModalities(combo: NormalizedComboConfig, members: readonly CatalogModel[]): string[] {
+  const lists = members.map(member => member.inputModalities ?? ["text"]);
+  return combo.capabilityPolicy === "union"
+    ? unionStrings(lists).filter(modality => modality !== "video")
+    : intersectStrings(lists);
+}
+
+function comboSpeedCapabilities(
+  combo: NormalizedComboConfig,
+  members: readonly CatalogModel[],
+  decisionOwnsEffort: boolean,
+): Pick<CatalogModel, "supportsServiceTier" | "supportsUltraFastTier"> {
+  if (decisionOwnsEffort) return { supportsServiceTier: false };
+  if (comboHasSpeedPolicy(combo.targets)) {
+    const supportsServiceTier = combo.targets.some((target, index) =>
+      target.speedTiers?.includes("fast") && members[index]?.supportsServiceTier === true);
+    const supportsUltraFastTier = combo.targets.some((target, index) =>
+      target.speedTiers?.includes("ultrafast") && members[index]?.supportsUltraFastTier === true);
+    return { supportsServiceTier, ...(supportsUltraFastTier ? { supportsUltraFastTier: true } : {}) };
+  }
+  if (members.every(member => member.supportsServiceTier === true)) {
+    return {
+      supportsServiceTier: true,
+      ...(members.every(member => member.supportsUltraFastTier === true) ? { supportsUltraFastTier: true } : {}),
+    };
+  }
+  return members.some(member => member.supportsServiceTier === false) ? { supportsServiceTier: false } : {};
 }
 
 export function deriveComboCatalogModel(
@@ -126,9 +153,7 @@ export function deriveComboCatalogModel(
 ): CatalogModel | null {
   if (comboCatalogOmissionReason(combo, members) !== null) return null;
 
-  const derivedInputModalities = intersectStrings(
-    members.map(member => member.inputModalities ?? ["text"]),
-  );
+  const derivedInputModalities = comboInputModalities(combo, members);
   const inputModalities = combo.imageInput === "disabled"
     ? derivedInputModalities.filter(modality => modality !== "image")
     : derivedInputModalities;
@@ -146,35 +171,58 @@ export function deriveComboCatalogModel(
   const advertisedLadders = combo.reasoningEffortMode === "adaptive"
     ? knownLadders.filter(ladder => ladder.length > 0)
     : knownLadders;
-  const reasoningEfforts = advertisedLadders.length === 0
+  // The JEV decision owns effort in decide mode, so the picker has no effort control.
+  // Client mode keeps the ladder from ordinary Combo policy.
+  const decisionOwnsEffort = combo.strategy === "jev" && combo.jevEffortMode !== "client";
+  const reasoningEfforts = decisionOwnsEffort || advertisedLadders.length === 0
     ? []
-    : intersectStrings(advertisedLadders);
-  const contextWindow = Math.min(...members.map(member => member.contextWindow!));
+    : comboAdvertisesEffortUnion(combo.capabilityPolicy, combo.reasoningEffortMode)
+      ? unionEfforts(advertisedLadders)
+      : intersectStrings(advertisedLadders);
+  const useMaxContextWindow = comboAdvertisesMaxContextWindow(combo.capabilityPolicy, combo.contextWindowPolicy);
+  const contextWindow = useMaxContextWindow
+    ? Math.max(...members.map(member => member.contextWindow!))
+    : Math.min(...members.map(member => member.contextWindow!));
   const limitingMembers = members.filter(member => member.contextWindow === contextWindow);
   const hasLimitingContextCapMetadata = limitingMembers.some(
     member => typeof member.contextCapped === "boolean",
   );
-  // A combo is cap-limited only when every member defining its effective minimum was
-  // itself reduced by a provider cap. An uncapped member at the same minimum means the
+  // A combo is cap-limited only when every member defining its effective window was
+  // itself reduced by a provider cap. An uncapped member at the same window means the
   // combo would have the same window even without the cap.
   const contextCapped = limitingMembers.every(member => member.contextCapped === true);
-  const maxInputTokens = Math.min(
-    contextWindow,
-    ...members.map(member => member.maxInputTokens ?? member.contextWindow!),
-  );
+  const maxInputTokens = useMaxContextWindow
+    ? Math.min(
+      contextWindow,
+      Math.max(...limitingMembers.map(member => member.maxInputTokens ?? member.contextWindow!)),
+    )
+    : Math.min(
+      contextWindow,
+      ...members.map(member => member.maxInputTokens ?? member.contextWindow!),
+    );
   const knownMaxOutputTokens = members
     .map(member => member.maxOutputTokens)
     .filter((value): value is number => typeof value === "number" && value > 0);
   const maxOutputTokens = knownMaxOutputTokens.length === members.length
     ? Math.min(...knownMaxOutputTokens)
     : undefined;
-  const autoCompactTokenLimit = Math.min(
-    ...members.map(member => clampAutoCompactTokenLimit(
-      member.contextWindow!,
-      member.maxInputTokens,
-      member.autoCompactTokenLimit,
-    )),
-  );
+  const autoCompactTokenLimit = useMaxContextWindow
+    ? Math.min(
+      maxInputTokens,
+      Math.max(...limitingMembers.map(member => clampAutoCompactTokenLimit(
+        member.contextWindow!,
+        member.maxInputTokens,
+        member.autoCompactTokenLimit,
+      ))),
+    )
+    : Math.min(
+      maxInputTokens,
+      ...members.map(member => clampAutoCompactTokenLimit(
+        member.contextWindow!,
+        member.maxInputTokens,
+        member.autoCompactTokenLimit,
+      )),
+    );
   const defaultReasoningEffort = effectiveComboDefault(
     combo.defaultEffort,
     reasoningEfforts,
@@ -194,15 +242,13 @@ export function deriveComboCatalogModel(
     ...(combo.alias ? { alias: combo.alias } : {}),
     ...(combo.nativeAlias ? { nativeAlias: true } : {}),
     ...(combo.displayName ? { displayName: combo.displayName } : {}),
+    ...(combo.description ? { description: combo.description } : {}),
     ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
     ...(members.every(member => member.parallelToolCalls === true)
       ? { parallelToolCalls: true }
       : {}),
-    ...(members.every(member => member.supportsServiceTier === true)
-      ? { supportsServiceTier: true }
-      : members.some(member => member.supportsServiceTier === false)
-        ? { supportsServiceTier: false }
-        : {}),
+    ...comboSpeedCapabilities(combo, members, decisionOwnsEffort),
+    ...(members.some(member => member.webSearchToolType === "text") ? { webSearchToolType: "text" as const } : {}),
     ...(members.some(member => member.supportsReasoningSummaries === false) ? { supportsReasoningSummaries: false } : {}),
     // A combo is only as capable as its least capable member. One member that cannot honour
     // text.verbosity is enough to make the control a no-op for the whole combo, so the
@@ -216,13 +262,61 @@ export function deriveComboCatalogModel(
   };
 }
 
-export function safeCatalogWarningLabel(value: string): string {
+function safeCatalogWarningLabel(value: string): string {
   return redactSecretString(value)
     .replace(/[\u0000-\u001f\u007f]/g, "?")
     .slice(0, 200);
 }
 
-export function comboCatalogWarningSignature(
+/** Keep the first row of each slug and drop the rest. */
+function dedupeCatalogEntriesBySlug(models: RawEntry[]): RawEntry[] {
+  const seen = new Set<string>();
+  const out: RawEntry[] = [];
+  for (const entry of models) {
+    if (typeof entry.slug !== "string") {
+      out.push(entry);
+      continue;
+    }
+    if (seen.has(entry.slug)) continue;
+    seen.add(entry.slug);
+    out.push(entry);
+  }
+  return out;
+}
+
+/** Every slug this proxy writes into the Codex catalog must appear exactly once. */
+export function enforceCatalogSlugUniqueness(models: RawEntry[], warn: boolean): RawEntry[] {
+  const deduped = dedupeCatalogEntriesBySlug(models);
+  if (deduped.length === models.length) return models;
+  if (warn) {
+    // A dropped row that differs from the kept one means two emit paths disagree about the same
+    // slug's content. First-win still stands, but the operator needs to see WHICH slugs diverged
+    // instead of silently losing data. The baseline is the row the dedupe actually keeps — the
+    // FIRST occurrence — so the reported divergence is measured against what lands on disk.
+    const keptBySlug = new Map<string, RawEntry>();
+    for (const entry of models) {
+      if (typeof entry.slug !== "string" || keptBySlug.has(entry.slug)) continue;
+      keptBySlug.set(entry.slug, entry);
+    }
+    const divergentSlugs = new Set<string>();
+    for (const entry of models) {
+      if (typeof entry.slug !== "string") continue;
+      const kept = keptBySlug.get(entry.slug);
+      if (kept && kept !== entry && JSON.stringify(kept) !== JSON.stringify(entry)) {
+        divergentSlugs.add(entry.slug);
+      }
+    }
+    const divergentNote = divergentSlugs.size > 0
+      ? `; divergent content on: ${[...divergentSlugs].slice(0, 5).map(safeCatalogWarningLabel).join(", ")}${divergentSlugs.size > 5 ? ", …" : ""}`
+      : "";
+    console.warn(
+      `[opencodex] catalog sync dropped ${models.length - deduped.length} duplicate slug row(s), keeping the first occurrence of each slug (#4730)${divergentNote}.`,
+    );
+  }
+  return deduped;
+}
+
+function comboCatalogWarningSignature(
   combo: NormalizedComboConfig,
   members: readonly CatalogModel[],
 ): string {
@@ -246,7 +340,7 @@ export function comboCatalogWarningSignature(
   }).sort((a, b) => a.key.localeCompare(b.key)));
 }
 
-export function comboCatalogOmissionDetail(reason: ComboCatalogOmissionReason): string {
+function comboCatalogOmissionDetail(reason: ComboCatalogOmissionReason): string {
   return reason === "incompatible_modalities"
     ? "members have no common input modalities"
     : "member capabilities are incomplete";
@@ -318,6 +412,20 @@ export function exactComboCatalogSlugs(
     const comboDisabled = comboDisabledModelSelectors(id, raw ?? {})
       .some(selector => disabled.has(selector));
     return comboDisabled ? [] : [publicSlug];
+  }));
+}
+
+/** Current combo row descriptions by public catalog slug, for retained-row re-projection (#7229). */
+export function comboCatalogDescriptions(
+  config: Pick<OcxConfig, "combos" | "disabledModels">,
+): Map<string, string> {
+  const current = exactComboCatalogSlugs(config);
+  return new Map(listComboIds(config).flatMap(id => {
+    const raw = config.combos?.[id];
+    const alias = typeof raw?.alias === "string" ? raw.alias.trim() : "";
+    const publicSlug = alias || comboModelId(id);
+    const description = typeof raw?.description === "string" ? raw.description.trim() : "";
+    return description && current.has(publicSlug) ? [[publicSlug, description] as const] : [];
   }));
 }
 
@@ -425,6 +533,7 @@ export function resolveSlugAliasCollisions(goModels: CatalogModel[]): Set<Catalo
 }
 
 export function uniqueCatalogModelsForPublicList(goModels: CatalogModel[]): CatalogModel[] {
+  goModels = collapseAntigravityPublicModels(goModels);
   const collisionSkipped = resolveSlugAliasCollisions(goModels);
   const comboPublicSlugs = new Set(goModels
     .filter(model => model.provider === COMBO_NAMESPACE)
@@ -446,6 +555,7 @@ export function uniqueCatalogModelsForPublicList(goModels: CatalogModel[]): Cata
 }
 
 export function uniqueCatalogModelsForRawPublicList(goModels: CatalogModel[]): CatalogModel[] {
+  goModels = collapseAntigravityPublicModels(goModels);
   const publicId = (model: CatalogModel): string => model.alias ?? `${model.provider}/${model.id}`;
   const comboPublicIds = new Set(goModels
     .filter(model => model.provider === COMBO_NAMESPACE)

@@ -18,13 +18,14 @@ import {
   providerModelResponsesTerminalRepair,
   PROVIDER_REGISTRY,
 } from "../../src/providers/registry";
-import { createResponsesPassthroughAdapter as createResponsesPassthroughAdapterProduction } from "../../src/adapters/openai-responses";
+import { createResponsesPassthroughAdapter as createResponsesPassthroughAdapterProduction } from "../../src/adapters/openai-responses/passthrough";
 import { resolveWireProtocolOverride } from "../../src/server/adapter-resolve";
 import { handleResponses } from "../../src/server/responses/core";
 import { MAX_SYNTHESIZED_OUTPUT_ITEMS } from "../../src/server/responses-json-events";
 import type { ResponsesTerminalRepairScheduler } from "../../src/server/responses-terminal-repair";
 import { sendResponseToWebSocket } from "../../src/server/ws-bridge";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { withTestTranslatorBudget } from "../helpers/translator-budget";
 
 const createResponsesPassthroughAdapter = (...args: Parameters<typeof createResponsesPassthroughAdapterProduction>) =>
@@ -33,6 +34,13 @@ const createResponsesPassthroughAdapter = (...args: Parameters<typeof createResp
 const MODEL = "deepseek-v4-flash";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+let releaseSpendHome: (() => void) | undefined;
+
+// Direct physical dispatch needs the writer lease to prevent spend-ledger ownership failures.
+const takeSpendHome = (): void => { releaseSpendHome ??= acquireOwnedSpendHome(); };
+
+// Release before the next case so a failed dispatch cannot leave an ownership conflict.
+const dropSpendHome = (): void => { releaseSpendHome?.(); releaseSpendHome = undefined; };
 
 class ManualTerminalScheduler implements ResponsesTerminalRepairScheduler {
   private current = 0;
@@ -104,6 +112,12 @@ function deepseekReasoningProvider(): OcxProviderConfig {
 }
 
 describe("DeepSeek wire selection is scoped to the inbound protocol", () => {
+  test("restored Pro preserves native Responses and translated Chat dispatch", () => {
+    for (const inbound of ["responses", "chat", "anthropic"] as const) {
+      expect(resolveWireProtocolOverride("deepseek", "deepseek-v4-pro", deepseekProvider(), inbound).adapter)
+        .toBe(inbound === "responses" ? "openai-responses" : "openai-chat");
+    }
+  });
   test("a Responses inbound rides the native Responses wire", () => {
     const resolved = resolveWireProtocolOverride("deepseek", MODEL, deepseekProvider(), "responses");
     expect(resolved.adapter).toBe("openai-responses");
@@ -145,6 +159,7 @@ describe("DeepSeek wire selection is scoped to the inbound protocol", () => {
   test("the official DeepSeek Responses route opts into terminal repair", () => {
     const provider = deepseekProvider();
     expect(providerModelResponsesTerminalRepair("deepseek", provider, MODEL)).toEqual({ graceMs: 5_000 });
+    expect(providerModelResponsesTerminalRepair("deepseek", provider, "deepseek-v4-pro")).toEqual({ graceMs: 5_000 });
     expect(providerModelResponsesTerminalRepair("deepseek", provider, "deepseek-chat")).toBeUndefined();
     expect(providerModelResponsesTerminalRepair("custom-deepseek", provider, MODEL)).toBeUndefined();
   });
@@ -165,7 +180,10 @@ describe("DeepSeek wire selection is scoped to the inbound protocol", () => {
 
 describe("the inbound scope survives the handleResponses replay", () => {
   const originalFetch = globalThis.fetch;
-  afterEach(() => { globalThis.fetch = originalFetch; });
+  afterEach(() => {
+    dropSpendHome();
+    globalThis.fetch = originalFetch;
+  });
 
   function captureUpstreamRequests(): Array<{ url: string; body: Record<string, unknown> }> {
     const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
@@ -190,7 +208,8 @@ describe("the inbound scope survives the handleResponses replay", () => {
   ): Promise<{ url: string; body: Record<string, unknown> }> {
     const requests = captureUpstreamRequests();
     const config = { providers: { deepseek: deepseekProvider() } } as unknown as OcxConfig;
-    await handleResponses(
+    takeSpendHome();
+    const turn = await handleResponses(
       new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -203,6 +222,9 @@ describe("the inbound scope survives the handleResponses replay", () => {
         ...(inboundTransport === undefined ? {} : { inboundTransport }),
       },
     );
+    // The turn's body is a live stream. Releasing it here means no reader is still attached
+    // when the lease is dropped, which is what turns a finished case into a pending one.
+    await turn.body?.cancel();
     return requests[0] ?? { url: "", body: {} };
   }
 
@@ -221,8 +243,6 @@ describe("the inbound scope survives the handleResponses replay", () => {
   });
 
   test("a Codex WebSocket turn keeps real streaming upstream", async () => {
-    // The #875 bounded-JSON force is retired for deepseek: the documented terminal
-    // (response.completed, no [DONE]) closes the stream, so WS turns stream live.
     const request = await drive("responses", "websocket");
     expect(request.url).toBe("https://api.deepseek.com/responses");
     expect(request.body.stream).toBe(true);
@@ -233,7 +253,7 @@ describe("the inbound scope survives the handleResponses replay", () => {
     expect(request.body.stream).toBe(true);
   });
 
-  test("HTTP streams a DeepSeek delta before safely repairing a missing terminal", async () => {
+  test.each([MODEL, "deepseek-v4-pro"])("HTTP streams %s before safely repairing a missing terminal", async (model) => {
     const source = controlledSse();
     const scheduler = new ManualTerminalScheduler();
     const requestBodies: Record<string, unknown>[] = [];
@@ -250,11 +270,12 @@ describe("the inbound scope survives the handleResponses replay", () => {
       abortSignal: testAbort.signal,
       responsesTerminalRepairScheduler: scheduler,
     } as Parameters<typeof handleResponses>[3];
+    takeSpendHome();
     const response = await handleResponses(
       new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model: MODEL, input: "ping", stream: true }),
+        body: JSON.stringify({ model, input: "ping", stream: true }),
       }),
       config,
       { model: "", provider: "" },
@@ -329,6 +350,7 @@ describe("the inbound scope survives the handleResponses replay", () => {
     }) as typeof fetch;
     const config = { providers: { deepseek: deepseekProvider() } } as unknown as OcxConfig;
     const abort = new AbortController();
+    takeSpendHome();
     const response = await handleResponses(
       new Request("http://localhost/v1/responses", {
         method: "POST",
@@ -407,6 +429,7 @@ describe("the inbound scope survives the handleResponses replay", () => {
       );
       await followup.text();
       expect(requestBodies[1]?.input).toEqual([
+        { type: "reasoning", summary: [], content: [{ type: "reasoning_text", text: " " }] },
         { type: "function_call", call_id: "call_ws", name: "probe", arguments: "{\"text\":\"OK\"}" },
         { type: "function_call_output", call_id: "call_ws", output: "OK" },
       ]);
@@ -441,6 +464,7 @@ describe("the inbound scope survives the handleResponses replay", () => {
 
     const config = { providers: { deepseek: deepseekProvider() } } as unknown as OcxConfig;
     const deadline = AbortSignal.timeout(5_000);
+    takeSpendHome();
     const response = await handleResponses(
       new Request("http://localhost/v1/responses", {
         method: "POST",
@@ -461,7 +485,6 @@ describe("the inbound scope survives the handleResponses replay", () => {
       "response.completed",
     ]);
     expect(text).toContain("data: [DONE]");
-    // The function-call item survives with id/call_id byte-identical.
     expect(text).toContain('"fc_1"');
     expect(text).toContain('"call_1"');
   });
@@ -498,6 +521,7 @@ describe("the inbound scope survives the handleResponses replay", () => {
     // The plain provider seed carries no explicit repair config; the registry's
     // { repairInvalidIds: true } policy must reach the live route via backfill.
     const config = { providers: { deepseek: deepseekProvider() } } as unknown as OcxConfig;
+    takeSpendHome();
     const response = await handleResponses(
       new Request("http://localhost/v1/responses", {
         method: "POST",
@@ -525,6 +549,7 @@ describe("the inbound scope survives the handleResponses replay", () => {
     })) as typeof fetch;
     const config = { providers: { deepseek: deepseekProvider() } } as unknown as OcxConfig;
     const abort = new AbortController();
+    takeSpendHome();
     const response = await handleResponses(
       new Request("http://localhost/v1/responses", {
         method: "POST",
@@ -584,12 +609,6 @@ describe("the inbound scope survives the handleResponses replay", () => {
 
 });
 
-/**
- * Bounded-JSON reliability mechanism (#875) — deepseek no longer opts in, so these
- * tests keep the mechanism reachable through a synthetic registry entry. The knob
- * is deliberately retained as a one-line rollback for public-beta upstreams; if it
- * ever loses all users AND this fixture, delete the mechanism itself.
- */
 describe("the bounded-JSON mechanism stays alive behind a synthetic registry entry", () => {
   const originalFetch = globalThis.fetch;
   const FIXTURE_ID = "bounded-json-fixture";
@@ -610,6 +629,7 @@ describe("the bounded-JSON mechanism stays alive behind a synthetic registry ent
     });
   });
   afterEach(() => {
+    dropSpendHome();
     globalThis.fetch = originalFetch;
     const index = mutableRegistry.findIndex(entry => entry.id === FIXTURE_ID);
     if (index >= 0) mutableRegistry.splice(index, 1);
@@ -655,6 +675,7 @@ describe("the bounded-JSON mechanism stays alive behind a synthetic registry ent
     options: { stream?: boolean; websocket?: boolean } = {},
   ): Promise<Response> {
     const config = { providers: { [FIXTURE_ID]: provider } } as unknown as OcxConfig;
+    takeSpendHome();
     return handleResponses(
       new Request("http://localhost/v1/responses", {
         method: "POST",
@@ -747,12 +768,6 @@ describe("the bounded-JSON mechanism stays alive behind a synthetic registry ent
   });
 });
 
-/**
- * DeepSeek documents "the API is stateless: responses and conversations are not
- * stored on the server", so parameters that reference server-held state can never be
- * honoured. Multi-turn context still works because the proxy expands
- * previous_response_id into a full input replay before the adapter runs.
- */
 describe("stateless Responses upstreams get no stateful parameters", () => {
   function buildBody(provider: OcxProviderConfig, rawBody: Record<string, unknown>): Record<string, unknown> {
     const built = createResponsesPassthroughAdapter(provider).buildRequest({
@@ -967,7 +982,6 @@ describe("stateless Responses upstreams get no stateful parameters", () => {
     expect(body.input).toContainEqual(injected);
     expect(body.input).toContainEqual(tail);
     expect(body.input.some(item => item.type === "function_call_output")).toBe(true);
-    // The orphan output must not be forwarded raw; it is flattened into a user message.
     expect(body.input.some(item => item.type === "function_call_output" && item.call_id === "call_orphan")).toBe(false);
   });
 

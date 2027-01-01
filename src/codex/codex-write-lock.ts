@@ -41,7 +41,8 @@ import type {
 } from "./convergence-types";
 import { getCodexHome } from "./paths";
 import { nativeMainOwnerFilesystemSupported } from "./native-main-owner";
-import { openCodexCoordinatorTransaction } from "./transition-state";
+import {
+  CodexCoordinatorLegacyAmbiguousError, openCodexCoordinatorTransaction } from "./transition-state";
 import {
   CodexUserIdentityRefusal,
   resolveCodexCoordinatorDatabasePath,
@@ -54,7 +55,7 @@ export const CODEX_WRITE_LOCK_MAX_TIMEOUT_MS = 30_000;
 const RETRY_MIN_MS = 25;
 const RETRY_MAX_MS = 75;
 
-export type CodexWriteLockRefusalReason =
+type CodexWriteLockRefusalReason =
   | "codex_home_missing"
   | "codex_home_unsafe"
   | "authority_not_proven"
@@ -66,35 +67,36 @@ export type CodexWriteLockRefusalReason =
 
 export type CodexWriteLockResult<T> =
   | { status: "acquired"; value: T; waitedMs: number; lockId: string }
-  | { status: "skipped"; reason: "desired_disabled" | "desired_enabled"; waitedMs: number }
+  | { status: "skipped"; reason: CodexWriteLockSkipReason; waitedMs: number }
   | { status: "busy"; reason: "deadline" | "cancelled"; retryable: true; waitedMs: number; lockId: string }
   | {
       status: "refused";
       reason: CodexWriteLockRefusalReason;
       retryable: false;
       message: string;
+      /** See CodexCoordinatorLegacyAmbiguousError. */
+      routedWithoutRow?: boolean;
     };
 
-export interface CodexWriteLockOptions {
+interface CodexWriteLockOptions {
   /** Defaults to the ambient home. An explicit value must MATCH it — see below. */
   codexHome?: string;
   timeoutMs: number;
   signal?: AbortSignal;
-  /**
-   * Read-only witness obtained before any namespace creation.
-   *
-   * Typed by what the lock actually uses — one comparable id — rather than by
-   * `AdmissionSnapshot`, so a caller that coordinates a write WITHOUT gating on
-   * admission can hold the lock honestly. `AdmissionSnapshot` satisfies this
-   * structurally through its `authoritySnapshotId`, so existing callers are
-   * unchanged; see `write-coordination.ts` for why the two are not the same
-   * claim.
-   */
+  // Typed by what the lock actually uses — one comparable id — rather than by `AdmissionSnapshot`,
+  // so a caller that coordinates a write WITHOUT gating on admission can hold the lock honestly.
   admitted: CodexWriteWitness;
   /** Authoritative synchronous re-read while N and C are both held. */
   readAdmissionUnderLock(): CodexWriteWitness;
   /** Positively authorized migration of an already-routed pre-substrate home. */
   adoption?: { readonly direction: "apply" | "remove" };
+  onPostCallbackFailure?: (error: unknown) => void;
+}
+
+let beforeCoordinatorCommitForTests: (() => void) | undefined;
+/** Test seam for a failure after the callback has returned but before SQLite commits. */
+export function setBeforeCoordinatorCommitForTests(hook: typeof beforeCoordinatorCommitForTests): void {
+  beforeCoordinatorCommitForTests = hook;
 }
 
 /**
@@ -104,32 +106,32 @@ export interface CodexWriteLockOptions {
  * a caller cannot re-read under N and C, which is how a comparison starts
  * matching itself instead of detecting drift.
  */
-export interface CodexWriteWitness {
+interface CodexWriteWitness {
   readonly authoritySnapshotId: string;
 }
 
-export interface CodexWriteCommitContext {
+interface CodexWriteCommitContext {
   readonly canonicalCodexHome: string;
   readonly lockId: string;
   readonly admission: CodexWriteWitness;
   readonly expectation: CommitExpectation;
-  /**
-   * The `currentTxId` the coordinator row holds RIGHT NOW.
-   *
-   * `CommitExpectation` carries the generation pair and the NEW txId, but the
-   * conditional row update also matches on the existing one. Without this the
-   * caller has to guess it — and guessing `null` works only on a row nobody has
-   * ever transitioned, so the guess passes on a fresh machine and fails on a
-   * real one.
-   */
   readonly currentTxId: string | null;
   /** Opaque authority over the ALREADY-OPEN transaction. Not SQLite. */
   readonly coordinator: CodexCoordinatorTransaction;
 }
 
+/**
+ * Why an under-lock policy re-read refused the write.
+ *
+ * `hub-gated` is not the user's switch: a hub declines to rewrite its own local clients, and
+ * reporting that as "integration is OFF" sent operators hunting for a toggle they never set
+ * (#4236). `sibling` is a second instance beside a live proxy that owns the routing.
+ */
+export type CodexWriteLockSkipReason = "desired_disabled" | "desired_enabled" | "hub-gated" | "sibling" | "client-writers" | "recovery-pending";
+
 /** A synchronous under-lock policy re-read proved the requested apply stale. */
 export class CodexWriteLockSkipped extends Error {
-  constructor(readonly reason: "desired_disabled" | "desired_enabled") {
+  constructor(readonly reason: CodexWriteLockSkipReason) {
     super(reason);
     this.name = "CodexWriteLockSkipped";
   }
@@ -167,7 +169,7 @@ function expandLeadingTilde(path: string): string {
   return path;
 }
 
-export interface CanonicalCodexHome {
+interface CanonicalCodexHome {
   readonly path: string;
   /** Stable id for one home, independent of which spelling reached us. */
   readonly lockId: string;
@@ -258,16 +260,7 @@ export async function withCodexWriteLock<T>(
       `timeoutMs must be an integer between 0 and ${CODEX_WRITE_LOCK_MAX_TIMEOUT_MS}.`);
   }
 
-  /*
-   * The ambient home is resolved ONCE, and an explicit home must equal it.
-   *
-   * `classifyNativeRoutedResidue` — the guard that decides whether the
-   * coordinator row may be created — resolves its own home from the ambient
-   * environment, while the lock path keys on the home WE were given. Forwarding a
-   * different explicit home would lock one directory while a different one was
-   * safety-checked. Until that guard takes the target as a parameter (WP12), the
-   * only honest answer is to refuse the mismatch.
-   */
+  // The ambient home is resolved ONCE, and an explicit home must equal it.
   const ambient = canonicalizeCodexHome(getCodexHome());
   if (!ambient.ok) return refuse(ambient.reason, ambient.message);
 
@@ -313,8 +306,10 @@ export async function withCodexWriteLock<T>(
       // that is how a UI spins on a problem only the user can fix.
       if (!isBusyError(error)) {
         if (error instanceof CodexUserIdentityRefusal) return refuse("lock_path_unsafe", error.message);
-        return refuse("lock_unavailable",
-          error instanceof Error ? error.message : "The Codex write lock could not be opened.");
+        return {
+          ...refuse<T>("lock_unavailable", error instanceof Error ? error.message : "The Codex write lock could not be opened."),
+          ...(error instanceof CodexCoordinatorLegacyAmbiguousError && error.routedWithoutRow ? { routedWithoutRow: true } : {}),
+        };
       }
       if (performance.now() >= deadline) {
         return { status: "busy", reason: "deadline", retryable: true, waitedMs: waited(), lockId: target.lockId };
@@ -348,11 +343,29 @@ export async function withCodexWriteLock<T>(
         if (result && typeof (result as { then?: unknown }).then === "function") {
           throw new TypeError("The Codex write-lock commit callback must be synchronous.");
         }
+        // Only compensating callers keep C through coordinator finalization: a failure
+        // must restore their filesystem preimages before either lock is released.
+        if (options.onPostCallbackFailure) {
+          try {
+            transaction!.assertPublished(expectation);
+            beforeCoordinatorCommitForTests?.();
+            transaction!.commit();
+          } catch (error) {
+            const compensation: unknown = options.onPostCallbackFailure(error);
+            if (compensation && typeof (compensation as { then?: unknown }).then === "function") {
+              void Promise.resolve(compensation).catch(() => {});
+              throw new TypeError("The Codex write-lock failure hook must be synchronous.");
+            }
+            throw error;
+          }
+        }
         return result;
       }));
 
-      transaction.assertPublished(expectation);
-      transaction.commit();
+      if (!options.onPostCallbackFailure) {
+        transaction.assertPublished(expectation);
+        transaction.commit();
+      }
       return { status: "acquired", value: value as T, waitedMs: waited(), lockId: target.lockId };
     } catch (error) {
       transaction.rollback();

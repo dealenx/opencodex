@@ -1,14 +1,5 @@
-/**
- * The one place that decides which models the management API offers as vision
- * describers, and which it refuses to persist.
- *
- * Two routes write a vision sidecar model — `PUT /api/sidecar-settings` and the
- * `visionSidecar` override in `PUT /api/claude-code`. They share this module so
- * the policy cannot drift: a gate on one route and a stale copy on the other is
- * the same as no gate at all.
- */
 import type { OcxConfig } from "../../types";
-import { findAnthropicVisionProvider, type AnthropicVisionProvider } from "../../vision";
+import { type AnthropicVisionProvider } from "../../vision";
 import { VISION_BACKENDS } from "../../vision/backends";
 import {
   modelAcceptsImageInput,
@@ -18,27 +9,16 @@ import {
   type VisionSidecarBackend,
 } from "../../vision/eligibility";
 import { pickerVisibleSidecarCandidates } from "../../sidecar/candidates";
-import { resolveSidecarAuth } from "../../sidecar/auth";
+import { sidecarOptionsAuth } from "./web-search-sidecar-options";
 
-/**
- * Backends whose executor could actually run (#2188 roadmap 170): openai
- * forward, anthropic OAuth, xai OAuth, Antigravity OAuth — resolved by the
- * VISION_BACKENDS descriptor table so this module and the options path cannot
- * drift on what "active" means.
- *
- * `anthropicSidecar` is REQUIRED rather than defaulted. `findAnthropicVisionProvider`
- * reads the OAuth account store from disk, and a default argument made every helper
- * in this chain re-resolve it whenever a caller passed an explicit `undefined` —
- * which is exactly the no-executor case. Passing it in keeps one read per request.
- * The descriptor table re-derives the anthropic flag from the shared auth
- * module; asserting the caller's resolution stays consistent with it is the
- * job of the shared module, not this file.
- */
-export function enabledVisionBackends(
+// Backends whose executor could actually run (#2188 roadmap 170): openai forward, anthropic OAuth,
+// xai OAuth, Antigravity OAuth — resolved by the VISION_BACKENDS descriptor table so this module and
+// the options path cannot drift on what "active" means.
+function enabledVisionBackends(
   config: OcxConfig,
   anthropicSidecar: AnthropicVisionProvider | undefined,
 ): VisionSidecarBackend[] {
-  const auth = resolveSidecarAuth(config);
+  const auth = sidecarOptionsAuth(config, config.visionSidecar?.anthropicInstance);
   // Preserve the caller's resolution for the anthropic side: the descriptor
   // reads the shared auth module, but a caller that already resolved "no
   // executor" must not see anthropic options it cannot dispatch. The filter
@@ -52,22 +32,13 @@ export function enabledVisionBackends(
   // the UNIVERSAL sides: when neither resolves, both are offered so the picker
   // stays populated (permissive-unknown rule; test 6 pins it).
   if (!active.includes("openai") && !active.includes("anthropic")) {
-    return ["openai", "anthropic", ...active];
+    return ["openai", ...(config.visionSidecar?.anthropicInstance ? [] : ["anthropic" as const]), ...active];
   }
   return active;
 }
 
-/**
- * Visible catalog rows in the shape the eligibility predicate consumes.
- * Sourced from the unified picker set (#2188): picker-visible rows ∪ auth
- * slots, UNFILTERED. Rule 2 (− provably text-only) belongs to the OPTIONS
- * path only (visionEligibleModelOptions already applies it). The PUT gate
- * consumes this list as EVIDENCE: a picker row proving an id text-only is
- * exactly what visionDescriberIsProvablyBlind needs to reject that id, so
- * pre-filtering here would deaden the gate (review F1: reject → allow flip).
- */
 export async function visionCandidateRows(config: OcxConfig): Promise<VisionCandidateModel[]> {
-  const auth = resolveSidecarAuth(config);
+  const auth = sidecarOptionsAuth(config, config.visionSidecar?.anthropicInstance);
   const all = await pickerVisibleSidecarCandidates(config, auth);
   return all.map(candidate => ({
     provider: candidate.provider,
@@ -77,7 +48,7 @@ export async function visionCandidateRows(config: OcxConfig): Promise<VisionCand
   }));
 }
 
-export function visionModelOptionsFrom(
+function visionModelOptionsFrom(
   config: OcxConfig,
   candidates: readonly VisionCandidateModel[],
   anthropicSidecar: AnthropicVisionProvider | undefined,
@@ -98,27 +69,7 @@ export async function visionModelOptionsFor(
   return visionModelOptionsFrom(config, await visionCandidateRows(config), anthropicSidecar);
 }
 
-/**
- * Can we PROVE the requested describer is blind?
- *
- * Only a positive `false` rejects. An id no source knows stays allowed, because
- * the runtime never required catalog membership and an operator may be ahead of
- * our tables.
- *
- * When no catalog row matches, the caller's `backend` is only a HINT, never the
- * authority. Trusting it let a client launder a known-blind OpenAI model past the
- * gate by claiming `backend: "anthropic"`, since the id is absent from the
- * Anthropic table and absence reads as "unknown".
- *
- * A NAMESPACED id ("provider/model", the routed-backend option shape) names
- * its provider outright, so that provider's config row and metadata family
- * are probed directly. A BARE id probes ALL configured provider families and
- * any positive text-only verdict wins (roadmap 170: a bare `grok-4` is
- * provably text-only in the xai vendor table and must not slip through a
- * two-family probe). That is safe precisely because the vendor tables share
- * no bare model id (collision scan in roadmap 160: openai 48, anthropic 26,
- * xai 32, google 43, zero overlaps), so they can never disagree about one.
- */
+/** Can we PROVE the requested describer is blind? */
 export function visionDescriberIsProvablyBlind(
   config: OcxConfig,
   requested: string,
@@ -158,10 +109,13 @@ export function visionDescriberRejection(
   config: OcxConfig,
   candidates: readonly VisionCandidateModel[],
 ): { error: string; allowed: string[] } {
+  const auth = sidecarOptionsAuth(config, config.visionSidecar?.anthropicInstance);
+  const anthropic = auth.anthropicProviderName && auth.anthropicProvider
+    ? { providerName: auth.anthropicProviderName, provider: auth.anthropicProvider, config } : undefined;
   return {
     error: `${field} "${requested}" cannot describe images: it has no image input support, or it is a model the vision sidecar describes FOR.`,
     // The rejection path is not hot, so it resolves the executor itself rather than
     // making every 400 caller thread one through.
-    allowed: visionModelOptionsFrom(config, candidates, findAnthropicVisionProvider(config)).map(option => option.value),
+    allowed: visionModelOptionsFrom(config, candidates, anthropic).map(option => option.value),
   };
 }

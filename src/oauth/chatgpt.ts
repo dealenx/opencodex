@@ -1,44 +1,119 @@
+import { CredentialNotDurableError, CredentialNotSentError, reportRotatedToken, sendTokenRequest, type ReportRotatedToken } from "./credential-protocol/exchange";
 import { OAuthCallbackFlow } from "./callback-server";
+import { CHATGPT_CLIENT_ID, CHATGPT_TOKEN_URL, credsFromToken, decodeJwtPayload, extractAccountId, extractEmail } from "./chatgpt-tokens";
 import type { OAuthController, OAuthCredentials } from "./types";
 import { generatePKCE } from "./pkce";
+import { classifyChatgptRefreshFailure } from "../codex/chatgpt-refresh-failure";
+import { readBoundedResponseBytes } from "../lib/bounded-body";
 
-const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
+export const CHATGPT_FETCH_TIMEOUT_MS = 30_000;
+
+/** Non-HTTP failures retain no caller reason, upstream error, or cause. */
+export class ChatGptTokenRequestError extends Error {
+  readonly terminal = false;
+
+  constructor(kind: "abort" | "timeout" | "transport", readonly requestNotSent = false) {
+    super(kind === "abort" ? "ChatGPT token request cancelled"
+      : kind === "timeout" ? "ChatGPT token request timed out" : "ChatGPT token request failed");
+    this.name = kind === "abort" ? "AbortError" : kind === "timeout" ? "TimeoutError" : "ChatGptTokenRequestError";
+  }
+}
+
+const CHATGPT_ERROR_BODY_MAX_BYTES = 16 * 1024;
+const CHATGPT_SUCCESS_BODY_MAX_BYTES = 64 * 1024;
+
+async function chatGptTokenRequest(
+  body: URLSearchParams | Record<string, string>,
+  label: "ChatGPT refresh" | "ChatGPT token exchange",
+  options: { signal?: AbortSignal; timeoutMs?: number; refreshFallback?: string; onRotated?: ReportRotatedToken },
+): Promise<OAuthCredentials> {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(new ChatGptTokenRequestError("abort"));
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+  if (options.signal?.aborted) onAbort();
+  const timer = setTimeout(() => controller.abort(new ChatGptTokenRequestError("timeout")),
+    options.timeoutMs ?? CHATGPT_FETCH_TIMEOUT_MS);
+  let endpointError: ChatGptTokenError | undefined;
+  try {
+    controller.signal.throwIfAborted();
+    const isForm = body instanceof URLSearchParams;
+    const response = await sendTokenRequest(TOKEN_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": isForm ? "application/x-www-form-urlencoded" : "application/json",
+        Accept: "application/json",
+      },
+      body: isForm ? body.toString() : JSON.stringify(body),
+      signal: controller.signal,
+    });
+    const result = await readBoundedResponseBytes(response, {
+      signal: controller.signal,
+      maxBytes: response.ok ? CHATGPT_SUCCESS_BODY_MAX_BYTES : CHATGPT_ERROR_BODY_MAX_BYTES,
+    });
+    controller.signal.throwIfAborted();
+    const text = new TextDecoder().decode(result.bytes);
+    if (!response.ok) {
+      endpointError = chatGptTokenError(response.status, result.oversized ? "" : text, label);
+      throw endpointError;
+    }
+    if (result.oversized) throw new ChatGptTokenRequestError("transport");
+    const answer = JSON.parse(text) as Record<string, unknown>;
+    if (options.refreshFallback) await reportRotatedToken(answer?.refresh_token, options.refreshFallback, options.onRotated);
+    return credsFromToken(answer, options.refreshFallback);
+  } catch (error) {
+    if (controller.signal.aborted) throw controller.signal.reason;
+    if (endpointError && error === endpointError) throw endpointError;
+    if (error instanceof CredentialNotDurableError) throw error;
+    throw new ChatGptTokenRequestError("transport", error instanceof CredentialNotSentError);
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
+ * Token-endpoint failure carrying the HTTP status, the allowlisted OAuth error code,
+ * and a terminal verdict requiring an explicit grant-refusal code. The shared
+ * Codex classifier supplies the code vocabulary; free text is never grant evidence.
+ */
+export class ChatGptTokenError extends Error {
+  constructor(
+    public readonly httpStatus: number,
+    public readonly oauthError: string | undefined,
+    public readonly terminal: boolean,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ChatGptTokenError";
+  }
+}
+
+function chatGptTokenError(status: number, body: string, label: string): ChatGptTokenError {
+  const failure = classifyChatgptRefreshFailure(status, body);
+  // Reclassify the allowlisted code alone to reuse the shared terminal vocabulary
+  // without its description-only compatibility rule for other Codex callers.
+  const terminal = failure.reason !== "unknown" && failure.code !== undefined
+    && classifyChatgptRefreshFailure(status, JSON.stringify({ error: failure.code })).reason !== "unknown";
+  // The message carries the status and the allowlisted OAuth code only — never the
+  // free-text `error_description`, which can echo OAuth material into log surfaces
+  // (the same closed vocabulary the pool's noteChatgptRefreshFailure logs with).
+  return new ChatGptTokenError(
+    status,
+    failure.code,
+    terminal,
+    `${label} failed: ${status} code=${failure.code ?? "none"}`,
+  );
+}
+
+export { CHATGPT_CLIENT_ID, CHATGPT_TOKEN_URL, credsFromToken, decodeJwtPayload, extractAccountId, extractEmail };
+const CLIENT_ID = CHATGPT_CLIENT_ID;
 const AUTH_URL = "https://auth.openai.com/oauth/authorize";
-const TOKEN_URL = "https://auth.openai.com/oauth/token";
+const TOKEN_URL = CHATGPT_TOKEN_URL;
 
-/** Shared with the deviceauth grant in `./chatgpt-device`: same public PKCE client. */
-export const CHATGPT_CLIENT_ID = CLIENT_ID;
-export const CHATGPT_TOKEN_URL = TOKEN_URL;
 const SCOPE = "openid profile email offline_access api.connectors.read api.connectors.invoke";
 const CALLBACK_PORT = 1455;
 const CALLBACK_PATH = "/auth/callback";
-const ORIGINATOR = "opencodex";
-
-export function decodeJwtPayload(token: string): Record<string, unknown> | undefined {
-  const parts = token.split(".");
-  if (parts.length !== 3 || !parts[1]) return undefined;
-  try {
-    return JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as Record<string, unknown>;
-  } catch {
-    return undefined;
-  }
-}
-
-export function extractAccountId(idToken?: string, accessToken?: string): string | undefined {
-  for (const token of [idToken, accessToken]) {
-    if (!token) continue;
-    const payload = decodeJwtPayload(token);
-    if (!payload) continue;
-    if (typeof payload.chatgpt_account_id === "string") return payload.chatgpt_account_id;
-    const ns = payload["https://api.openai.com/auth"];
-    if (ns && typeof ns === "object" && typeof (ns as Record<string, unknown>).chatgpt_account_id === "string") {
-      return (ns as Record<string, unknown>).chatgpt_account_id as string;
-    }
-    const orgs = payload.organizations;
-    if (Array.isArray(orgs) && orgs[0] && typeof orgs[0].id === "string") return orgs[0].id as string;
-  }
-  return undefined;
-}
+const ORIGINATOR = "codex_cli_rs";
 
 /**
  * Three-way answer to "is this token marked as belonging to the ChatGPT account domain".
@@ -96,71 +171,27 @@ export function inspectChatGptDomainClaim(token: string): ChatGptDomainClaim {
   return accountId ? { kind: "valid", accountId } : { kind: "invalid" };
 }
 
-export function extractEmail(idToken?: string, accessToken?: string): string | undefined {
-  for (const token of [idToken, accessToken]) {
-    if (!token) continue;
-    const payload = decodeJwtPayload(token);
-    if (!payload) continue;
-    if (typeof payload.email === "string") return payload.email.toLowerCase();
-  }
-  return undefined;
+export function explicitChatGptAccountId(token: string | undefined): string | undefined {
+  const claim = token ? inspectChatGptDomainClaim(token) : undefined;
+  return claim?.kind === "valid" ? claim.accountId : undefined;
 }
 
 /**
- * Identity-agreement view of one token for security-sensitive bindings. `accountId` follows the
- * existing extractAccountId precedence (top-level, then namespaced, then organizations[0]).
- * `conflict` is true only when the two chatgpt_account_id encodings are both present and
- * disagree — organizations entries are workspace memberships, not identity, so they never
- * participate. Never logs token material.
+ * Identity-agreement view of one token for security-sensitive bindings. `accountId` is an explicit
+ * chatgpt_account_id, top-level before namespaced. `conflict` is true only when the two encodings
+ * are both present and disagree. organizations entries are workspace memberships, not identity, so
+ * they never participate. Never logs token material.
  */
 export function extractAccountIdClaims(token?: string): { accountId: string | undefined; conflict: boolean } {
   if (!token) return { accountId: undefined, conflict: false };
   const payload = decodeJwtPayload(token);
   if (!payload) return { accountId: undefined, conflict: false };
-  const top = typeof payload.chatgpt_account_id === "string" ? payload.chatgpt_account_id : undefined;
-  const ns = payload["https://api.openai.com/auth"];
-  const namespaced = ns && typeof ns === "object"
-    && typeof (ns as Record<string, unknown>).chatgpt_account_id === "string"
-    ? (ns as Record<string, unknown>).chatgpt_account_id as string
-    : undefined;
-  const orgs = payload.organizations;
-  const org = Array.isArray(orgs) && orgs[0] && typeof orgs[0].id === "string"
-    ? orgs[0].id as string
-    : undefined;
+  const top = payload.chatgpt_account_id;
+  const ns = payload[CHATGPT_AUTH_NAMESPACE];
+  const nested = ns && typeof ns === "object" ? (ns as Record<string, unknown>).chatgpt_account_id : undefined;
   return {
-    accountId: top ?? namespaced ?? org,
-    conflict: top !== undefined && namespaced !== undefined && top !== namespaced,
-  };
-}
-
-export function credsFromToken(data: Record<string, unknown>): OAuthCredentials {
-  const idToken = typeof data.id_token === "string" ? data.id_token : undefined;
-  // This parses a response from an external boundary, so the access token is
-  // validated rather than cast. A 200 carrying no access_token would otherwise
-  // resolve a login as successful with an undefined credential, which then gets
-  // silently declined at persistence — a success message and no account.
-  const accessToken = typeof data.access_token === "string" && data.access_token.length > 0
-    ? data.access_token
-    : undefined;
-  if (!accessToken) throw new Error("ChatGPT token response missing access token");
-  const refreshToken = typeof data.refresh_token === "string" ? data.refresh_token : "";
-  // ?? only guards null/undefined; NaN or a string expires_in would otherwise
-  // produce a NaN expiry that never compares as expired, and a negative duration
-  // would stamp an already-past expiry — both block refresh semantics.
-  const expiresIn =
-    typeof data.expires_in === "number" && Number.isFinite(data.expires_in) && data.expires_in >= 0
-      ? data.expires_in
-      : 3600;
-  // The computed timestamp itself must stay finite: Number.MAX_VALUE passes
-  // Number.isFinite but overflows to Infinity once multiplied by 1000.
-  const computedExpires = Date.now() + expiresIn * 1000;
-  const expires = Number.isFinite(computedExpires) ? computedExpires : Date.now() + 3600 * 1000;
-  return {
-    access: accessToken,
-    refresh: refreshToken,
-    expires,
-    accountId: extractAccountId(idToken, accessToken),
-    email: extractEmail(idToken, accessToken),
+    accountId: usableAccountId(top) ?? usableAccountId(nested),
+    conflict: typeof top === "string" && typeof nested === "string" && top.trim() !== nested.trim(),
   };
 }
 
@@ -202,39 +233,16 @@ export class ChatGPTOAuthFlow extends OAuthCallbackFlow {
 
   async exchangeToken(code: string, _state: string, redirectUri: string): Promise<OAuthCredentials> {
     if (!this.#verifier) throw new Error("ChatGPT PKCE verifier not initialized");
-    const resp = await fetch(TOKEN_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
-        client_id: CLIENT_ID,
-        code,
-        redirect_uri: redirectUri,
-        code_verifier: this.#verifier,
-      }).toString(),
-    });
-    if (!resp.ok) {
-      const errDesc = await safeErrorDescription(resp);
-      throw new Error(`ChatGPT token exchange failed: ${resp.status} ${errDesc}`);
-    }
-    return credsFromToken((await resp.json()) as Record<string, unknown>);
+    return chatGptTokenRequest(new URLSearchParams({
+      grant_type: "authorization_code",
+      client_id: CLIENT_ID,
+      code,
+      redirect_uri: redirectUri,
+      code_verifier: this.#verifier,
+    }), "ChatGPT token exchange", { signal: this.ctrl.signal });
   }
 }
 
-function safeErrorDescription(resp: Response): Promise<string> {
-  return resp.text().catch(() => "").then(text => {
-    try {
-      const parsed = JSON.parse(text) as { error?: string; error_description?: string };
-      return [parsed.error, parsed.error_description].filter(Boolean).join(": ") || `HTTP ${resp.status}`;
-    } catch { return `HTTP ${resp.status}`; }
-  });
-}
-
-/**
- * How the user proves identity. `browser` runs the localhost:1455 callback flow;
- * `device` runs the deviceauth grant, which needs no local browser or listener
- * and is the only workable path on a headless or remote hub (#3366).
- */
 export type ChatGPTLoginFlow = "browser" | "device";
 
 export async function loginChatGPT(
@@ -251,25 +259,13 @@ export async function loginChatGPT(
   return flow.login();
 }
 
-// Note: uses form-urlencoded per OAuth 2.0 spec (RFC 6749 §6).
-// Codex-rs uses JSON for refresh — intentional divergence; both accepted by auth.openai.com.
 export async function refreshChatGPTToken(
   refreshToken: string,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; timeoutMs?: number; onRotated?: ReportRotatedToken } = {},
 ): Promise<OAuthCredentials> {
-  const resp = await fetch(TOKEN_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "refresh_token",
-      client_id: CLIENT_ID,
-      refresh_token: refreshToken,
-    }).toString(),
-    signal: options.signal,
-  });
-  if (!resp.ok) {
-    const errDesc = await safeErrorDescription(resp);
-    throw new Error(`ChatGPT refresh failed: ${resp.status} ${errDesc}`);
-  }
-  return credsFromToken((await resp.json()) as Record<string, unknown>);
+  return chatGptTokenRequest({
+    client_id: CLIENT_ID,
+    grant_type: "refresh_token",
+    refresh_token: refreshToken,
+  }, "ChatGPT refresh", { ...options, refreshFallback: refreshToken });
 }

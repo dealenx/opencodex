@@ -149,6 +149,16 @@ describe("enforceAnthropicImageLimits", () => {
     expect(content[1].type).toBe("image");
   });
 
+  test("a cache_control breakpoint survives textification", () => {
+    const huge = { ...imageBlock(HUGE), cache_control: { type: "ephemeral", ttl: "1h" } };
+    const messages = [userMsg([huge, imageBlock(SMALL)])];
+    enforceAnthropicImageLimits(messages);
+    const content = (messages[0] as { content: Array<Record<string, unknown>> }).content;
+    expect(content[0].type).toBe("text");
+    expect(content[0].cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect(content[0].source).toBeUndefined();
+  });
+
   test("C4: >100 small images trimmed to 100", () => {
     const messages = [userMsg(Array.from({ length: 110 }, () => imageBlock(SMALL)))];
     enforceAnthropicImageLimits(messages);
@@ -232,9 +242,6 @@ describe("enforceAnthropicImageLimits — byte limits", () => {
   });
 
   test("B3: a single image over the 5MiB base64-length cap is textified, siblings intact", () => {
-    // GAP case (devlog 260714_image_normalization_pipeline/010): decoded 4,194,304 bytes
-    // (4MiB, UNDER the old decoded-bytes rule) encodes to 5,592,408 base64 chars — over
-    // the base64-length cap the API actually enforces. Red on the old comparison.
     const messages = [userMsg([imageBlock(bigPngBase64(800, 600, 4 * 1024 * 1024)), imageBlock(SMALL)])];
     enforceAnthropicImageLimits(messages);
     const content = (messages[0] as { content: Array<{ type: string }> }).content;

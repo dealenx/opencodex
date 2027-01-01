@@ -2,9 +2,10 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { saveCredential } from "../../src/oauth/store";
+import { getAccountSet, saveCredential, setAccountPaused } from "../../src/oauth/store";
 import { getConfigPath } from "../../src/config";
-import { markCodexAccountValidated, readCodexAccountRecord, saveCodexAccountCredential } from "../../src/codex/account-store";
+import { flushConfigDirHardening } from "../../src/config/paths";
+import { markCodexAccountValidated, markCodexAccountValidationFailed, readCodexAccountRecord, saveCodexAccountCredential } from "../../src/codex/account-store";
 import { __resetGuardianState, guardianSweep } from "../../src/oauth/token-guardian";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import {
@@ -27,10 +28,15 @@ function kimiProvider(refreshPolicy?: OcxProviderConfig["refreshPolicy"]): OcxPr
   return { adapter: "openai-chat", baseUrl: "https://api.moonshot.ai/v1", authMode: "oauth", ...(refreshPolicy ? { refreshPolicy } : {}) };
 }
 
+// Pool accounts the guardian may refresh or warm have rows: a stored credential the config does not
+// list is never sent (its route would be unknown).
+const POOL_ACCOUNT_IDS = ["acct-1", "acct-late", "acct-resolving", "acct-pending", "acct-stale", "acct-warm", "acct-revoked", "acct-transient", "acct-replaced", "acct-dead"];
+
 function writeConfig(partial: Partial<OcxConfig>): void {
   const providers = partial.providers ?? { kimi: kimiProvider() };
   const defaultProvider = partial.defaultProvider ?? Object.keys(providers)[0] ?? "kimi";
-  const cfg: OcxConfig = { port: 10100, ...partial, providers, defaultProvider };
+  const codexAccounts = partial.codexAccounts ?? POOL_ACCOUNT_IDS.map(id => ({ id, email: `${id}@example.test`, isMain: false }));
+  const cfg: OcxConfig = { port: 10100, ...partial, providers, defaultProvider, codexAccounts };
   writeFileSync(getConfigPath(), JSON.stringify(cfg, null, 2));
 }
 
@@ -46,7 +52,9 @@ beforeEach(() => {
   __resetGuardianState();
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // Optional Windows ACL work can outlive credential writes and keep this home open.
+  await flushConfigDirHardening(join(tmp, "ocx"));
   resetLifecycleDrainStateForTests();
   if (origHome === undefined) delete process.env.HOME; else process.env.HOME = origHome;
   if (origOcxHome === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = origOcxHome;
@@ -108,6 +116,24 @@ describe("token guardian", () => {
     expect(mock.count()).toBeGreaterThan(0);
   });
 
+  test("paused OAuth account is excluded from proactive refresh", async () => {
+    const mock = mockFetchOk(OK_TOKEN);
+    writeConfig({
+      tokenGuardian: { enabled: true, tickSeconds: 60, leadSeconds: 60 },
+      providers: { kimi: kimiProvider("proactive") },
+    });
+    await saveCredential("kimi", { access: "a", refresh: "r", expires: Date.now() + 5_000 });
+    const accountId = getAccountSet("kimi")!.accounts[0]!.id;
+    await setAccountPaused("kimi", accountId, true);
+
+    const res = await guardianSweep(Date.now());
+
+    expect(res.refreshed).toEqual([]);
+    expect(res.failed).toEqual([]);
+    expect(res.skippedBackoff).toEqual([]);
+    expect(mock.count()).toBe(0);
+  });
+
   test("lazy-only policy is left untouched even when enabled", async () => {
     const mock = mockFetchOk(OK_TOKEN);
     writeConfig({
@@ -136,7 +162,6 @@ describe("token guardian", () => {
     const mock = mockFetchOk(OK_TOKEN);
     writeConfig({
       tokenGuardian: { enabled: true, tickSeconds: 60, leadSeconds: 60 },
-      // no explicit refreshPolicy → falls back to the built-in "disabled" default for anthropic
       providers: { anthropic: { adapter: "anthropic", baseUrl: "https://api.anthropic.com", authMode: "oauth" } },
     });
     await saveCredential("anthropic", { access: "a", refresh: "r", expires: Date.now() + 5_000 });
@@ -247,7 +272,7 @@ describe("token guardian", () => {
 
     expect(res.refreshed).toEqual([]);
     expect(res.warmed).toContain("codex:acct-warm");
-    expect(mock.body()).toMatchObject({ model: "gpt-5.4-mini", input: WARMUP_INPUT, stream: true, store: false });
+    expect(mock.body()).toMatchObject({ model: "gpt-6-luna", input: WARMUP_INPUT, stream: true, store: false });
     expect(readCodexAccountRecord("acct-warm")?.lastCodexValidationStatus).toBe("ok");
     expect(readCodexAccountRecord("acct-warm")?.lastCodexValidatedAt).toBeGreaterThan(Date.now() - 30_000);
   });
@@ -329,6 +354,57 @@ describe("token guardian", () => {
     expect(record.credential?.accessToken).toBe("reauthed");
     expect(record.lastCodexValidationTerminal).toBeUndefined();
     expect(record.lastCodexValidationStatus).toBe("ok");
+  });
+
+  // #7592: the verdict persisted above was never read back. Once the in-memory backoff window
+  // lapsed (or the process restarted) the sweep POSTed the same dead grant again, one guaranteed
+  // 401 per ceiling interval per account, until someone re-logged in.
+  test("a persisted terminal verdict stops pool refresh until re-login or revalidation clears it", async () => {
+    writeConfig({
+      tokenGuardian: { enabled: true, tickSeconds: 60, leadSeconds: 60 },
+      providers: { openai: { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward", codexAccountMode: "pool", refreshPolicy: "proactive" } },
+    });
+    saveCodexAccountCredential("acct-dead", {
+      accessToken: "old", refreshToken: "rt", expiresAt: Date.now() + 5_000, chatgptAccountId: "cg-1",
+    });
+    markCodexAccountValidated("acct-dead", Date.now() - 120_000);
+    let tokenCalls = 0;
+    let revoked = true;
+    globalThis.fetch = (async () => {
+      tokenCalls++;
+      return revoked
+        ? new Response(JSON.stringify({ error: "refresh_token_invalidated" }), { status: 401, headers: { "content-type": "application/json" } })
+        : new Response(JSON.stringify(OK_TOKEN), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+
+    expect((await guardianSweep(Date.now())).failed).toContain("codex:acct-dead");
+    expect(tokenCalls).toBe(1);
+    expect(readCodexAccountRecord("acct-dead")?.lastCodexValidationTerminal).toBe(true);
+
+    // The backoff window lapsing and a restart look the same to the sweep: no in-memory entry.
+    __resetGuardianState();
+    const held = await guardianSweep(Date.now() + 2 * 3600_000);
+    expect(tokenCalls).toBe(1);
+    expect(held.failed).toEqual([]);
+    expect(held.refreshed).toEqual([]);
+
+    // A completed validation refutes the verdict, so the account is maintained again.
+    revoked = false;
+    markCodexAccountValidated("acct-dead", Date.now());
+    expect((await guardianSweep(Date.now())).refreshed).toContain("codex:acct-dead");
+    expect(tokenCalls).toBe(2);
+
+    // A re-login is the other way out: the credential write drops the marker.
+    markCodexAccountValidationFailed("acct-dead", "refresh_revoked", { terminal: true });
+    __resetGuardianState();
+    await guardianSweep(Date.now() + 2 * 3600_000);
+    expect(tokenCalls).toBe(2);
+    saveCodexAccountCredential("acct-dead", {
+      accessToken: "relogin", refreshToken: "rt-new", expiresAt: Date.now() + 5_000, chatgptAccountId: "cg-1",
+    });
+    expect(readCodexAccountRecord("acct-dead")?.lastCodexValidationTerminal).toBeUndefined();
+    expect((await guardianSweep(Date.now())).refreshed).toContain("codex:acct-dead");
+    expect(tokenCalls).toBe(3);
   });
 
   test("direct mode warms main only and never enumerates the added-account store", async () => {

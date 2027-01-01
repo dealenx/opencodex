@@ -1,3 +1,9 @@
+import { engineDiagnostics } from "./engine-settings";
+import { runtimeCapabilities } from "../runtime-capabilities";
+import { requestContainerBudget } from "../request-container-budget";
+import { currentUpstreamHistorySlim } from "../responses/history-slim";
+import { codexWsIncrementalStats } from "../responses/codex-ws-incremental";
+import { responseSpillCodecInfo } from "../../responses/state/spill-codec";
 /**
  * /api/system/* — service-process runtime/memory introspection (#314 WP3)
  * and the memory-card drain-and-restart action (#563).
@@ -26,10 +32,11 @@ import { selectEagerPath } from "../../lib/bun-stream-caps";
 import { reportedBunRuntimeSource } from "../../lib/bun-runtime";
 import { getActiveTurnCount, isDraining } from "../lifecycle";
 import { getActiveMemoryWatchdog, observedMemoryCounter } from "../memory-watchdog";
-import { responseStateMetrics } from "../../responses/state";
+import { inspectResponseSpillStorage, responseStateMetrics, responseStatePersistenceMode, type ResponseSpillDirInspection } from "../../responses/state";
 import { appOwnedBytesSnapshot } from "../../lib/app-owned-memory";
 import { readWindowsReplaceRetryCounters } from "../../lib/windows-atomic-replace";
 import {
+  MEMORY_DRAIN_RESTART_MS,
   SYSTEM_RESTART_EXPECTED_PID_HEADER,
   parseExpectedSystemRestartPid,
 } from "../../lib/system-restart-contract";
@@ -39,27 +46,53 @@ import {
 } from "../../lib/codex-restart-contract";
 import { jsonResponse } from "../auth-cors";
 import { getInspectionCounters } from "../relay";
+import { spendLedgerDiagnosticsSnapshot } from "../../lib/spend-reservation-ledger";
+import { homeLeaseSnapshot } from "../../runtime/home-lease";
+import { getOcxCoreBrainDiagnostics } from "../../lib/ocx-core-brain";
 import type {
   performCodexRestart,
   readCodexAppServerState,
 } from "../../codex/app-server-restart-service";
 import type { ManagementContext } from "./context";
 import { acceptSystemRestart } from "./system-restart";
+import { readOptionalManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
 
 const ENDPOINT_SAMPLE_LIMIT = 60;
+// The spill report reads the snapshot and walks the spill directory synchronously,
+// so a polled memory endpoint reuses one result per window instead of rescanning.
+const RESPONSE_SPILL_REPORT_TTL_MS = 30_000;
+let responseSpillReport: { at: number; value: ResponseSpillDirInspection } | null = null;
+
+function cachedResponseSpillReport(): ResponseSpillDirInspection {
+  const now = Date.now();
+  if (!responseSpillReport || now - responseSpillReport.at >= RESPONSE_SPILL_REPORT_TTL_MS) {
+    responseSpillReport = { at: now, value: inspectResponseSpillStorage() };
+  }
+  return responseSpillReport.value;
+}
 
 export async function handleSystemRoutes(ctx: ManagementContext): Promise<Response | null> {
   const { req, url, config, version } = ctx;
+  if (url.pathname === "/api/system/capabilities" && req.method === "GET") {
+    const response = jsonResponse({ ...runtimeCapabilities, ...engineDiagnostics(homeLeaseSnapshot()) });
+    response.headers.set("Cache-Control", "no-store");
+    return response;
+  }
   if (url.pathname === "/api/system/health" && req.method === "GET") {
     // Authenticated management counterpart to /healthz. Remote Hub deliberately keeps the
     // unauthenticated liveness route off its management ingress, while the connected dashboard
     // still needs bounded process identity and PID replacement evidence (#3158).
+    const homeLease = homeLeaseSnapshot();
     return jsonResponse({
       status: "ok",
       service: "opencodex",
       version,
       uptime: process.uptime(),
       pid: process.pid,
+      spendLedger: spendLedgerDiagnosticsSnapshot(),
+      homeLease,
+      ...engineDiagnostics(homeLease),
+      coreBrain: getOcxCoreBrainDiagnostics(),
     });
   }
   if (url.pathname === "/api/system/memory" && req.method === "GET") {
@@ -90,16 +123,12 @@ export async function handleSystemRoutes(ctx: ManagementContext): Promise<Respon
 	          lastWarnAt: snap.lastWarnAt,
 	          observedBytes: snap.observedBytes,
 	          observedMetric: snap.observedMetric,
+	          gcRuns: snap.gcRuns,
 	          samples: snap.samples.slice(-ENDPOINT_SAMPLE_LIMIT),
 	        };
       })()
       : null;
     const streamMode = config.streamMode ?? "auto";
-    /**
-     * No request-specific rewrite context exists on this route, so report the
-     * effective no-client-rewrite baseline. Individual rewrite requests still
-     * stay on tee even when this baseline says eager.
-     */
     const eagerRelay = selectEagerPath(process.platform, false, streamMode);
     return jsonResponse({
       pid: process.pid,
@@ -119,13 +148,19 @@ export async function handleSystemRoutes(ctx: ManagementContext): Promise<Respon
 	      observedMetric: observed.observedMetric,
 	      jscHeap,
       responseState: responseStateMetrics(),
+      responseSpill: cachedResponseSpillReport(),
+      responseStatePersistence: responseStatePersistenceMode(),
       appOwnedBytes: appOwnedBytesSnapshot(),
       inspectionCounters: getInspectionCounters(),
       streamMode,
       eagerRelay,
       watchdog,
       activeTurnCount: getActiveTurnCount(),
+      requestContainers: requestContainerBudget.metrics(),
       isDraining: isDraining(),
+      upstreamHistorySlim: currentUpstreamHistorySlim(),
+      codexWsIncremental: codexWsIncrementalStats(),
+      responseSpillCodec: responseSpillCodecInfo(),
     });
   }
 
@@ -160,8 +195,28 @@ export async function handleSystemRoutes(ctx: ManagementContext): Promise<Respon
       }, 409, req, config);
     }
 
-    // Longer informed drain than /api/stop; does not tear down Codex/Grok injection.
-    const result = acceptSystemRestart();
+    let body: unknown;
+    try { body = await readOptionalManagementJsonBody(req); }
+    catch (error) {
+      rethrowManagementBodyTooLarge(error);
+      return jsonResponse({ success: false, error: "Invalid restart JSON body." }, 400, req, config);
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return jsonResponse({ success: false, error: "Invalid restart JSON body." }, 400, req, config);
+    }
+    const drainGraceMs = (body as Record<string, unknown>).drainGraceMs;
+    if (drainGraceMs !== undefined && (
+      typeof drainGraceMs !== "number" || !Number.isSafeInteger(drainGraceMs)
+      || drainGraceMs < 1 || drainGraceMs > MEMORY_DRAIN_RESTART_MS
+    )) {
+      return jsonResponse({ success: false, error: "drainGraceMs must be an integer from 1 to 60000." }, 400, req, config);
+    }
+    // The process capability signs the restart target, not this new body option.
+    if (drainGraceMs !== undefined && ctx.principal === "system-restart-capability") {
+      return jsonResponse({ success: false, error: "Short grace requires management authentication." }, 403, req, config);
+    }
+    // Omission retains the informed 60s drain; only an explicit API request shortens it.
+    const result = acceptSystemRestart(undefined, {}, { drainGraceMs });
     return jsonResponse({
       success: true,
       message: result.alreadyDraining
@@ -198,7 +253,7 @@ export async function handleSystemRoutes(ctx: ManagementContext): Promise<Respon
       };
     }
     if (req.method === "GET") {
-      return jsonResponse(service.readState(), 200, req, config);
+      return jsonResponse(await service.readState(), 200, req, config);
     }
     return jsonResponse(await service.performRestart(), 200, req, config);
   }

@@ -1,8 +1,20 @@
-/**
- * ProviderDialogs — confirmation and warning dialogs for the workspace
- * Settings tab (WP091): remove provider, unsaved-leave, JSON save-before-leave.
- */
-import { useT } from "../../i18n/shared";
+import { useEffect, useRef, type RefObject } from "react";
+import { useT } from "../../i18n/translation-context";
+import { isTopmostOverlayLayer } from "../overlay-layers";
+
+function useEscapeToCancel(layer: RefObject<HTMLElement | null>, onCancel: () => void, enabled = true): void {
+  useEffect(() => {
+    if (!enabled) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (!isTopmostOverlayLayer(layer.current)) return;
+      event.preventDefault();
+      onCancel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [layer, onCancel, enabled]);
+}
 
 export function RemoveConfirmDialog({
   providerName, defaultProviderName, onConfirm, onCancel,
@@ -14,8 +26,10 @@ export function RemoveConfirmDialog({
   onCancel: () => void;
 }) {
   const t = useT();
+  const layer = useRef<HTMLDivElement>(null);
+  useEscapeToCancel(layer, onCancel);
   return (
-    <div className="dialog-backdrop" onClick={onCancel}>
+    <div ref={layer} className="dialog-backdrop" onClick={onCancel}>
       <div className="dialog" role="alertdialog" aria-label={t("pws.removeConfirmTitle")} onClick={e => e.stopPropagation()}>
         <h3>{t("pws.removeConfirmTitle")}</h3>
         <p>{defaultProviderName
@@ -39,14 +53,17 @@ export function UnsavedLeaveDialog({
   saving?: boolean;
 }) {
   const t = useT();
+  const layer = useRef<HTMLDivElement>(null);
+  // A save in flight cannot be abandoned from the keyboard, as the Save button is disabled too.
+  useEscapeToCancel(layer, onCancel, !saving);
   return (
-    <div className="dialog-backdrop" onClick={onCancel}>
+    <div ref={layer} className="dialog-backdrop" onClick={onCancel}>
       <div className="dialog" role="alertdialog" aria-label={t("pws.unsavedLeaveTitle")} onClick={e => e.stopPropagation()}>
         <h3>{t("pws.unsavedLeaveTitle")}</h3>
         <p>{t("pws.unsavedLeaveBody")}</p>
         <div className="dialog-actions">
           <button type="button" className="btn btn-ghost" onClick={onCancel}>{t("common.cancel")}</button>
-          <button type="button" className="btn btn-ghost" onClick={onDiscard}>{t("pws.discardSettings")}</button>
+          <button type="button" className="btn btn-danger" onClick={onDiscard}>{t("pws.discardSettings")}</button>
           <button type="button" className="btn btn-primary" onClick={onSave} disabled={saving}>
             {saving ? t("pws.saving") : t("pws.saveSettings")}
           </button>

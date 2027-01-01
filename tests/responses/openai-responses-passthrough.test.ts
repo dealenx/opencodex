@@ -1,6 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { Buffer } from "node:buffer";
 import { createOpenAIChatAdapter } from "../../src/adapters/openai-chat";
-import { createResponsesPassthroughAdapter as createResponsesPassthroughAdapterProduction } from "../../src/adapters/openai-responses";
+import { createResponsesPassthroughAdapter as createResponsesPassthroughAdapterProduction } from "../../src/adapters/openai-responses/passthrough";
 import { openaiResponsesUrl } from "../../src/adapters/openai-responses-url";
 import { normalizeResponsesCodeMode } from "../../src/adapters/responses-code-mode";
 import { CODE_MODE_HOST_CONTRACT_SENTENCE, CODE_MODE_RESULT_ECHO_SENTENCE, EMPTY_EXEC_OUTPUT_MESSAGE, FAILED_EXEC_OUTPUT_MESSAGE } from "../../src/adapters/exec-tool-result-normalize";
@@ -19,10 +20,18 @@ import {
   SUMMARY_PREFIX,
 } from "../../src/responses/compaction";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
-import type { OcxConfig } from "../../src/types";
+import type { AdapterEvent, OcxConfig } from "../../src/types";
 import { withTestTranslatorBudget } from "../helpers/translator-budget";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { buildKeyAuthUrl } from "../helpers/passthrough-key-url";
 import { restoreRoutedNamespaceCalls } from "../../src/responses/namespace-tool-compat";
 import { restoreRoutedCustomCalls } from "../../src/responses/custom-tool-compat";
+
+// A case that calls handleResponses directly never takes the writer lease startServer takes, so
+// its dispatch is refused. Dropped in teardown so a throwing case cannot leave the lease behind.
+let releaseSpendHome: (() => void) | undefined;
+const takeSpendHome = (): void => { releaseSpendHome ??= acquireOwnedSpendHome(); };
+afterEach(() => { releaseSpendHome?.(); releaseSpendHome = undefined; });
 
 const createResponsesPassthroughAdapter = (...args: Parameters<typeof createResponsesPassthroughAdapterProduction>) =>
   withTestTranslatorBudget(createResponsesPassthroughAdapterProduction(...args));
@@ -32,6 +41,194 @@ const provider = {
   baseUrl: "https://chatgpt.com/backend-api/codex",
   authMode: "forward" as const,
 };
+
+describe("Responses request and compaction byte accounting", () => {
+  const encoder = new TextEncoder();
+  const frame = (payload: unknown) => `data: ${JSON.stringify(payload)}\n\n`;
+  const adapter = () => createResponsesPassthroughAdapterProduction(provider);
+
+  test("outbound accounting measures serialized UTF-8 without an encoded copy", () => {
+    const budget = createTranslatorBudget({ maxTurnBytes: 1 });
+    const encode = spyOn(TextEncoder.prototype, "encode");
+    try {
+      const request = adapter().buildRequest({
+        modelId: "example-model", context: { messages: [] }, stream: true, options: {},
+        _rawBody: { model: "example-model", input: "中文😀é\ud800x\udc00", temperature: 1e20 },
+      }, { headers: new Headers(), translatorBudget: budget });
+      expect(encode).not.toHaveBeenCalled();
+      encode.mockRestore();
+      expect(budget.snapshot()).toMatchObject({
+        currentBytes: encoder.encode(request.body).byteLength, overflows: 0,
+      });
+      request.releaseBodyObservation?.();
+      request.releaseBodyObservation?.();
+      expect(budget.snapshot().currentBytes).toBe(0);
+    } finally { encode.mockRestore(); budget.dispose(); }
+  });
+
+  test("buffered compaction preserves the serialized payload cap without an encoded copy", async () => {
+    const payload = {
+      output: [{ type: "message", content: [{ type: "output_text", text: "中文😀\ud800" }] }],
+      usage: { input_tokens: 1e20, output_tokens: 1, metadata: "\udc00" },
+    };
+    const wire = encoder.encode(JSON.stringify(payload));
+    const budget = createTranslatorBudget({ maxTurnBytes: wire.byteLength });
+    const response = new Response(wire);
+    const encode = spyOn(TextEncoder.prototype, "encode");
+    try {
+      const events = await adapter().parseResponse!(response, budget);
+      expect(events[0]).toEqual({ type: "text_delta", text: "中文😀\ud800" });
+      expect(encode).not.toHaveBeenCalled();
+      expect(budget.snapshot()).toMatchObject({ currentBytes: wire.byteLength, overflows: 0 });
+    } finally { encode.mockRestore(); budget.dispose(); }
+    const limited = createTranslatorBudget({ maxTurnBytes: wire.byteLength - 1 });
+    try {
+      await expect(adapter().parseResponse!(new Response(wire), limited)).rejects.toMatchObject({
+        code: "translation_buffer_limit",
+      });
+    } finally { limited.dispose(); }
+  });
+
+  test("compaction counts only new fragments without request-sized encoded arrays", async () => {
+    const count = 256;
+    const fragment = "x".repeat(1024);
+    const wire = encoder.encode(frame({ type: "response.output_text.delta", delta: fragment }).repeat(count)
+      + frame({ type: "response.completed", response: { output: [] } }));
+    const response = new Response(wire);
+    const budget = createTranslatorBudget();
+    const originalByteLength = Buffer.byteLength;
+    let countedCodeUnits = 0;
+    const byteLength = spyOn(Buffer, "byteLength").mockImplementation((value, encoding) => {
+      if (typeof value === "string") countedCodeUnits += value.length;
+      return originalByteLength(value, encoding);
+    });
+    const encode = spyOn(TextEncoder.prototype, "encode");
+    try {
+      const events: AdapterEvent[] = [];
+      for await (const event of adapter().parseStream(response, budget)) events.push(event);
+      expect(events.filter(event => event.type === "heartbeat")).toHaveLength(count);
+      expect(events.at(-2)).toEqual({ type: "text_delta", text: fragment.repeat(count) });
+      expect(events.at(-1)).toEqual({ type: "done" });
+      expect(budget.snapshot()).toMatchObject({ currentBytes: 0, overflows: 0 });
+      expect(countedCodeUnits).toBeLessThanOrEqual(count * fragment.length + 1024);
+      expect(encode).not.toHaveBeenCalled();
+    } finally { byteLength.mockRestore(); encode.mockRestore(); budget.dispose(); }
+  });
+
+  test.each(["response.output_text.delta", "response.output_text.done"])(
+    "%s counts surrogate pairs joined across fragments exactly", async type => {
+      const fragments = ["中\ud83d", "", "\ude00", "\ud800", "x\udc00", "é"];
+      let combined = "";
+      const expectedBytes = fragments.map(fragment => encoder.encode(combined += fragment).byteLength);
+      const wire = encoder.encode(fragments.map(fragment => frame({
+        type, [type.endsWith("delta") ? "delta" : "text"]: fragment,
+      })).join(""));
+      const budget = createTranslatorBudget();
+      const reserve = spyOn(budget, "reserveTransient");
+      try {
+        const events: AdapterEvent[] = [];
+        for await (const event of adapter().parseStream(new Response(wire), budget)) events.push(event);
+        expect(reserve.mock.calls.filter(([, scope]) => scope.kind === "retained_collectors")
+          .map(([bytes]) => bytes)).toEqual(expectedBytes);
+        expect(events.at(-2)).toEqual({ type: "text_delta", text: combined });
+        expect(events.at(-1)).toEqual({ type: "done" });
+        expect(budget.snapshot().currentBytes).toBe(0);
+      } finally { reserve.mockRestore(); budget.dispose(); }
+    },
+  );
+
+  test("compaction replacement still admits the full old and new text overlap", async () => {
+    const fragment = "x".repeat(10_000);
+    const bytes = encoder.encode(frame({ type: "response.output_text.delta", delta: fragment }));
+    const budget = createTranslatorBudget({ maxTurnBytes: 35_000 });
+    let sent = 0;
+    let cancelled = false;
+    const response = new Response(new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent++ < 2) controller.enqueue(bytes);
+        else controller.close();
+      },
+      cancel() { cancelled = true; },
+    }, { highWaterMark: 0 }));
+    const iterator = adapter().parseStream(response, budget);
+    try {
+      expect(await iterator.next()).toEqual({ done: false, value: { type: "heartbeat" } });
+      await expect(iterator.next()).rejects.toMatchObject({ code: "translation_buffer_limit" });
+      expect(cancelled).toBe(true);
+      expect(budget.snapshot()).toMatchObject({ currentBytes: 0, overflows: 1 });
+    } finally { await iterator.return(undefined); budget.dispose(); }
+    expect(budget.snapshot().currentBytes).toBe(0);
+  });
+
+  test("terminal replacement releases old snapshot and usage while retaining the current ciphertext", async () => {
+    const oldUsage = { input_tokens: 1, output_tokens: 2, metadata: "中文\ud800" };
+    const newUsage = { input_tokens: 3, output_tokens: 4, metadata: "😀\udc00" };
+    const oldCiphertext = "old-中文";
+    const ciphertext = "new-😀";
+    const terminal = (text: string, encrypted: string, usage?: unknown) => ({
+      type: "response.completed", response: {
+        output: [
+          { type: "message", content: [{ type: "output_text", text }] },
+          { type: "compaction", encrypted_content: encrypted },
+        ], ...(usage === undefined ? {} : { usage }),
+      },
+    });
+    const wire = encoder.encode(frame({ type: "response.output_text.delta", delta: "partial" })
+      + frame({ type: "response.output_text.done", text: "fallback" })
+      + frame(terminal("old snapshot", oldCiphertext, oldUsage))
+      + frame(terminal("new snapshot", ciphertext, newUsage))
+      + frame(terminal("", ciphertext)));
+    const budget = createTranslatorBudget();
+    const reserve = spyOn(budget, "reserveTransient");
+    try {
+      const events: AdapterEvent[] = [];
+      for await (const event of adapter().parseStream(new Response(wire), budget)) events.push(event);
+      expect(events).toEqual([
+        { type: "heartbeat" }, { type: "text_delta", text: "fallback" },
+        { type: "done", compactionEncryptedContent: ciphertext },
+      ]);
+      const expected = [
+        "partial", "fallback", oldCiphertext, "old snapshot", JSON.stringify(oldUsage),
+        ciphertext, "new snapshot", JSON.stringify(newUsage), ciphertext, "",
+      ].map(text => encoder.encode(text).byteLength);
+      expect(reserve.mock.calls.filter(([, scope]) => scope.kind === "retained_collectors")
+        .map(([bytes]) => bytes)).toEqual(expected);
+      expect(budget.snapshot().currentBytes).toBe(encoder.encode(ciphertext).byteLength);
+    } finally { reserve.mockRestore(); budget.dispose(); }
+    expect(budget.snapshot().currentBytes).toBe(0);
+  });
+
+  test.each(["response.failed", "response.incomplete", "consumer return"])(
+    "%s releases partial collectors and cancels upstream", async ending => {
+      const partial = "中\ud800";
+      const endingPayload = ending === "response.failed"
+        ? { type: ending, response: { error: { message: "stopped" } } }
+        : { type: ending, response: { incomplete_details: { reason: "stopped" } } };
+      const bytes = encoder.encode(frame({ type: "response.output_text.delta", delta: partial })
+        + (ending === "consumer return" ? "" : frame(endingPayload)));
+      const budget = createTranslatorBudget();
+      let cancelled = false;
+      const response = new Response(new ReadableStream<Uint8Array>({
+        start(controller) { controller.enqueue(bytes); },
+        cancel() { cancelled = true; },
+      }, { highWaterMark: 0 }));
+      const iterator = adapter().parseStream(response, budget);
+      try {
+        expect(await iterator.next()).toEqual({ done: false, value: { type: "heartbeat" } });
+        if (ending !== "consumer return") {
+          expect(await iterator.next()).toEqual({ done: false, value: ending === "response.failed"
+            ? { type: "error", message: "stopped" } : { type: "incomplete", reason: "stopped" } });
+          expect(await iterator.next()).toEqual({ done: true, value: undefined });
+        } else {
+          await iterator.return(undefined);
+        }
+        expect(cancelled).toBe(true);
+        expect(budget.snapshot().currentBytes).toBe(0);
+      } finally { await iterator.return(undefined); budget.dispose(); }
+      expect(budget.snapshot().currentBytes).toBe(0);
+    },
+  );
+});
 
 describe("native routed code-mode result visibility", () => {
   const routed = { adapter: "openai-responses", baseUrl: "https://api.x.ai/v1", authMode: "key" as const };
@@ -154,7 +351,6 @@ describe("native routed code-mode result visibility", () => {
 });
 
 describe("external image wire matrix", () => {
-  // Same decodable 1x1 PNG as anthropic-image-normalize.test.ts; no fetch is needed.
   const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
   const dataUrl = `data:image/png;base64,${png}`;
   const httpsUrl = "https://images.example/second.png";
@@ -335,6 +531,56 @@ test("canonical forward providers normalize trailing slashes and let the pool ov
   expect(request.headers["chatgpt-account-id"]).toBe("runtime-account");
 });
 
+test("noncanonical Responses preserves provider-owned safety-buffering hints", async () => {
+  const upstream = [
+    'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_custom"},"safety_buffering":{"provider_owned":true}}\n\n',
+    'event: response.metadata\ndata: {"type":"response.metadata","metadata":{"type":"safety_buffering","provider_owned":true}}\n\n',
+    'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_custom","status":"completed","output":[]}}\n\n',
+    "data: [DONE]\n\n",
+  ].join("");
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(upstream, { headers: {
+    "content-type": "text/event-stream",
+    "x-codex-safety-buffering-enabled": "provider-owned",
+    "x-codex-safety-buffering-faster-model": "provider-model",
+  } })) as typeof fetch;
+  try {
+    for (const providerConfig of [
+      {
+        adapter: "openai-responses",
+        baseUrl: "https://fixture.test/v1",
+        authMode: "key" as const,
+        apiKey: "fixture-key", models: ["model", "provider-model"],
+      },
+      {
+        adapter: "openai-responses",
+        baseUrl: "https://fixture.test/v1",
+        authMode: "forward" as const,
+        headers: { authorization: "Bearer provider-static" }, models: ["model", "provider-model"],
+      },
+    ]) {
+      const config = {
+        port: 0,
+        defaultProvider: "fixture",
+        dropCodexSafetyBuffering: true,
+        providers: { fixture: providerConfig },
+      } as OcxConfig;
+      takeSpendHome();
+      const response = await handleResponses(new Request("http://localhost/v1/responses", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "fixture/model", stream: true, input: "ping" }),
+      }), config, { model: "", provider: "" });
+
+      expect(response.headers.get("x-codex-safety-buffering-enabled")).toBe("provider-owned");
+      expect(response.headers.get("x-codex-safety-buffering-faster-model")).toBe("provider-model"); // a configured model of this provider
+      expect(await response.text()).toBe(upstream);
+    }
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
 test("noncanonical pool-required providers use only their configured static credentials", () => {
   const adapter = createResponsesPassthroughAdapter({
     adapter: "openai-responses",
@@ -453,23 +699,6 @@ test("passthrough serialized-body observation releases after the request settles
   budget.dispose();
 });
 
-function buildKeyAuthUrl(baseUrl: string, responsesPath?: string): string {
-  const adapter = createResponsesPassthroughAdapter({
-    adapter: "openai-responses",
-    baseUrl,
-    authMode: "key" as const,
-    apiKey: "sk-test",
-    ...(responsesPath === undefined ? {} : { responsesPath }),
-  });
-  return adapter.buildRequest({
-    modelId: "test-model",
-    context: { messages: [] },
-    stream: true,
-    options: {},
-    _rawBody: { model: "test-model", input: "ping" },
-  }, { headers: new Headers() }).url;
-}
-
 describe("OpenAI Responses key-auth URL construction", () => {
   test("BUG-R289 preserves legacy /v1/responses URL when responsesPath is absent", () => {
     for (const [baseUrl, expectedUrl] of [
@@ -500,12 +729,6 @@ describe("OpenAI Responses key-auth URL construction", () => {
   });
 });
 
-/**
- * DeepSeek documents `POST /responses` with no `/v1` segment
- * (https://api-docs.deepseek.com/api/create-response/). Commit e743660fc defaulted
- * deepseek-v4-flash onto the Responses wire but left the path unset, so the adapter
- * fell back to the legacy `/v1/responses` construction and the wire could never route.
- */
 describe("DeepSeek Responses endpoint contract", () => {
   test("the seeded deepseek provider targets the documented /responses route", () => {
     const seed = providerConfigSeed(getProviderRegistryEntry("deepseek")!);
@@ -515,7 +738,6 @@ describe("DeepSeek Responses endpoint contract", () => {
   });
 
   test("a provider that declares no responsesPath still gets the legacy construction", () => {
-    // Negative control: the fix must not become a global change of the default branch.
     const seed = providerConfigSeed(getProviderRegistryEntry("cerebras")!);
     expect(seed.responsesPath).toBeUndefined();
     expect(buildKeyAuthUrl("https://api.cerebras.ai/v1", seed.responsesPath))
@@ -1348,7 +1570,8 @@ describe("OpenAI Responses passthrough sanitization", () => {
 
     for (const lite of [false, true]) {
       const body = build(lite);
-      const tools = lite ? body.input[0]?.tools : body.tools;
+      const tools = body.tools;
+      if (lite) expect(body.input).toEqual([]);
       expect(tools?.map(tool => tool.name)).toEqual([
         "mcp__codex_app__safe_union",
         "mcp__codex_app__plain",
@@ -1417,7 +1640,6 @@ describe("OpenAI Responses passthrough sanitization", () => {
     }).body) as { tool_choice: { tools: Array<{ name: string }> } };
     expect(narrowed.tool_choice.tools).toEqual([{ type: "function", name: "mcp__codex_app__plain" }]);
 
-    // Nothing left to point at is the forced case again.
     expect(() => build({
       type: "allowed_tools",
       mode: "auto",
@@ -1765,18 +1987,14 @@ describe("OpenAI Responses passthrough sanitization", () => {
   });
 
   test("backfills web_search_call actions in either missing direction (#930, #3071)", () => {
-    // The bridge fix only helps items created after it. A conversation that already
-    // recorded a legacy web_search_call replays that stored item every turn. DeepSeek's
-    // parser rejects an action without `queries` (#930) and Console Go rejects one
-    // without `query` (#3071) — so upgrading alone would leave those threads broken.
-    const adapter = createResponsesPassthroughAdapter(provider);
+    const adapter = createResponsesPassthroughAdapter({ ...provider, authMode: "key", apiKey: "fixture-key", baseUrl: "https://api.openai.com/v1" });
     const request = adapter.buildRequest({
       modelId: "provider-model",
       context: { messages: [] },
       stream: true,
       options: {},
       _rawBody: {
-        model: "provider-model",
+        model: "provider-model", tools: [{ type: "web_search" }],
         input: [
           { type: "web_search_call", id: "ws_legacy", status: "completed", action: { type: "search", query: "legacy" } },
           { type: "web_search_call", id: "ws_batch", status: "completed", action: { type: "search", queries: ["a", "b"] } },
@@ -1790,7 +2008,6 @@ describe("OpenAI Responses passthrough sanitization", () => {
     expect(input[0].action).toEqual({ type: "search", query: "legacy", queries: ["legacy"] });
     // Repaired: multi-query batch gains the singular `query` Console Go requires.
     expect(input[1].action).toEqual({ type: "search", query: "a", queries: ["a", "b"] });
-    // Untouched: not a search action.
     expect(input[2].action).toEqual({ type: "open_page", url: "https://example.test" });
   });
 
@@ -1799,14 +2016,14 @@ describe("OpenAI Responses passthrough sanitization", () => {
     // strings. Copying a non-string first member would satisfy the presence check and
     // still fail the Console Go validator this repair exists to satisfy — a repair that
     // reports success and produces an invalid shape is worse than no repair.
-    const adapter = createResponsesPassthroughAdapter(provider);
+    const adapter = createResponsesPassthroughAdapter({ ...provider, authMode: "key", apiKey: "fixture-key", baseUrl: "https://api.openai.com/v1" });
     const request = adapter.buildRequest({
       modelId: "provider-model",
       context: { messages: [] },
       stream: true,
       options: {},
       _rawBody: {
-        model: "provider-model",
+        model: "provider-model", tools: [{ type: "web_search" }],
         input: [
           { type: "web_search_call", id: "ws_num", status: "completed", action: { type: "search", queries: [42] } },
           { type: "web_search_call", id: "ws_obj", status: "completed", action: { type: "search", queries: [{ q: "x" }] } },
@@ -1816,7 +2033,6 @@ describe("OpenAI Responses passthrough sanitization", () => {
     }, meta);
     const input = (JSON.parse(request.body) as { input: Array<{ action: Record<string, unknown> }> }).input;
 
-    // Left alone: a non-string first member is not a query.
     expect(input[0].action).toEqual({ type: "search", queries: [42] });
     expect(input[1].action).toEqual({ type: "search", queries: [{ q: "x" }] });
     // Canonicalized: an empty array satisfies neither validator, so it becomes the same
@@ -1825,14 +2041,14 @@ describe("OpenAI Responses passthrough sanitization", () => {
   });
 
   test("repairs a partly-malformed or already-queried empty action (#3071)", () => {
-    const adapter = createResponsesPassthroughAdapter(provider);
+    const adapter = createResponsesPassthroughAdapter({ ...provider, authMode: "key", apiKey: "fixture-key", baseUrl: "https://api.openai.com/v1" });
     const request = adapter.buildRequest({
       modelId: "provider-model",
       context: { messages: [] },
       stream: true,
       options: {},
       _rawBody: {
-        model: "provider-model",
+        model: "provider-model", tools: [{ type: "web_search" }],
         input: [
           { type: "web_search_call", id: "ws_mixed", status: "completed", action: { type: "search", queries: ["a", 42] } },
           { type: "web_search_call", id: "ws_qempty", status: "completed", action: { type: "search", query: "legacy", queries: [] } },
@@ -1841,10 +2057,7 @@ describe("OpenAI Responses passthrough sanitization", () => {
     }, meta);
     const input = (JSON.parse(request.body) as { input: Array<{ action: Record<string, unknown> }> }).input;
 
-    // Left alone: deriving `query: "a"` would satisfy Console Go and leave DeepSeek to
-    // reject the same replay over the non-string second member.
     expect(input[0].action).toEqual({ type: "search", queries: ["a", 42] });
-    // Canonicalized without discarding the query the item already carried.
     expect(input[1].action).toEqual({ type: "search", query: "legacy", queries: ["legacy"] });
   });
 
@@ -1865,23 +2078,23 @@ describe("OpenAI Responses passthrough sanitization", () => {
       { item: { type: "agent_message", id: "msg_wrong-dialect", content: [{ type: "output_text", text: "routed reply" }] }, expectedId: undefined },
       { item: { type: "agent_message", id: "amsg_1", content: [{ type: "output_text", text: "routed reply" }] }, expectedId: "amsg_1" },
     ];
-    const input = cases.map(({ item }) => item);
+    const input = cases.map(({ item }) => item), savedInput = structuredClone(input);
     const request = adapter.buildRequest({
       modelId: "gpt-5.5",
       context: { messages: [] },
       stream: true,
       options: {},
-      _rawBody: { model: "gpt-5.5", input },
+      _rawBody: { model: "gpt-5.5", tools: [{ type: "web_search" }], input },
     }, { headers: new Headers({ authorization: "Bearer token" }) });
     const body = JSON.parse(request.body) as { input: Record<string, unknown>[] };
-
     cases.forEach(({ expectedId }, index) => {
       if (expectedId === undefined) expect(body.input[index]).not.toHaveProperty("id");
       else expect(body.input[index].id).toBe(expectedId);
     });
     expect(body.input[5]).toEqual(input[5]);
+    for (const index of [8, 9]) expect(body.input[index]).toMatchObject({ type: "web_search_call", status: "completed" });
+    expect(input).toEqual(savedInput);
   });
-
   test("strips all item ids when store is false and preserves them otherwise", () => {
     const adapter = createResponsesPassthroughAdapter(provider);
     const input = [
@@ -2112,11 +2325,7 @@ describe("OpenAI Responses passthrough sanitization", () => {
     });
   });
 
-  test("keeps the reserved functions group intact for codex-spark, flattens MCP groups (#3217)", () => {
-    // Codex 0.147+ on Responses Lite ships every ordinary client tool inside the reserved
-    // `functions` namespace group, carried in an `additional_tools` input item. Flattening that
-    // group made the backend answer `custom_tool_call { name: "exec", namespace: "exec" }`,
-    // which codex-rs concatenates into the unroutable `execexec` and loops on.
+  test("preserves native Responses Lite namespaces, deferred tools, and reasoning", () => {
     const adapter = createResponsesPassthroughAdapter(provider);
     const functionsGroup = {
       type: "namespace",
@@ -2134,40 +2343,35 @@ describe("OpenAI Responses passthrough sanitization", () => {
       tools: [{ type: "function", name: "search", parameters: { type: "object", properties: {} } }],
     };
     const request = adapter.buildRequest({
-      modelId: "gpt-5.3-codex-spark",
+      modelId: "gpt-5.6-sol",
       context: { messages: [] },
       stream: true,
       options: {},
       _rawBody: {
-        model: "gpt-5.3-codex-spark",
+        model: "gpt-5.6-sol",
         input: [
           { type: "additional_tools", role: "developer", tools: [functionsGroup, mcpGroup] },
           { type: "message", role: "user", content: [{ type: "input_text", text: "run pwd" }] },
         ],
         tools: [functionsGroup, mcpGroup],
+        parallel_tool_calls: true,
+        reasoning: { effort: "high", context: "all_turns", summary: "auto" },
       },
     }, { headers: new Headers({ authorization: "Bearer token" }) });
     const body = JSON.parse(request.body) as {
       tools: Array<Record<string, unknown>>;
       input: Array<{ type: string; tools?: Array<Record<string, unknown>> }>;
     };
-    const expectedGroup = {
-      type: "namespace",
-      name: "functions",
-      description: "client tools",
-      tools: [
-        { type: "custom", name: "exec", description: "shell" },
-        { type: "function", name: "wait", parameters: { type: "object", properties: {} } },
-      ],
-    };
-    // The reserved group survives as a group with its custom child; tool_search is still dropped
-    // and defer_loading still stripped inside it. The MCP group is still flattened.
-    expect(body.tools).toEqual([expectedGroup, { type: "function", name: "search", parameters: { type: "object", properties: {} } }]);
+    expect(body.tools).toEqual([functionsGroup, mcpGroup]);
     const additional = body.input.find(item => item.type === "additional_tools");
-    expect(additional?.tools).toEqual([expectedGroup, { type: "function", name: "search", parameters: { type: "object", properties: {} } }]);
+    expect(additional?.tools).toEqual([functionsGroup, mcpGroup]);
+    expect(body).toMatchObject({
+      parallel_tool_calls: true,
+      reasoning: { effort: "high", context: "all_turns", summary: "auto" },
+    });
   });
 
-  test("strips image_generation hosted tool for codex-spark passthrough", () => {
+  test("does not apply retired Spark tool or reasoning restrictions to a manually supplied id", () => {
     const adapter = createResponsesPassthroughAdapter(provider);
     const request = adapter.buildRequest({
       modelId: "gpt-5.3-codex-spark",
@@ -2176,18 +2380,33 @@ describe("OpenAI Responses passthrough sanitization", () => {
       options: {},
       _rawBody: {
         model: "gpt-5.3-codex-spark",
-        input: [],
+        input: [
+          { type: "custom_tool_call", call_id: "call_custom", name: "exec", input: "pwd" },
+          { type: "custom_tool_call_output", call_id: "call_custom", output: "workspace" },
+        ],
+        parallel_tool_calls: true,
+        reasoning: { effort: "high", context: "all_turns", summary: "auto" },
         tools: [
           { type: "function", name: "shell", parameters: {} },
           { type: "image_generation" },
+          { type: "tool_search" },
         ],
       },
     }, { headers: new Headers({ authorization: "Bearer token" }) });
     const body = JSON.parse(request.body) as { tools: { type: string }[] };
 
-    expect(body.tools).toHaveLength(1);
+    expect(body.tools).toHaveLength(3);
     expect(body.tools[0]).toMatchObject({ type: "function", name: "shell" });
-    expect(body.tools.some(t => t.type === "image_generation")).toBe(false);
+    expect(body.tools.some(t => t.type === "image_generation")).toBe(true);
+    expect(body.tools.some(t => t.type === "tool_search")).toBe(true);
+    expect(body).toMatchObject({
+      parallel_tool_calls: true,
+      reasoning: { effort: "high", context: "all_turns", summary: "auto" },
+      input: [
+        { type: "custom_tool_call", call_id: "call_custom", name: "exec", input: "pwd" },
+        { type: "custom_tool_call_output", call_id: "call_custom", output: "workspace" },
+      ],
+    });
   });
 
   test("keeps image_generation hosted tool for supported native slugs", () => {
@@ -2240,8 +2459,8 @@ describe("OpenAI Responses passthrough sanitization", () => {
       tool_choice: Record<string, unknown>;
     };
 
-    expect(body.tools).toBeUndefined();
-    expect(body.input[0]?.tools).toEqual([{ type: "web_search" }]);
+    expect(body.tools).toEqual([{ type: "web_search" }]);
+    expect(body.input).toEqual([]);
     expect(body.tool_choice).toEqual({ type: "web_search" });
   });
 
@@ -2403,10 +2622,7 @@ describe("OpenAI Responses passthrough sanitization", () => {
             tools: [{ type: "function", name: "read", defer_loading: true, parameters: {} }],
           },
         ],
-        input: [{
-          type: "additional_tools",
-          tools: [{ type: "function", name: "loose", defer_loading: true, parameters: {} }],
-        }],
+        input: [{ type: "additional_tools", tools: [{ type: "function", name: "loose", defer_loading: true, parameters: {} }] }],
       },
     }, { headers: new Headers() });
     const body = JSON.parse(request.body) as {
@@ -2417,7 +2633,9 @@ describe("OpenAI Responses passthrough sanitization", () => {
     expect(body.tools[0]).toEqual({ type: "web_search" });
     expect(body.tools[1]).toMatchObject({ type: "function", name: "workspace__read" });
     expect(body.tools[1]).not.toHaveProperty("defer_loading");
-    expect(body.input[0].tools[0]).not.toHaveProperty("defer_loading");
+    expect(body.tools[2]).toMatchObject({ type: "function", name: "loose" });
+    expect(body.tools[2]).not.toHaveProperty("defer_loading");
+    expect(body.input).toEqual([]);
   });
 
   test("preserves prompt_cache_key in the raw Responses passthrough body", () => {
@@ -2456,11 +2674,6 @@ describe("OpenAI Responses passthrough sanitization", () => {
     expect(body.prompt_cache_retention).toBe("24h");
   });
 
-  /**
-   * Issue #2092: the ChatGPT backend 400s a gpt-5.6 request that still carries the retired
-   * `prompt_cache_retention`. The strip is deliberately narrow, and these cases pin the
-   * narrowness itself — a wider strip passes the first block and fails the second.
-   */
   test.each(["gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"])(
     "drops the retired prompt_cache_retention for %s without inventing replacement options",
     modelId => {
@@ -2478,8 +2691,6 @@ describe("OpenAI Responses passthrough sanitization", () => {
       };
 
       expect(body.prompt_cache_retention).toBeUndefined();
-      // Translating "24h" into the replacement field would invent a caching decision the
-      // caller never made, so absence must stay absence.
       expect(body.prompt_cache_options).toBeUndefined();
     },
   );
@@ -2548,7 +2759,6 @@ describe("OpenAI Responses passthrough sanitization", () => {
     }, { headers: new Headers({ authorization: "Bearer token" }) });
     const body = JSON.parse(request.body) as { prompt_cache_retention?: string };
 
-    // A bare startsWith("gpt-5.6") would strip here and silently change an unrelated model.
     expect(body.prompt_cache_retention).toBe("24h");
   });
 
@@ -2673,7 +2883,7 @@ describe("OpenAI Responses passthrough sanitization", () => {
     }]);
   });
 
-  test("external task parsing preserves the existing raw passthrough repair", () => {
+  test("raw passthrough emits external task input as the same user turn the parser does (#6764)", () => {
     const adapter = createResponsesPassthroughAdapter({
       adapter: "openai-responses", baseUrl: "https://api.x.ai/v1", authMode: "key" as const, apiKey: "xai-test",
     });
@@ -2687,7 +2897,7 @@ describe("OpenAI Responses passthrough sanitization", () => {
     expect(raw).toEqual(original);
     const body = JSON.parse(adapter.buildRequest(parsed, meta).body) as { input: unknown[] };
     expect(body.input).toEqual([{ type: "message", role: "user", content: [
-      { type: "input_text", text: "[tool output for unknown call]\nexternal input" },
+      { type: "input_text", text: "external input" },
     ] }]);
   });
 
@@ -3006,7 +3216,6 @@ describe("OpenAI Responses hosted-tool name conflicts", () => {
     }, meta);
     const body = JSON.parse(request.body) as { tools: { type: string; name?: string }[] };
 
-    // Hosted image_generation dropped; the declared client tool wins and unrelated hosted tools stay.
     expect(body.tools).toHaveLength(2);
     expect(body.tools.some(t => t.type === "image_generation")).toBe(false);
     expect(body.tools.some(t => t.type === "function" && t.name === "image_gen__imagegen")).toBe(true);
@@ -3145,7 +3354,6 @@ describe("OpenAI Responses hosted-tool name conflicts", () => {
     };
     const additionalTools = body.input.find(item => item.type === "additional_tools");
 
-    // Preserve the input entry and unrelated tools while lowering the private namespace.
     expect(additionalTools).toBeDefined();
     expect(additionalTools?.role).toBe("developer");
     expect(additionalTools?.tools?.some(t => t.type === "namespace")).toBe(false);
@@ -3304,8 +3512,6 @@ describe("OpenAI Responses hosted-tool name conflicts", () => {
       tool_choice: { type: string; name: string };
     };
 
-    // The empty `image_gen` group declares nothing, and relaying `type: "namespace"` is the shape a
-    // strict gateway rejects for the whole request.
     expect(body.tools).toEqual([
       {
         type: "function",
@@ -3373,7 +3579,6 @@ describe("OpenAI Responses hosted-tool name conflicts", () => {
         },
       }, meta);
       const body = JSON.parse(request.body) as { tool_choice: unknown };
-      // Unconfigured model: ordinary normalization applies, the hosted preference does not.
       expect(body.tool_choice).toEqual({ type: "function", name: "image_gen.imagegen" });
     }
   });
@@ -3684,7 +3889,6 @@ describe("OpenAI Responses hosted-tool name conflicts", () => {
     }, meta);
     const body = JSON.parse(request.body) as { tools: Array<Record<string, unknown>> };
 
-    // The empty namespace group is lowered away; only the hosted tool reaches the wire.
     expect(body.tools).toEqual([{ type: "image_generation" }]);
   });
 
@@ -3709,7 +3913,6 @@ describe("OpenAI Responses hosted-tool name conflicts", () => {
     }, meta);
     const body = JSON.parse(request.body) as { tools: Array<Record<string, unknown>> };
 
-    // The empty namespace group is lowered away; only the hosted tool reaches the wire.
     expect(body.tools).toEqual([{ type: "image_generation" }]);
   });
 
@@ -3818,7 +4021,6 @@ describe("OpenAI Responses hosted-tool name conflicts", () => {
   });
 
   test("forward backend preserves the private image_gen namespace and hosted tool", () => {
-    // The ChatGPT backend understands the private namespace; lowering it would change native behavior.
     const adapter = createResponsesPassthroughAdapter(provider);
     const request = adapter.buildRequest({
       modelId: "gpt-5.5",
@@ -3944,7 +4146,7 @@ describe("routed namespace and custom-tool identity", () => {
     }
   });
 
-  test("adapter custom provenance does not add excluded or colliding namespace aliases", () => {
+  test("adapter custom provenance does not add excluded or colliding namespace aliases", async () => {
     const adapter = createResponsesPassthroughAdapter(config.providers.fixture!);
     const build = (tools: unknown[], tool_choice: unknown) => adapter.buildRequest({
       modelId: "routed-model", context: { messages: [] }, stream: false, options: {},
@@ -3963,6 +4165,15 @@ describe("routed namespace and custom-tool identity", () => {
     expect(collision.convertedRoutedNamespaceToolAliases?.get(`${customNamespace}__read`)?.kind).toBe("custom");
     expect(() => build([...rawTools, { type: "function", name: `${customNamespace}__read`, parameters: {} }], "auto"))
       .toThrow("namespace tool wire-name collision");
+    takeSpendHome();
+    const refused = await handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "fixture/routed-model", input: "read", tools: [
+        { type: "function", name: "files__read", parameters: {} }, { type: "namespace", name: "files", tools: [{ name: "read" }] },
+      ] }),
+    }), config, { model: "", provider: "" });
+    expect(refused.status).toBe(400);
+    expect(await refused.text()).toContain("namespace tool wire-name collision");
   });
 
   test("round-trips same-named namespaced custom and function calls through JSON and SSE", async () => {
@@ -4037,26 +4248,18 @@ describe("routed namespace and custom-tool identity", () => {
     });
 
     try {
+      takeSpendHome();
       const jsonResponse = await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(requestBody(false)),
       }), config, { model: "", provider: "" });
       const json = await jsonResponse.json() as { output: Array<Record<string, unknown>> };
-      expect(json.output[0]).toMatchObject({
-        type: "custom_tool_call",
-        namespace: customNamespace,
-        name: "read",
-        input: "freeform payload",
-      });
+      expect(json.output[0]).toMatchObject({ type: "custom_tool_call", namespace: customNamespace, name: "read", input: "freeform payload" });
       expect(json.output[0]).not.toHaveProperty("arguments");
-      expect(json.output[1]).toMatchObject({
-        type: "function_call",
-        namespace: functionNamespace,
-        name: "read",
-        arguments: "{}",
-      });
+      expect(json.output[1]).toMatchObject({ type: "function_call", namespace: functionNamespace, name: "read", arguments: "{}" });
 
+      takeSpendHome();
       const sseResponse = await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -4070,18 +4273,8 @@ describe("routed namespace and custom-tool identity", () => {
       const completed = payloads.find(payload => payload.type === "response.completed") as {
         response: { output: Array<Record<string, unknown>> };
       } | undefined;
-      expect(completed?.response.output[0]).toMatchObject({
-        type: "custom_tool_call",
-        namespace: customNamespace,
-        name: "read",
-        input: "freeform payload",
-      });
-      expect(completed?.response.output[1]).toMatchObject({
-        type: "function_call",
-        namespace: functionNamespace,
-        name: "read",
-        arguments: "{}",
-      });
+      expect(completed?.response.output[0]).toMatchObject({ type: "custom_tool_call", namespace: customNamespace, name: "read", input: "freeform payload" });
+      expect(completed?.response.output[1]).toMatchObject({ type: "function_call", namespace: functionNamespace, name: "read", arguments: "{}" });
       expect(payloads.some(payload => payload.type === "response.custom_tool_call_input.done")).toBe(true);
       expect(payloads.some(payload => payload.type === "response.function_call_arguments.done")).toBe(true);
 
@@ -4121,6 +4314,7 @@ describe("routed namespace and custom-tool identity", () => {
     }) as typeof fetch;
 
     try {
+      takeSpendHome();
       const response = await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -4309,7 +4503,6 @@ describe("replayed compaction blobs", () => {
     ]);
   });
 
-  // The proxy's own envelope is transparent base64, so no upstream can read it anywhere.
   test("lowers proxy-minted ocx1 envelopes on every destination", () => {
     const item = { type: "compaction", encrypted_content: encodeCompactionSummary("prior work") };
     for (const target of [provider, openaiKeyedProvider, routedProvider]) {
@@ -4323,7 +4516,6 @@ describe("replayed compaction blobs", () => {
     }
   });
 
-  // A bare marker carries no blob, so there is nothing to mis-route.
   test("leaves compaction items without encrypted_content alone", () => {
     for (const target of [provider, routedProvider]) {
       for (const type of ["compaction", "context_compaction"]) {
@@ -4467,11 +4659,15 @@ describe("raw usage passthrough on the forward path (#41980 parity, #37138 adjac
     stream,
     input: [{ role: "user", content: [{ type: "input_text", text: "hi" }] }],
   });
-  const call = (stream: boolean) => handleResponses(new Request("http://localhost/v1/responses", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: requestBody(stream),
-  }), config, { model: "", provider: "" });
+  // Inside the arrow: taken beside it, at collection time, the first teardown drops it for good.
+  const call = (stream: boolean) => {
+    takeSpendHome();
+    return handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: requestBody(stream),
+    }), config, { model: "", provider: "" });
+  };
 
   test("streamed response.completed with usage extras reaches the client byte-identical", async () => {
     const savedFetch = globalThis.fetch;
@@ -4532,4 +4728,33 @@ describe("raw usage passthrough on the forward path (#41980 parity, #37138 adjac
       globalThis.fetch = savedFetch;
     }
   });
+});
+
+
+test("canonical Responses hint suppression is opt-in at the request boundary", async () => {
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response([
+    'data: {"type":"response.created","response":{"id":"resp_hint"},"safety_buffering":true}\n\n',
+    'data: {"type":"response.metadata","metadata":{"type":"safety_buffering"}}\n\n',
+    'data: {"type":"response.completed","response":{"id":"resp_hint","status":"completed","output":[]}}\n\n',
+  ].join(""), { headers: { "content-type": "text/event-stream",
+    "x-codex-safety-buffering-enabled": "true", "x-codex-safety-buffering-faster-model": "fixture-model", "x-codex-turn-id": "fixture-turn" } })) as typeof fetch;
+  try {
+    for (const dropCodexSafetyBuffering of [undefined, false, true]) {
+      const config = { port: 0, dropCodexSafetyBuffering, providers: { openai: {
+        ...provider, codexAccountMode: "direct", upstreamWebsocket: false,
+      } } } as OcxConfig;
+      takeSpendHome();
+      const response = await handleResponses(new Request("http://localhost/v1/responses", {
+        method: "POST", headers: { "content-type": "application/json", authorization: "Bearer fixture-forward-token" },
+        body: JSON.stringify({ model: "openai/gpt-5.6-sol", input: "ping", stream: true }),
+      }), config, { model: "", provider: "" });
+      expect(response.status).toBe(200);
+      expect(response.headers.has("x-codex-safety-buffering-enabled")).toBe(dropCodexSafetyBuffering !== true);
+      expect(response.headers.get("x-codex-turn-id")).toBe("fixture-turn");
+      const text = await response.text();
+      expect(text.includes("safety_buffering")).toBe(dropCodexSafetyBuffering !== true);
+      expect(text).toContain("response.completed");
+    }
+  } finally { globalThis.fetch = savedFetch; }
 });

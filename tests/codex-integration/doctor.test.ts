@@ -1,29 +1,34 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as proxyLiveness from "../../src/server/proxy-liveness";
+import * as startupHealth from "../../src/codex/autostart-health";
+import * as cliStatus from "../../src/cli/status";
+import * as desktopSupervision from "../../src/service/desktop-supervision.mjs";
 import * as cliHelp from "../../src/cli/help";
 import { getDefaultConfig } from "../../src/config";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import {
   collectPaths,
   detectFsType,
   collectConfiguredProxy,
+  collectDefaultModelExposure,
   collectProxyEnv,
   collectRunningProxyEnv,
   chatgptPublicEndpointHint,
   collectWslDualInstall,
   fetchServiceMemory,
+  formatResponseSpillLines,
   formatResponseTempLines,
   formatServiceMemoryLines,
   parseProcessEnvBlock,
   probeWham,
   proxyDownRestartHint,
   resolveCodexHomeDir,
-  runDoctor,
   type ServiceMemoryData,
 } from "../../src/cli/doctor";
+import { runDoctor } from "../../src/cli/doctor-command";
 import { collectOrcaCodexHomeDiagnostic } from "../../src/codex/home";
 import { NativeProfileError } from "../../src/codex/native-profile-types";
 import {
@@ -34,6 +39,9 @@ import {
   LOCAL_MANAGEMENT_READ_PATHS,
   verifyLocalManagementReadCapability,
 } from "../../src/lib/local-management-capability";
+import { createLocalAttestationProof, LOCAL_ATTESTATION_PROOF_HEADER } from "../../src/lib/local-management-attestation";
+import { readRuntimePort, removeRuntimePort, writeRuntimePort } from "../../src/config/process-state";
+import { fetchNativeMainAdmission, formatNativeMainAdmissionLines, isOwnershipFence, localOwnershipRecheck } from "../../src/cli/doctor";
 import { findDeadPid } from "../helpers/dead-pid";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { STORE_BUDGET_MS } from "../helpers/test-budget";
@@ -81,6 +89,38 @@ describe("doctor", () => {
     else process.env.OPENCODEX_ADMIN_AUTH_TOKEN = prevAdminToken;
     if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
   });
+
+  test("offline doctor explains a hashless routed journal without exposing or changing either state", async () => {
+    const configPath = join(TEST_CODEX_HOME, "config.toml");
+    const journalPath = join(TEST_CODEX_HOME, "opencodex-journal.json");
+    const original = "# private original comment\n";
+    const current = '# Auto-injected by opencodex\nopenai_base_url = "http://127.0.0.1:10100/v1"\n# private later edit\n';
+    const journal = JSON.stringify({ version: 1, originalConfig: Buffer.from(original).toString("base64"),
+      originalProfile: null, pid: 99, owner: { kind: "process", pid: 99 } });
+    writeFileSync(configPath, current);
+    writeFileSync(journalPath, journal);
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((...args) => { lines.push(args.join(" ")); });
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
+    const live = spyOn(proxyLiveness, "findLiveProxy").mockResolvedValue(null);
+    const previousExitCode = process.exitCode;
+    try {
+      await runDoctor([]);
+      const output = lines.join("\n");
+      expect(output).toContain("config.toml: differs from original. Injected state not recorded.");
+      expect(output).toContain("opencodex.config.toml: absent in both states. Injected state not recorded.");
+      expect(output).not.toContain("private original comment");
+      expect(output).not.toContain("private later edit");
+      expect(readFileSync(configPath, "utf8")).toBe(current);
+      expect(readFileSync(journalPath, "utf8")).toBe(journal);
+      expect(existsSync(join(TEST_CODEX_HOME, "opencodex.config.toml"))).toBe(false);
+    } finally {
+      process.exitCode = previousExitCode;
+      live.mockRestore();
+      fetch.mockRestore();
+      log.mockRestore();
+    }
+  }, STORE_BUDGET_MS);
 
   test("path report flips auth.json/config.json from absent to present", () => {
     let rows = collectPaths();
@@ -421,6 +461,210 @@ describe("doctor", () => {
   });
 });
 
+describe("live native-main admission in doctor", () => {
+  test("reports the fenced proxy's result through its attested admission response", async () => {
+    // The doctor caller's own startup gate is normally ready. The fenced verdict must come
+    // from the distinct service process identified by this live target, never that local gate.
+    const target = { hostname: "127.0.0.1", port: 10100, pid: 4242, source: "runtime" } as const;
+    const secret = "A".repeat(43);
+    const nonce = "B".repeat(43);
+    const now = 1_800_000_000_000;
+    const report = await fetchNativeMainAdmission(target, {
+      readRuntime: () => ({ pid: 4242, port: 10100, attestationSecret: secret }),
+      createNonce: () => nonce,
+      now: () => now,
+      fetchImpl: (async (_input, init) => {
+        const requestHeaders = new Headers(init?.headers);
+        expect(requestHeaders.get(LOCAL_MANAGEMENT_EXPECTED_PID_HEADER)).toBe("4242");
+        expect(verifyLocalManagementReadCapability(
+          secret,
+          requestHeaders.get(LOCAL_MANAGEMENT_NONCE_HEADER),
+          "GET",
+          LOCAL_MANAGEMENT_READ_PATHS.nativeMainAdmission,
+          4242,
+          10100,
+          Number(requestHeaders.get(LOCAL_MANAGEMENT_CAPABILITY_EXPIRES_AT_HEADER)),
+          requestHeaders.get(LOCAL_MANAGEMENT_CAPABILITY_HEADER),
+          now,
+        )).toBe(true);
+        return Response.json({
+          admissionStatus: "blocked",
+          admissionBlockReason: "foreign-ownership",
+        }, {
+          status: 200,
+          headers: {
+            [LOCAL_ATTESTATION_PROOF_HEADER]: createLocalAttestationProof(secret, nonce, 4242, 10100)!,
+          },
+        });
+      }) as typeof fetch,
+    });
+
+    expect(report).toEqual({ status: "blocked", reason: "foreign-ownership" });
+    expect(formatNativeMainAdmissionLines(report).join("\n")).toContain("reason: foreign-ownership");
+  });
+
+  test("reports an error status as unavailable, including an older proxy without the route", async () => {
+    const target = { hostname: "127.0.0.1", port: 10100, pid: 4242, source: "runtime" } as const;
+    const secret = "A".repeat(43);
+    const nonce = "B".repeat(43);
+    const read = (status: number, body: Record<string, unknown>) => fetchNativeMainAdmission(target, {
+      readRuntime: () => ({ pid: 4242, port: 10100, attestationSecret: secret }),
+      createNonce: () => nonce,
+      now: () => 1_800_000_000_000,
+      fetchImpl: (async () => Response.json(body, {
+        status,
+        headers: { [LOCAL_ATTESTATION_PROOF_HEADER]: createLocalAttestationProof(secret, nonce, 4242, 10100)! },
+      })) as unknown as typeof fetch,
+    });
+    expect(await read(404, { error: "Not found" })).toEqual({ status: "unavailable", reason: "http 404" });
+    const fenced = await read(503, { admissionStatus: "blocked", admissionBlockReason: "foreign-ownership" });
+    expect(fenced).toEqual({ status: "unavailable", reason: "http 503" });
+    expect(formatNativeMainAdmissionLines(fenced)).toEqual(["  --  native-main admission unavailable from the running proxy"]);
+  });
+
+  test("reports a healthy ready proxy as no admission warning", async () => {
+    const target = { hostname: "127.0.0.1", port: 10100, pid: 4242, source: "runtime" } as const;
+    const secret = "A".repeat(43);
+    const nonce = "B".repeat(43);
+    const report = await fetchNativeMainAdmission(target, {
+      readRuntime: () => ({ pid: 4242, port: 10100, attestationSecret: secret }),
+      createNonce: () => nonce,
+      now: () => 1_800_000_000_000,
+      fetchImpl: (async () => Response.json({ admissionStatus: "ready" }, {
+        status: 200,
+        headers: { [LOCAL_ATTESTATION_PROOF_HEADER]: createLocalAttestationProof(secret, nonce, 4242, 10100)! },
+      })) as typeof fetch,
+    });
+
+    expect(report).toEqual({ status: "ready" });
+    expect(formatNativeMainAdmissionLines(report)).toEqual([]);
+  });
+
+  test("names the local ownership re-check under an ownership fence", () => {
+    const report = { status: "blocked", reason: "ownership-unknown" } as const;
+    const recheck = {
+      ownership: "unknown",
+      reason: "the launcher wrapper does not look like a generated opencodex service wrapper: C:\ocx\opencodex-service.cmd",
+    } as const;
+    expect(isOwnershipFence(report)).toBe(true);
+    expect(isOwnershipFence({ status: "blocked", reason: "foreign-ownership" })).toBe(true);
+    expect(isOwnershipFence({ status: "blocked", reason: "recovery-pending" })).toBe(false);
+    expect(isOwnershipFence({ status: "ready" })).toBe(false);
+    expect(formatNativeMainAdmissionLines(report, recheck)).toContain(`       Local re-check (unknown): ${recheck.reason}`);
+    expect(formatNativeMainAdmissionLines(report)).toHaveLength(2);
+  });
+
+  test("reports a re-check that throws instead of failing doctor", () => {
+    expect(localOwnershipRecheck(() => { throw new Error("schtasks timed out"); }))
+      .toEqual({ ownership: "unknown", reason: "inspection failed: schtasks timed out" });
+  });
+
+  test("runDoctor reports a separate fenced service process, not its local gate", async () => {
+    const secret = "A".repeat(43);
+    const home = mkdtempSync(join(tmpdir(), "ocx-doctor-admission-"));
+    const opencodexHome = join(home, "opencodex");
+    const codexHome = join(home, "codex");
+    mkdirSync(opencodexHome, { recursive: true });
+    mkdirSync(codexHome, { recursive: true });
+    const previousOpenCodexHome = process.env.OPENCODEX_HOME;
+    const previousCodexHome = process.env.CODEX_HOME;
+    const previousRuntime = readRuntimePort();
+    const serverUrl = new URL("../../src/server/direct-local-http.ts", import.meta.url).href;
+    const authUrl = new URL("../../src/lib/local-management-attestation.ts", import.meta.url).href;
+    const capabilityUrl = new URL("../../src/lib/local-management-capability.ts", import.meta.url).href;
+    const source = [
+      `const { directLocalHttpFetch } = await import(${JSON.stringify(serverUrl)});`,
+      `const { createLocalAttestationProof, LOCAL_ATTESTATION_PROOF_HEADER } = await import(${JSON.stringify(authUrl)});`,
+      `const { LOCAL_MANAGEMENT_NONCE_HEADER, LOCAL_MANAGEMENT_READ_PATHS } = await import(${JSON.stringify(capabilityUrl)});`,
+      `const secret = process.env.OCX_TEST_NATIVE_DOCTOR_PROXY_SECRET;`,
+      `const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {`,
+      `  const url = new URL(request.url);`,
+      `  const nonce = request.headers.get(LOCAL_MANAGEMENT_NONCE_HEADER);`,
+      `  const proof = nonce ? createLocalAttestationProof(secret, nonce, process.pid, server.port) : null;`,
+      `  const headers = proof ? { [LOCAL_ATTESTATION_PROOF_HEADER]: proof } : undefined;`,
+      `  if (url.pathname === LOCAL_MANAGEMENT_READ_PATHS.nativeMainAdmission) return Response.json({ admissionStatus: "blocked", admissionBlockReason: "foreign-ownership" }, { status: 200, headers });`,
+      `  if (url.pathname === LOCAL_MANAGEMENT_READ_PATHS.systemMemory) return Response.json({}, { status: 401, headers });`,
+      `  return Response.json({}, { status: 404, headers });`,
+      `} });`,
+      `console.log(JSON.stringify({ pid: process.pid, port: server.port }));`,
+    ].join("\n");
+    const proxy = spawn(process.execPath, ["-e", source], {
+      cwd: process.cwd(),
+      env: { ...process.env, OCX_TEST_NATIVE_DOCTOR_PROXY_SECRET: secret },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let childStderr = "";
+    proxy.stderr.setEncoding("utf8").on("data", (chunk: string) => { childStderr += chunk; });
+    const { pid, port } = await new Promise<{ pid: number; port: number }>((resolve, reject) => {
+      let stdout = "";
+      const timer = setTimeout(() => {
+        proxy.kill("SIGTERM");
+        reject(new Error(`native doctor test proxy did not start: ${childStderr}`));
+      }, 8_000);
+      proxy.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+        stdout += chunk;
+        for (const line of stdout.split("\n")) {
+          try {
+            const ready = JSON.parse(line) as { pid?: unknown; port?: unknown };
+            if (typeof ready.pid === "number" && typeof ready.port === "number") {
+              clearTimeout(timer);
+              resolve({ pid: ready.pid, port: ready.port });
+              return;
+            }
+          } catch { /* Bun preloads may print a diagnostic before the readiness record. */ }
+        }
+      });
+      proxy.once("error", error => { clearTimeout(timer); reject(error); });
+      proxy.once("exit", code => { clearTimeout(timer); reject(new Error(`native doctor test proxy exited (${code}): ${childStderr}`)); });
+    });
+    const target = { hostname: "127.0.0.1", port, pid, source: "runtime" as const };
+    const restore: Array<() => void> = [];
+    const logs: string[] = [];
+    try {
+      process.env.OPENCODEX_HOME = opencodexHome;
+      process.env.CODEX_HOME = codexHome;
+      writeRuntimePort({ pid, port, hostname: "127.0.0.1", attestationSecret: secret });
+      writeFileSync(join(opencodexHome, "config.json"), JSON.stringify({ ...getDefaultConfig(), port, hostname: "127.0.0.1", codexAutoStart: false }));
+      const live = spyOn(proxyLiveness, "findLiveProxy").mockResolvedValue(target);
+      restore.push(() => live.mockRestore());
+      const startup = spyOn(cliStatus, "fetchLiveStartupHealth").mockResolvedValue(null);
+      restore.push(() => startup.mockRestore());
+      const inspect = spyOn(desktopSupervision, "inspectDesktopSupervision").mockReturnValue({ kind: "unsupported" });
+      restore.push(() => inspect.mockRestore());
+      const fetch = spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
+      restore.push(() => fetch.mockRestore());
+      const log = spyOn(console, "log").mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(" ")); });
+      restore.push(() => log.mockRestore());
+
+      await runDoctor([]);
+      const report = logs.join("\n");
+      expect(report).toContain("native-main admission is fenced (reason: foreign-ownership)");
+      expect(report).toContain("Native model requests return 503 until this clears.");
+      expect(report).toContain("Local re-check (");
+    } finally {
+      for (const cleanup of restore.reverse()) cleanup();
+      if (proxy.exitCode === null) {
+        await new Promise<void>(resolve => {
+          proxy.once("exit", () => resolve());
+          proxy.kill("SIGTERM");
+        });
+      }
+      if (previousOpenCodexHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previousOpenCodexHome;
+      if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousCodexHome;
+      if (previousRuntime) writeRuntimePort(previousRuntime);
+      else removeRuntimePort(pid);
+      removeTreeWithRetry(home);
+    }
+  }, 20_000);
+
+  test("reports an unavailable result when no live proxy can be queried", () => {
+    expect(formatNativeMainAdmissionLines({ status: "unavailable", reason: "proxy-not-found" }))
+      .toContain("  --  native-main admission unavailable from the running proxy");
+  });
+});
+
 describe("service memory section (#314 WP4)", () => {
   const baseData: ServiceMemoryData = {
     pid: 4242,
@@ -566,10 +810,8 @@ describe("service memory section (#314 WP4)", () => {
   });
 
   test("guidance gating: win32 + auto-known-bad prints version-claiming guidance", () => {
-    // A bundled runtime is the case where "set OPENCODEX_BUN_PATH" is still the right advice.
     const lines = formatServiceMemoryLines({ status: "ok", data: { ...baseData, bunRuntimeSource: "bundled" } });
     expect(lines.some(l => l.includes("OPENCODEX_BUN_PATH"))).toBe(true);
-    // Version-claiming, never binary-claiming.
     expect(lines.join("\n")).not.toContain("bundled binary");
   });
 
@@ -581,7 +823,6 @@ describe("service memory section (#314 WP4)", () => {
     const text = lines.join("\n");
     expect(text).toContain("OPENCODEX_BUN_PATH is already active");
     expect(text).not.toContain("set OPENCODEX_BUN_PATH to a runtime you trust");
-    // The affected-version warning itself must survive; only the remedy changes.
     expect(text).toContain("affected by the upstream Bun memory issue");
   });
 
@@ -667,7 +908,6 @@ describe("service memory section (#314 WP4)", () => {
     // still goes to the canonical endpoint. Describing that route is correct, and a lookalike
     // host never becomes the destination.
     expect(chatgptPublicEndpointHint({ openai: { adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com.example/v1" } })).not.toBeNull();
-    // Trailing slashes still normalize to the canonical URL.
     expect(chatgptPublicEndpointHint({ openai: { adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex/" } })).not.toBeNull();
     // A disabled row never routes, so it is not the route in use.
     expect(chatgptPublicEndpointHint({ openai: { adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex", disabled: true } })).toBeNull();
@@ -780,10 +1020,6 @@ describe("doctor abandoned response-state temps", () => {
   });
 
   test("a partial reclaim tells the operator to run again instead of silently stopping", () => {
-    // The shape here is one the scanner can actually produce. It cannot produce
-    // eligible > removed + failed outside a dry run: an entry is counted eligible and then
-    // unlinked or failed on the same iteration, so those are always equal, and the earlier
-    // version of this warning keyed on a comparison between them and therefore never fired.
     const lines = formatResponseTempLines(
       result({ eligible: 512, removed: 512, bytesRemoved: 512 * 24 * 1024 * 1024, truncated: true }),
       true,
@@ -818,6 +1054,91 @@ describe("doctor abandoned response-state temps", () => {
     const lines = formatResponseTempLines(result({ removed: 1, failed: 2 }), true).join("\n");
     expect(lines).not.toContain("retried automatically");
     expect(lines).toContain("re-run this command");
+  });
+});
+
+describe("doctor response-state spill report", () => {
+  const result = (over: Partial<Parameters<typeof formatResponseSpillLines>[0]> = {}) => ({
+    scanned: 0, truncated: false, files: 0, bytes: 0,
+    ownedFiles: 0, ownedBytes: 0, orphanFiles: 0, orphanBytes: 0, ...over,
+  });
+
+  test("a clean directory says so", () => {
+    expect(formatResponseSpillLines(result({ files: 5, bytes: 48 * 1024 * 1024 })))
+      .toEqual(["  ok  No orphaned response-state spill files (5 file(s), 48MB on disk)."]);
+  });
+
+  test("orphan candidates are reported as reclaimable, never deleted", () => {
+    const lines = formatResponseSpillLines(result({
+      files: 10, bytes: 96 * 1024 * 1024,
+      ownedFiles: 6, ownedBytes: 72 * 1024 * 1024,
+      orphanFiles: 4, orphanBytes: 24 * 1024 * 1024,
+    }));
+    expect(lines[0]).toContain("4 unreferenced response-state spill file(s)");
+    expect(lines[0]).toContain("24MB");
+    const body = lines.join("\n");
+    expect(body).toContain("6 file(s), 72MB still owned");
+    expect(body).toContain("do not delete spill files manually");
+  });
+
+  test("a truncated scan says the total is a floor", () => {
+    const lines = formatResponseSpillLines(result({
+      scanned: 4096, truncated: true, files: 4096, bytes: 512 * 1024 * 1024,
+      orphanFiles: 4000, orphanBytes: 500 * 1024 * 1024,
+    })).join("\n");
+    expect(lines).toContain("the real total is higher");
+  });
+
+  test("a truncated scan with no orphans in the prefix is not reported clean", () => {
+    const lines = formatResponseSpillLines(result({
+      scanned: 4096, truncated: true, files: 4096, bytes: 512 * 1024 * 1024,
+    }));
+    expect(lines[0]).toStartWith("  !!");
+    expect(lines[0]).toContain("in the first 4096 entries");
+    expect(lines.join("\n")).toContain("the rest of the directory was not checked");
+  });
+});
+
+describe("doctor spill report wiring (end to end)", () => {
+  // The formatter tests above cannot observe the directory. This covers the call site:
+  // runDoctor must report a seeded orphan and must never delete it.
+  let tempHome: string;
+  let previousHome: string | undefined;
+  let logged: string[];
+  const realLog = console.log;
+  let restoreFetch: () => void;
+
+  beforeEach(() => {
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
+    restoreFetch = () => fetch.mockRestore();
+    previousHome = process.env.OPENCODEX_HOME;
+    tempHome = join(tmpdir(), `ocx-doctor-spill-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    mkdirSync(join(tempHome, "responses-state-spill"), { recursive: true });
+    process.env.OPENCODEX_HOME = tempHome;
+    writeFileSync(join(tempHome, "config.json"), JSON.stringify({ port: 9, codexAutoStart: false }));
+    logged = [];
+    console.log = (...parts: unknown[]) => { logged.push(parts.join(" ")); };
+  });
+  afterEach(() => {
+    restoreFetch();
+    console.log = realLog;
+    if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+    else process.env.OPENCODEX_HOME = previousHome;
+    removeTreeWithRetry(tempHome);
+  });
+
+  test("reports an unreferenced spill file and leaves it on disk", async () => {
+    const name = `resp-dead.${"a".repeat(12)}.${"b".repeat(24)}.1.1.spill.json`;
+    const path = join(tempHome, "responses-state-spill", name);
+    writeFileSync(path, "stale spill payload");
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1_000);
+    utimesSync(path, old, old);
+
+    await runDoctor([]);
+    expect(existsSync(path)).toBe(true);
+    const out = logged.join("\n");
+    expect(out).toContain("Response-state spill files");
+    expect(out).toContain("1 unreferenced response-state spill file(s)");
   });
 });
 
@@ -865,7 +1186,49 @@ describe("doctor version skew projection", () => {
       if (expected !== null) expect(output).toContain(expected);
       else expect(output).not.toContain("does not match the running proxy");
       if (cli !== "2.43.0" || proxy !== "2.43.0") expect(output).not.toContain("matches the running proxy");
-      if (expected === "the running proxy is older") expect(output).toContain("ocx service repair");
+      // A version skew leaves the service definition byte-identical, so `repair` would no-op over the
+      // old process; the advice names `restart`, which kickstarts an unchanged job.
+      if (expected === "the running proxy is older") expect(output).toContain("ocx service restart");
+    } finally {
+      for (const cleanup of restore.reverse()) cleanup();
+      process.exitCode = previousExitCode;
+      if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previousHome;
+      if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousCodexHome;
+      removeTreeWithRetry(home);
+    }
+  }, STORE_BUDGET_MS);
+
+  test("a malformed CODEX_HOME/agents path warns instead of aborting the report", async () => {
+    const home = mkdtempSync(join(tmpdir(), "ocx-doctor-agents-"));
+    const codexHome = join(home, "codex");
+    const previousHome = process.env.OPENCODEX_HOME;
+    const previousCodexHome = process.env.CODEX_HOME;
+    const previousExitCode = process.exitCode;
+    const restore: Array<() => void> = [];
+    try {
+      mkdirSync(codexHome, { recursive: true });
+      process.env.OPENCODEX_HOME = home;
+      process.env.CODEX_HOME = codexHome;
+      writeFileSync(join(home, "config.json"), JSON.stringify({ ...getDefaultConfig(), port: 9, codexAutoStart: false }));
+      // A regular file where the role scan expects a readable directory.
+      writeFileSync(join(codexHome, "agents"), "not a directory");
+      const logged: string[] = [];
+      const log = spyOn(console, "log").mockImplementation((...args: unknown[]) => { logged.push(args.map(String).join(" ")); });
+      restore.push(() => log.mockRestore());
+      // Other doctor sections probe upstream health; this diagnostic fixture must stay offline.
+      const fetch = spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
+      restore.push(() => fetch.mockRestore());
+      const live = spyOn(proxyLiveness, "findLiveProxy").mockResolvedValue({
+        pid: null, port: 9, hostname: "127.0.0.1", source: "config",
+      });
+      restore.push(() => live.mockRestore());
+      await runDoctor([]);
+      const output = logged.join("\n");
+      expect(output).toContain("[WARN] unable to scan $CODEX_HOME/agents/*.toml:");
+      expect(output).not.toContain("no per-role model_fallback fields");
+      expect(output.match(/\[WARN\] unable to scan \$CODEX_HOME\/agents\/\*\.toml:/g) ?? []).toHaveLength(1);
     } finally {
       for (const cleanup of restore.reverse()) cleanup();
       process.exitCode = previousExitCode;
@@ -879,22 +1242,25 @@ describe("doctor version skew projection", () => {
 });
 
 describe("doctor reclaim wiring (end to end)", () => {
-  // The formatter tests above cannot observe deletion. This covers the call site itself:
-  // inverting the report/reclaim ternary in runDoctor must fail a test.
   let tempHome: string;
   let previousHome: string | undefined;
   let logged: string[];
   const realLog = console.log;
+  let restoreFetch: () => void;
 
   beforeEach(() => {
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
+    restoreFetch = () => fetch.mockRestore();
     previousHome = process.env.OPENCODEX_HOME;
     tempHome = join(tmpdir(), `ocx-doctor-temps-${Date.now()}-${Math.random().toString(16).slice(2)}`);
     mkdirSync(tempHome, { recursive: true });
     process.env.OPENCODEX_HOME = tempHome;
+    writeFileSync(join(tempHome, "config.json"), JSON.stringify({ port: 9, codexAutoStart: false }));
     logged = [];
     console.log = (...parts: unknown[]) => { logged.push(parts.join(" ")); };
   });
   afterEach(() => {
+    restoreFetch();
     console.log = realLog;
     if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
     else process.env.OPENCODEX_HOME = previousHome;
@@ -932,27 +1298,26 @@ describe("doctor reclaim wiring (end to end)", () => {
   });
 });
 
-/**
- * The wiring test, and the reason a helper-only assertion was rejected during plan
- * review: `proxyDownRestartHint` can accept `staleProcessState` and stay green while
- * `runDoctor` never passes it, leaving real `ocx doctor` output unchanged. This drives
- * the actual command against a home holding a dead owner record.
- */
 describe("doctor reports an unclean prior proxy exit", () => {
   let tempHome: string;
   let previousHome: string | undefined;
   let logged: string[];
   const realLog = console.log;
+  let restoreFetch: () => void;
 
   beforeEach(() => {
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
+    restoreFetch = () => fetch.mockRestore();
     tempHome = mkdtempSync(join(tmpdir(), "ocx-doctor-unclean-"));
     previousHome = process.env.OPENCODEX_HOME;
     process.env.OPENCODEX_HOME = tempHome;
+    writeFileSync(join(tempHome, "config.json"), JSON.stringify({ port: 9, codexAutoStart: false }));
     logged = [];
     console.log = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); };
   });
 
   afterEach(() => {
+    restoreFetch();
     console.log = realLog;
     if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
     else process.env.OPENCODEX_HOME = previousHome;
@@ -1010,4 +1375,286 @@ describe("doctor reports an unclean prior proxy exit", () => {
     expect(output).toContain("public ChatGPT endpoint");
     expect(output).toContain("assumed");
   });
+});
+
+// #4646: Codex pins a default model in its own config.toml, and nothing compared that pin
+// against the models this install exposes. Every dependency is injected here, so these cases
+// touch neither the real `CODEX_HOME` nor the network.
+describe("doctor Codex default model exposure (#4646)", () => {
+  const live = { pid: 4321, port: 10100, source: "config" as const };
+  const respondWith = (body: unknown, status = 200) => (
+    (async () => new Response(JSON.stringify(body), { status })) as unknown as typeof fetch
+  );
+
+  test("no root model pin is not a finding", async () => {
+    const result = await collectDefaultModelExposure({
+      readConfiguredModelFn: () => null,
+      readCatalogModelsFn: () => [{ slug: "gpt-5.6-sol", visibility: "list" }],
+    });
+
+    expect(result.status).toBe("not_configured");
+    expect(result.model).toBeNull();
+    expect(result.action).toBeUndefined();
+  });
+
+  test("a pin the running proxy advertises is exposed, and names the proxy as the source", async () => {
+    const result = await collectDefaultModelExposure({
+      readConfiguredModelFn: () => "  gpt-5.6-sol  ",
+      live,
+      fetchFn: respondWith({ data: [{ id: "gpt-5.6-sol" }, { id: "kiro/claude-opus-4.6" }] }),
+      readCatalogModelsFn: () => null,
+    });
+
+    expect(result.status).toBe("exposed");
+    expect(result.model).toBe("gpt-5.6-sol");
+    expect(result.source).toBe("proxy");
+  });
+
+  test("a pin missing from every readable surface is the warning, and says which surfaces it read", async () => {
+    const result = await collectDefaultModelExposure({
+      readConfiguredModelFn: () => "kiro/claude-opus-4.6",
+      live,
+      fetchFn: respondWith({ data: [{ id: "gpt-5.6-sol" }] }),
+      readCatalogModelsFn: () => [{ slug: "gpt-5.6-sol", visibility: "list" }],
+    });
+
+    expect(result.status).toBe("not_exposed");
+    expect(result.detail).toContain("kiro/claude-opus-4.6");
+    expect(result.detail).toContain("/v1/models");
+    expect(result.detail).toContain("on-disk Codex catalog");
+    expect(result.action).toBeDefined();
+  });
+
+  test("an unreadable exposed set is undeterminable, never 'not exposed'", async () => {
+    const result = await collectDefaultModelExposure({
+      readConfiguredModelFn: () => "gpt-5.6-sol",
+      live: null,
+      readCatalogModelsFn: () => null,
+    });
+
+    expect(result.status).toBe("undeterminable");
+    expect(result.source).toBeNull();
+    expect(result.detail).not.toContain("NOT exposed");
+    expect(result.action).toContain("ocx start");
+  });
+
+  test("a proxy that refuses the read falls back to the catalog instead of guessing", async () => {
+    const result = await collectDefaultModelExposure({
+      readConfiguredModelFn: () => "gpt-5.6-sol",
+      live,
+      // What a non-loopback bind returns to doctor, which holds no data-plane key.
+      fetchFn: respondWith({ error: "opencodex API key required" }, 401),
+      readCatalogModelsFn: () => [{ slug: "gpt-5.6-sol", visibility: "list" }],
+    });
+
+    expect(result.status).toBe("exposed");
+    expect(result.source).toBe("catalog");
+  });
+
+  test("an implausibly large proxy model list falls back to the catalog", async () => {
+    const result = await collectDefaultModelExposure({
+      readConfiguredModelFn: () => "gpt-5.6-sol",
+      live,
+      fetchFn: respondWith({ data: Array.from({ length: 10_001 }, () => ({ id: "gpt-5.6-sol" })) }),
+      readCatalogModelsFn: () => [{ slug: "gpt-5.6-sol", visibility: "list" }],
+    });
+
+    expect(result.status).toBe("exposed");
+    expect(result.source).toBe("catalog");
+  });
+
+  test("an implausibly long proxy model id falls back to the catalog", async () => {
+    const result = await collectDefaultModelExposure({
+      readConfiguredModelFn: () => "gpt-5.6-sol",
+      live,
+      fetchFn: respondWith({ data: [{ id: "x".repeat(1_025) }] }),
+      readCatalogModelsFn: () => [{ slug: "gpt-5.6-sol", visibility: "list" }],
+    });
+
+    expect(result.status).toBe("exposed");
+    expect(result.source).toBe("catalog");
+  });
+
+  test("the row-count and model-id limits accept their exact boundaries", async () => {
+    const boundaryId = "x".repeat(1_024);
+    const result = await collectDefaultModelExposure({
+      readConfiguredModelFn: () => boundaryId,
+      live,
+      fetchFn: respondWith({
+        data: [{ id: boundaryId }, ...Array.from({ length: 9_999 }, () => ({ id: "" }))],
+      }),
+      readCatalogModelsFn: () => null,
+    });
+
+    expect(result.status).toBe("exposed");
+    expect(result.source).toBe("proxy");
+  });
+
+  test("a proxy row with a missing or non-string id makes the response unreadable", async () => {
+    for (const malformed of [{}, { id: 42 }]) {
+      const result = await collectDefaultModelExposure({
+        readConfiguredModelFn: () => "gpt-5.6-sol",
+        live,
+        fetchFn: respondWith({ data: [{ id: "gpt-5.6-sol" }, malformed] }),
+        readCatalogModelsFn: () => [{ slug: "gpt-5.6-sol", visibility: "list" }],
+      });
+
+      expect(result.status).toBe("exposed");
+      expect(result.source).toBe("catalog");
+    }
+  });
+
+  test("a malformed proxy response with no catalog is undeterminable", async () => {
+    const result = await collectDefaultModelExposure({
+      readConfiguredModelFn: () => "gpt-5.6-sol",
+      live,
+      fetchFn: respondWith({ data: [{ id: "gpt-5.6-sol" }, {}] }),
+      readCatalogModelsFn: () => null,
+    });
+
+    expect(result.status).toBe("undeterminable");
+    expect(result.source).toBeNull();
+  });
+
+  test("a retained hide row is not exposure: the pin Desktop can still show is still reported", async () => {
+    const result = await collectDefaultModelExposure({
+      readConfiguredModelFn: () => "gpt-5.6-terra",
+      live: null,
+      // Exactly the shape a disabled bare native leaves behind (see native-model-toggle.test.ts).
+      readCatalogModelsFn: () => [
+        { slug: "gpt-5.6-terra", visibility: "hide" },
+        { slug: "gpt-5.6-sol", visibility: "list" },
+      ],
+    });
+
+    expect(result.status).toBe("not_exposed");
+    expect(result.source).toBe("catalog");
+    expect(result.detail).not.toContain("/v1/models");
+  });
+
+  test("the default live fetch reads locally and falls back when the response crosses its byte cap", async () => {
+    let requestCount = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        requestCount += 1;
+        if (requestCount === 1) return Response.json({ data: [{ id: "gpt-5.6-sol" }] });
+        return Response.json({
+          data: [{ id: "gpt-5.6-sol" }],
+          padding: "x".repeat(8 * 1024 * 1024),
+        });
+      },
+    });
+
+    try {
+      const liveServer = { pid: 4321, port: server.port, source: "config" as const };
+      const fromProxy = await collectDefaultModelExposure({
+        readConfiguredModelFn: () => "gpt-5.6-sol",
+        live: liveServer,
+        readCatalogModelsFn: () => null,
+      });
+      expect(fromProxy.status).toBe("exposed");
+      expect(fromProxy.source).toBe("proxy");
+
+      const fromCatalog = await collectDefaultModelExposure({
+        readConfiguredModelFn: () => "gpt-5.6-sol",
+        live: liveServer,
+        readCatalogModelsFn: () => [{ slug: "gpt-5.6-sol", visibility: "list" }],
+      });
+      expect(fromCatalog.status).toBe("exposed");
+      expect(fromCatalog.source).toBe("catalog");
+      expect(requestCount).toBe(2);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("the default live fetch does not follow redirects", async () => {
+    let redirectedRequests = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        if (new URL(request.url).pathname === "/redirected") {
+          redirectedRequests += 1;
+          return Response.json({ data: [{ id: "gpt-5.6-sol" }] });
+        }
+        return Response.redirect(new URL("/redirected", request.url), 302);
+      },
+    });
+
+    try {
+      const result = await collectDefaultModelExposure({
+        readConfiguredModelFn: () => "gpt-5.6-sol",
+        live: { pid: 4321, port: server.port, source: "config" },
+        readCatalogModelsFn: () => [{ slug: "gpt-5.6-sol", visibility: "list" }],
+      });
+
+      expect(result.status).toBe("exposed");
+      expect(result.source).toBe("catalog");
+      expect(redirectedRequests).toBe(0);
+    } finally {
+      await server.stop(true);
+    }
+  });
+});
+
+
+describe("doctor desktop supervision projection", () => {
+  test.each(["live", "local-supervision-override", "stale"] as const)("%s uses Desktop recovery without service or restore hints", async source => {
+    const home = mkdtempSync(join(tmpdir(), "ocx-doctor-supervision-"));
+    const previousHome = process.env.OPENCODEX_HOME;
+    const previousCodexHome = process.env.CODEX_HOME;
+    const previousExitCode = process.exitCode;
+    const restore: Array<() => void> = [];
+    try {
+      const codexHome = join(home, "codex");
+      mkdirSync(codexHome);
+      process.env.OPENCODEX_HOME = home;
+      process.env.CODEX_HOME = codexHome;
+      writeFileSync(join(home, "config.json"), JSON.stringify({ ...getDefaultConfig(), port: 9, codexAutoStart: false }));
+      const health = startupHealth.deriveStartupHealth({ routingKind: "opencodex-local", platform: "darwin",
+        autostartEnabled: true, serviceInstalled: false, serviceViable: false, serviceEnabled: false,
+        serviceRunning: false, serviceStale: false, serviceConflict: false, serviceSupported: true,
+        shimInstalled: false, shimHealthy: false, diagnosticStale: source === "stale",
+        desktop: { owned: false, loginEnabled: false, running: true, viable: false,
+          supervisor: { supervisorPid: 3131, runtimePid: 4242, app: "/fixture/opencodex-desktop" } } });
+      const old = { ...health, desktop: undefined, recommendedAction: undefined, recommendedCommand: "ocx service install" };
+      const logs: string[] = [];
+      const log = spyOn(console, "log").mockImplementation((...args: unknown[]) => logs.push(args.map(String).join(" ")));
+      restore.push(() => log.mockRestore());
+      const fetch = spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
+      restore.push(() => fetch.mockRestore());
+      const live = spyOn(proxyLiveness, "findLiveProxy").mockResolvedValue({ pid: 4242, port: 9, source: "runtime" });
+      restore.push(() => live.mockRestore());
+      const liveStartup = spyOn(cliStatus, "fetchLiveStartupHealth").mockResolvedValue(source === "local-supervision-override" ? old : health);
+      restore.push(() => liveStartup.mockRestore());
+      let localCalls = 0;
+      const collect = spyOn(startupHealth, "collectStartupHealth").mockImplementation(() => { localCalls++; return health; });
+      restore.push(() => collect.mockRestore());
+      let probes = 0;
+      const inspect = spyOn(desktopSupervision, "inspectDesktopSupervision").mockImplementation(deps => {
+        expect(deps?.targetPid).toBe(4242);
+        probes++;
+        return { kind: "desktop", supervisorPid: 3131, runtimePid: 4242, app: "/fixture/opencodex-desktop", proxy: "/fixture/ocx" };
+      });
+      restore.push(() => inspect.mockRestore());
+      await runDoctor([]);
+      const hint = logs.find(line => line.includes("without persistent startup protection"));
+      expect(hint).toContain(health.recommendedAction!);
+      expect(hint).not.toContain("ocx service install");
+      expect(hint).not.toContain("ocx restore");
+      expect(probes).toBe(source === "local-supervision-override" ? 1 : 0);
+      expect(localCalls).toBe(source === "local-supervision-override" ? 1 : 0);
+    } finally {
+      for (const cleanup of restore.reverse()) cleanup();
+      process.exitCode = previousExitCode;
+      if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previousHome;
+      if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousCodexHome;
+      removeTreeWithRetry(home);
+    }
+  }, STORE_BUDGET_MS);
 });

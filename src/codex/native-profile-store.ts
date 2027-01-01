@@ -7,20 +7,20 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 import {
-  closeSync,
   constants as fsConstants,
   existsSync,
   fstatSync,
   lstatSync,
-  openSync,
   readdirSync,
-  readSync,
   realpathSync,
   statSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { getConfigDir } from "../config";
-import { extractAccountId } from "../oauth/chatgpt";
+import { MAX_AUTH_BYTES, readBounded, readNativeMainAuthBytes, type BoundedReadTestSeam } from "./native-main-auth-file";
+import { loadKeyringBinding } from "../lib/keyring-native";
+import { extractEmail } from "../oauth/chatgpt-tokens";
+import { resolveNativeWorkspace } from "./native-workspace";
 import { getCodexHome, readRootTomlString } from "./paths";
 import {
   NativeProfileError,
@@ -41,7 +41,7 @@ const KEYRING_SERVICE = "opencodex.native-main-profile.v1";
 const SHARED_METADATA_DIR = ".opencodex-native-main-profiles";
 const INSTANCE_STAGING_DIR = "native-main-profile-staging";
 const LEGACY_METADATA_DIR = "native-main-profiles";
-export const MAX_AUTH_BYTES = 4 * 1024 * 1024;
+export { MAX_AUTH_BYTES, readBounded } from "./native-main-auth-file";
 export const MAX_NATIVE_PROFILE_METADATA_BYTES = 4 * 1024 * 1024;
 export const MAX_NATIVE_PROFILE_JOURNAL_BYTES = 17 * 1024 * 1024;
 export const MAX_NATIVE_PROFILES = 32;
@@ -66,13 +66,6 @@ export interface NativeProfileContext {
   lockPath: string;
 }
 
-interface BoundedReadTestSeam {
-  beforeOpen?: (path: string) => void;
-  afterValidatedOpen?: (path: string, fd: number) => void;
-  onBufferAllocated?: (byteLength: number) => void;
-  onRead?: (requestedBytes: number, bytesRead: number, totalBytesRead: number) => void;
-}
-
 function boundedReadTestSeam(context: NativeProfileContext): BoundedReadTestSeam | undefined {
   return (context as NativeProfileContext & { [BOUNDED_READ_TEST_SEAM]?: BoundedReadTestSeam })[BOUNDED_READ_TEST_SEAM];
 }
@@ -84,7 +77,7 @@ export interface NativeEnvelopeSnapshot {
   accountId: string;
 }
 
-export type NativeEnvelopeReadResult =
+type NativeEnvelopeReadResult =
   | { status: "ok"; envelope: NativeEnvelopeSnapshot }
   | { status: "missing" | "invalid" | "unreadable" };
 
@@ -120,7 +113,7 @@ export class OsNativeProfileKeyProvider implements NativeProfileKeyProvider {
 
   private async entry(homeId: string): Promise<NativeKeyringEntry> {
     try {
-      const { AsyncEntry } = await import("@napi-rs/keyring");
+      const { AsyncEntry } = loadKeyringBinding();
       return new AsyncEntry(KEYRING_SERVICE, homeId) as unknown as NativeKeyringEntry;
     } catch {
       throw new NativeProfileError(
@@ -352,8 +345,9 @@ export function assertNativeProfileLockPath(context: NativeProfileContext): void
 }
 
 export function resolveNativeProfileContext(options: { codexHome?: string; configDir?: string } = {}): NativeProfileContext {
-  const codexHome = canonicalExistingDirectory(options.codexHome ?? getCodexHome(), "The effective CODEX_HOME");
+  // Read-only callers may tolerate an absent native home, but never unsafe OpenCodex storage.
   const configDir = canonicalizeDirectoryPath(options.configDir ?? getConfigDir());
+  const codexHome = canonicalExistingDirectory(options.codexHome ?? getCodexHome(), "The effective CODEX_HOME");
   const homeId = nativeProfileHomeId(codexHome);
   const foldedHomeId = process.platform === "win32" ? legacyWindowsNativeProfileHomeId(codexHome) : homeId;
   const instanceId = createHash("sha256").update(DOMAIN_INSTANCE).update(configDir).digest("hex");
@@ -374,55 +368,6 @@ export function resolveNativeProfileContext(options: { codexHome?: string; confi
     stageRegistryPath: join(rootDir, `${homeId}.stages.json`),
     lockPath: join(codexHome, ".opencodex-native-profile.lock.sqlite"),
   };
-}
-
-export function readBounded(path: string, limit: number, testSeam?: BoundedReadTestSeam): Buffer {
-  let fd: number | undefined;
-  let failed = false;
-  try {
-    testSeam?.beforeOpen?.(path);
-    const flags = process.platform === "win32"
-      ? fsConstants.O_RDONLY
-      : fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
-    fd = openSync(path, flags);
-    const opened = fstatSync(fd, { bigint: true });
-    if (!opened.isFile() || opened.size > BigInt(limit)) throw new Error("invalid bounded file");
-
-    if (process.platform === "win32") {
-      const pathEntry = lstatSync(path, { bigint: true });
-      if (
-        !pathEntry.isFile()
-        || pathEntry.isSymbolicLink()
-        || pathEntry.dev !== opened.dev
-        || pathEntry.ino !== opened.ino
-      ) throw new Error("invalid bounded file");
-    }
-
-    testSeam?.afterValidatedOpen?.(path, fd);
-    const buffer = Buffer.allocUnsafe(limit + 1);
-    testSeam?.onBufferAllocated?.(buffer.byteLength);
-    let totalBytesRead = 0;
-    while (totalBytesRead < buffer.byteLength) {
-      const requestedBytes = buffer.byteLength - totalBytesRead;
-      const bytesRead = readSync(fd, buffer, totalBytesRead, requestedBytes, totalBytesRead);
-      totalBytesRead += bytesRead;
-      testSeam?.onRead?.(requestedBytes, bytesRead, totalBytesRead);
-      if (bytesRead === 0) break;
-    }
-    if (totalBytesRead > limit) throw new Error("invalid bounded file");
-    return buffer.subarray(0, totalBytesRead);
-  } catch (error) {
-    failed = true;
-    throw error;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch (error) {
-        if (!failed) throw error;
-      }
-    }
-  }
 }
 
 export function resolveNativeCredentialStoreMode(context: NativeProfileContext): string {
@@ -452,7 +397,7 @@ export function requireFileCredentialStore(context: NativeProfileContext): void 
   }
 }
 
-export function parseNativeEnvelopeBytes(raw: Buffer): NativeEnvelopeSnapshot {
+function parseNativeEnvelopeBytes(raw: Buffer): NativeEnvelopeSnapshot {
   if (raw.byteLength === 0 || raw.byteLength > MAX_AUTH_BYTES) {
     throw new NativeProfileError("AUTH_INVALID", "The native Codex credential envelope is invalid.", 409);
   }
@@ -479,11 +424,8 @@ export function parseNativeEnvelopeBytes(raw: Buffer): NativeEnvelopeSnapshot {
       || typeof tokens.access_token !== "string" || tokens.access_token.length === 0
       || typeof tokens.refresh_token !== "string" || tokens.refresh_token.length === 0
     ) throw new Error("tokens");
-    const derived = extractAccountId(tokens.id_token, tokens.access_token);
-    const explicit = typeof tokens.account_id === "string" && tokens.account_id.trim() ? tokens.account_id.trim() : null;
-    if (derived && explicit && derived !== explicit) throw new Error("identity mismatch");
-    const accountId = derived ?? explicit;
-    if (!accountId) throw new Error("identity");
+    const { accountId, consistent } = resolveNativeWorkspace(tokens);
+    if (!accountId || !consistent) throw new Error("identity mismatch");
     return {
       raw,
       text,
@@ -499,7 +441,7 @@ export function parseNativeEnvelopeBytes(raw: Buffer): NativeEnvelopeSnapshot {
 export function readNativeEnvelopeResult(path: string): NativeEnvelopeReadResult {
   let raw: Buffer;
   try {
-    raw = readBounded(path, MAX_AUTH_BYTES);
+    raw = readNativeMainAuthBytes(path, "bounded");
   } catch (error) {
     return { status: (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable" };
   }
@@ -584,6 +526,15 @@ function isEncryptedPayload(value: unknown): value is EncryptedNativeEnvelopeV1 
     && typeof v.ciphertext === "string" && v.ciphertext.length > 0
     && typeof v.tag === "string" && v.tag.length > 0
     && typeof v.envelopeSha256 === "string" && HASH_RE.test(v.envelopeSha256);
+}
+
+export function countLocalNativeProfileSlots(raw: Record<string, unknown> | null, homeId: string): { inactive: number; active: boolean } {
+  if (raw === null) return { inactive: 0, active: false };
+  const vault = parseVaultObject(structuredClone(raw), homeId);
+  return {
+    inactive: vault.profiles.filter(profile => profile.state === "inactive").length,
+    active: vault.activeProfileId !== null,
+  };
 }
 
 function parseVaultObject(value: unknown, homeId: string): NativeMainProfileVaultV1 {
@@ -739,7 +690,7 @@ export function probeNativeProfileRecoveryState(context: NativeProfileContext): 
   return journal === "present" ? "journal" : "none";
 }
 
-export type NativeProfileJournalInspection =
+type NativeProfileJournalInspection =
   | { status: "missing" }
   | { status: "valid"; journal: NativeProfileSwitchJournalV1 }
   | { status: "invalid" };
@@ -850,6 +801,21 @@ export function assertUniqueNativeProfileLabel(
   }
 }
 
-export function publicNativeProfile(profile: NativeMainProfileRecordV1): NativeProfilePublic {
-  return { id: profile.id, label: profile.label, identityHint: profile.identityHint, state: profile.state };
+/** Label for a profile added without one: `account-N`, where N is its position in the vault, or the next free number. */
+export function nextNativeProfileLabel(vault: Pick<NativeMainProfileVaultV1, "profiles"> | null): string {
+  const taken = new Set((vault?.profiles ?? []).flatMap(profile => [profile.id, profile.label]).map(nativeProfileSelectorKey));
+  for (let number = (vault?.profiles.length ?? 0) + 1; ; number++) {
+    if (!taken.has(`account-${number}`)) return `account-${number}`;
+  }
+}
+
+export function nativeEnvelopeEmail(envelope: Pick<NativeEnvelopeSnapshot, "text">): string | undefined {
+  try {
+    const { evidence } = resolveNativeWorkspace(JSON.parse(envelope.text.replace(/^\uFEFF/, "")).tokens);
+    return extractEmail(evidence.id, evidence.access);
+  } catch { return undefined; }
+}
+
+export function publicNativeProfile(profile: NativeMainProfileRecordV1, email?: string): NativeProfilePublic {
+  return { id: profile.id, label: profile.label, identityHint: profile.identityHint, ...(email ? { email } : {}), state: profile.state };
 }

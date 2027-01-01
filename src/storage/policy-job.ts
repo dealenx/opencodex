@@ -1,12 +1,6 @@
-/**
- * Single-flight controller for storage cleanup policy runs.
- *
- * Manual, startup, and scheduled evaluations share one in-flight slot. Heavy
- * work (archive scan, FS cleanup, SQLite reconcile) runs in a Bun Worker so the
- * proxy event loop stays responsive.
- */
-import type { CleanupMode, CleanupResult } from "./cleanup";
+import type { CleanupMode, CleanupResult } from "./cleanup/types";
 import { resolveCodexHomeDir } from "../codex/home";
+import { siblingOfLivePort } from "../codex/sibling-start";
 import {
   tryBeginStorageMutation,
 } from "./storage-mutation-coordinator";
@@ -23,13 +17,12 @@ import {
   drainStorageWorkers,
   StorageWorkerAdmissionBusyError,
   terminateStorageWorker,
-  tryReserveStorageWorker,
-  withStorageWorkerSpawnGate,
 } from "./worker-lifecycle";
+import { runStorageWorker } from "./storage-job-runner";
 
-export type PolicyJobStatus = "idle" | "running";
+type PolicyJobStatus = "idle" | "running";
 
-export interface PolicyJobOutcome {
+interface PolicyJobOutcome {
   ok: boolean;
   skipped?: PolicySkipReason;
   deferred?: "codex_busy";
@@ -41,7 +34,7 @@ export interface PolicyJobOutcome {
   metadataPersistenceError?: PolicyRunResult["metadataPersistenceError"];
 }
 
-export interface PolicyJobState {
+interface PolicyJobState {
   status: PolicyJobStatus;
   reason?: PolicyRunReason;
   startedAt?: number;
@@ -50,19 +43,21 @@ export interface PolicyJobState {
   lastOutcome?: PolicyJobOutcome;
 }
 
-export interface RequestPolicyRunOptions {
+interface RequestPolicyRunOptions {
   reason: PolicyRunReason;
   force?: boolean;
   codexHome?: string;
   busyTimeoutMs?: number;
 }
 
-export interface PolicyJobTestHooks {
+interface PolicyJobTestHooks {
   /**
    * Block the worker (or in-process run) this many ms after the start-of-job
    * policy load, so concurrent PUTs can race completion metadata writes.
    */
   blockMs?: number;
+  /** Test-only shared barrier after the Worker has loaded its initial policy. */
+  workerLoadGate?: Int32Array;
   /**
    * When true, run on the main thread via `queueMicrotask` + optional sleep.
    * Used only for unit tests that cannot spawn workers; responsiveness tests
@@ -71,9 +66,10 @@ export interface PolicyJobTestHooks {
   runInProcess?: boolean;
   /** Expose GET /api/storage/cleanup-policy/test-stream for responsiveness tests. */
   enableTestStream?: boolean;
+  /** Test-only callback invoked after `executeJob`'s `finally` releases its mutation slot. */
+  onJobFinally?: () => void;
 }
 
-const WORKER_TIMEOUT_MS = 10 * 60 * 1000;
 
 let state: PolicyJobState = { status: "idle" };
 let inflight: Promise<void> | null = null;
@@ -81,16 +77,26 @@ let activeWorker: Worker | null = null;
 let testHooks: PolicyJobTestHooks | null = null;
 /** Optional mirror so completed worker runs refresh the live server config. */
 let livePolicyApply: ((policy: PolicyRunResult["policy"]) => void) | undefined;
-/** Settles the active `runInWorker` promise (clears watchdog) before hard terminate. */
 let cancelActiveRun: (() => void) | null = null;
 /** Bumped on abort/reset so a late worker completion cannot clobber newer job state. */
 let runGeneration = 0;
 /** CODEX_HOME whose mutation slot this job holds (parent thread only). */
 let heldMutationLease: AdmissionLease | undefined;
 
-function releaseHeldMutationSlot(): void {
-  heldMutationLease?.release();
+function takeHeldMutationSlot(): AdmissionLease | undefined {
+  const lease = heldMutationLease;
   heldMutationLease = undefined;
+  return lease;
+}
+
+function releaseHeldMutationSlot(expected?: AdmissionLease): void {
+  if (expected !== undefined) {
+    if (heldMutationLease !== expected) return;
+    heldMutationLease = undefined;
+    expected.release();
+    return;
+  }
+  takeHeldMutationSlot()?.release();
 }
 
 export function setStorageCleanupPolicyJobLiveApply(
@@ -169,6 +175,7 @@ export async function resetStorageCleanupPolicyJobForTestsAsync(): Promise<void>
   cancelQueuedStorageWorkerSpawns();
   const worker = activeWorker;
   activeWorker = null;
+  const lease = takeHeldMutationSlot();
   inflight = null;
   testHooks = null;
   state = { status: "idle" };
@@ -178,7 +185,7 @@ export async function resetStorageCleanupPolicyJobForTestsAsync(): Promise<void>
     if (worker) await terminateStorageWorker(worker);
     await drainStorageWorkers();
   } finally {
-    releaseHeldMutationSlot();
+    lease?.release();
   }
 }
 
@@ -218,6 +225,7 @@ export async function abortStorageCleanupPolicyJobAsync(): Promise<void> {
   cancelQueuedStorageWorkerSpawns();
   const worker = activeWorker;
   activeWorker = null;
+  const lease = takeHeldMutationSlot();
   if (state.status === "running") {
     state = {
       ...state,
@@ -235,7 +243,7 @@ export async function abortStorageCleanupPolicyJobAsync(): Promise<void> {
     if (worker) await terminateStorageWorker(worker);
     await drainStorageWorkers();
   } finally {
-    releaseHeldMutationSlot();
+    lease?.release();
   }
 }
 
@@ -302,84 +310,37 @@ function applyMutationBusy(): void {
   };
 }
 
-function runInWorker(opts: RequestPolicyRunOptions & { blockMs?: number }): Promise<PolicyRunResult> {
-  const reservation = tryReserveStorageWorker();
-  if (!reservation) return Promise.reject(new StorageWorkerAdmissionBusyError());
-  return withStorageWorkerSpawnGate(() => new Promise<PolicyRunResult>((resolve, reject) => {
-    const requestId = crypto.randomUUID();
-    let settled = false;
-    let worker: Worker;
-    try {
-      worker = new Worker(new URL("./policy-worker.ts", import.meta.url).href);
-      reservation.bind(worker);
-    } catch (error) {
-      reservation.release();
-      reject(error);
-      return;
-    }
-    activeWorker = worker;
-
-    const finish = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      cancelActiveRun = null;
-      clearTimeout(timer);
+function runInWorker(opts: RequestPolicyRunOptions & { blockMs?: number; workerLoadGate?: Int32Array }): Promise<PolicyRunResult> {
+  return runStorageWorker<PolicyRunResult>({
+    workerUrl: new URL("./policy-worker.ts", import.meta.url).href,
+    workerName: "policy-worker",
+    timeoutError: "storage_cleanup_worker_timeout",
+    onStart(worker, cancel) {
+      activeWorker = worker;
+      cancelActiveRun = cancel;
+    },
+    onFinish(worker) {
       if (activeWorker === worker) activeWorker = null;
-      // Settle the caller only after the thread is actually gone, so a suite
-      // that awaits its request cannot reach the next test file with a worker
-      // still exiting behind it. Also keeps executeJob's finally from releasing
-      // the mutation slot while the thread may still mutate CODEX_HOME.
-      void terminateStorageWorker(worker).then(fn, fn);
-    };
-
-    const timer = setTimeout(() => {
-      finish(() => reject(new Error("storage_cleanup_worker_timeout")));
-    }, WORKER_TIMEOUT_MS);
-
-    cancelActiveRun = () => {
-      finish(() => reject(new Error("aborted")));
-    };
-
-    worker.onmessage = (event: MessageEvent<unknown>) => {
-      const data = event.data;
-      if (!data || typeof data !== "object") return;
-      const msg = data as Record<string, unknown>;
-      if (msg.requestId !== requestId) return;
-      if (msg.type === "done" && msg.result && typeof msg.result === "object") {
-        finish(() => resolve(msg.result as PolicyRunResult));
-        return;
-      }
-      if (msg.type === "error") {
-        const message = typeof msg.message === "string" ? msg.message : "worker_failed";
-        finish(() => reject(new Error(message)));
-      }
-    };
-
-    worker.onerror = (err: ErrorEvent) => {
-      finish(() => reject(err.error instanceof Error ? err.error : new Error(err.message || "worker_failed")));
-    };
-
-    worker.postMessage({
-      type: "run",
-      requestId,
+      cancelActiveRun = null;
+    },
+    message: () => ({
       reason: opts.reason,
       force: opts.force === true,
       ...(opts.codexHome ? { codexHome: opts.codexHome } : {}),
       ...(opts.busyTimeoutMs !== undefined ? { busyTimeoutMs: opts.busyTimeoutMs } : {}),
       ...(opts.blockMs !== undefined ? { blockMs: opts.blockMs } : {}),
+      ...(opts.workerLoadGate ? { workerLoadGate: opts.workerLoadGate } : {}),
       env: {
         ...(process.env.CODEX_HOME ? { CODEX_HOME: process.env.CODEX_HOME } : {}),
         ...(process.env.OPENCODEX_HOME ? { OPENCODEX_HOME: process.env.OPENCODEX_HOME } : {}),
       },
-    });
-  })).catch(error => {
-    reservation.release();
-    throw error;
+    }),
   });
 }
 
 async function executeJob(opts: RequestPolicyRunOptions): Promise<void> {
   const generation = ++runGeneration;
+  const onJobFinally = testHooks?.onJobFinally;
   const codexHome = opts.codexHome ?? resolveCodexHomeDir();
   const gate = tryBeginStorageMutation("policy", codexHome);
   if (!gate.acquired) {
@@ -396,6 +357,7 @@ async function executeJob(opts: RequestPolicyRunOptions): Promise<void> {
     if (testHooks?.runInProcess) {
       // Dynamic import keeps the sync engine out of the hot path for the default Worker mode.
       const { runStorageCleanupPolicy } = await import("./policy");
+      if (generation !== runGeneration) return;
       result = runStorageCleanupPolicy({
         reason: opts.reason,
         force: opts.force === true,
@@ -408,6 +370,7 @@ async function executeJob(opts: RequestPolicyRunOptions): Promise<void> {
         ...opts,
         codexHome,
         ...(typeof blockMs === "number" && blockMs > 0 ? { blockMs } : {}),
+        ...(testHooks?.workerLoadGate ? { workerLoadGate: testHooks.workerLoadGate } : {}),
       });
     }
 
@@ -418,13 +381,11 @@ async function executeJob(opts: RequestPolicyRunOptions): Promise<void> {
     if (err instanceof StorageWorkerAdmissionBusyError) applyMutationBusy();
     else applyFailed(err instanceof Error ? err.message : "worker_failed");
   } finally {
-    releaseHeldMutationSlot();
+    releaseHeldMutationSlot(gate.lease);
+    onJobFinally?.();
   }
 }
 
-/**
- * Start a cleanup evaluation if idle. Returns immediately; poll GET for outcome.
- */
 export function requestStorageCleanupPolicyRun(
   opts: RequestPolicyRunOptions,
 ): { accepted: true; state: PolicyJobState } | { accepted: false; error: "already_running"; state: PolicyJobState } {
@@ -451,11 +412,14 @@ export function requestStorageCleanupPolicyRun(
 /**
  * Fire-and-forget entry for startup / schedule ticks.
  * Skips the single-flight slot when disabled or not due so manual runs stay free.
+ * A sibling instance never runs one: the archived sessions belong to the shared CODEX_HOME the
+ * live owner serves (`src/codex/sibling-start.ts`), and the manual run route is refused there too.
  */
 export function maybeRequestStorageCleanupPolicyRun(
   reason: PolicyRunReason,
   opts?: Omit<RequestPolicyRunOptions, "reason">,
 ): void {
+  if (siblingOfLivePort() !== null) return;
   try {
     const policy = readStorageCleanupPolicyFromConfig();
     if (!policy.enabled) return;

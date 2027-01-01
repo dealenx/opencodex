@@ -1,21 +1,20 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { createRegisteredAdapter, effectiveAdapterContract } from "../../src/adapters/registry";
+import { createRegisteredAdapter } from "../../src/adapters/registry";
 import {
-  COMPATIBILITY_MANIFESTS,
-  OPENAI_CODEX_FORWARD_GPT56_SOL_MANIFEST,
   compatibilityManifestIssues,
-} from "../../src/compatibility";
-import { createTranslatorBudget } from "../../src/lib/translator-budget";
-import { listScenarioIds } from "../../src/lab/conformance/runner";
-import { providerConfigSeed } from "../../src/providers/derive";
-import { getProviderRegistryEntry } from "../../src/providers/registry";
-import { SUPPORTED_NATIVE_OPENAI_SLUGS } from "../../src/codex/catalog/native-models";
-import { parseRequest } from "../../src/responses/parser";
+  type CompatibilityManifestV1,
+  type CompatibilitySubjectV1,
+} from "../../src/compatibility/manifest";
 import { resolveJsonPointer } from "../../src/lab/conformance/json-pointer";
-import fixtureJson from "../fixtures/compatibility/openai-codex-forward-gpt56-sol-v1.json";
+import { createTranslatorBudget } from "../../src/lib/translator-budget";
+import { enrichProviderFromRegistry, providerConfigSeed } from "../../src/providers/derive";
+import { getProviderRegistryEntry, providerModelWireDefault } from "../../src/providers/registry";
+import { parseRequest } from "../../src/responses/parser";
+import type { OcxProviderConfig } from "../../src/types";
+import forwardFixtureJson from "../fixtures/compatibility/openai-codex-forward-gpt56-sol-v1.json";
+import openGatewayFixtureJson from "../fixtures/compatibility/opengateway-key-glm53-responses-v1.json";
 import { repoRoot as resolveRepoRoot } from "../helpers/repo-root";
 
 type FixtureAssertion = {
@@ -39,9 +38,49 @@ type CompatibilityFixture = {
   cases: FixtureCase[];
 };
 
-const fixture = fixtureJson as CompatibilityFixture;
+type OutboundFixtureRequest = {
+  url: string;
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+};
+
+const forwardFixture = forwardFixtureJson as CompatibilityFixture;
+const openGatewayFixture = openGatewayFixtureJson as CompatibilityFixture;
+/** Synthetic credential the runner selects; fixtures may assert it but never carry a real one. */
+const FIXTURE_RUNTIME_TOKEN = "fixture-runtime-token";
+const OPENAI_WIRES: ReadonlySet<string> = new Set(["openai-chat", "openai-responses"]);
 const repoRoot = resolveRepoRoot();
 const RUNTIME_IMPORT_RE = /^\s*import\s+(?!type\b)[^;]*?from\s+["']([^"']+)["']|^\s*import\s+["']([^"']+)["']|^\s*export\s+(?!type\b)[^;]*?from\s+["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']\s*\)/gm;
+
+const FIXTURE_SUBJECTS: ReadonlyArray<{
+  subject: CompatibilitySubjectV1;
+  fixture: CompatibilityFixture;
+}> = [
+  {
+    subject: {
+      providerId: "openai",
+      baseUrl: "https://chatgpt.com/backend-api/codex",
+      adapterId: "openai-responses",
+      authMode: "forward",
+      inboundProtocol: "responses",
+      upstreamProtocol: "openai-responses",
+      modelIds: ["gpt-5.6-sol"],
+    },
+    fixture: forwardFixture,
+  },
+  {
+    subject: {
+      providerId: "opengateway",
+      baseUrl: "https://apis.opengateway.ai/v1",
+      adapterId: "openai-responses",
+      authMode: "key",
+      inboundProtocol: "responses",
+      upstreamProtocol: "openai-responses",
+      modelIds: ["z-ai/glm-5.3-flash-ultrafast"],
+    },
+    fixture: openGatewayFixture,
+  },
+];
 
 function resolveRuntimeImport(specifier: string, fromFile: string): string | null {
   if (!specifier.startsWith(".")) return null;
@@ -63,8 +102,6 @@ function firstCompatibilityImportPath(entry: string): string[] | null {
     let match: RegExpExecArray | null;
     while ((match = RUNTIME_IMPORT_RE.exec(source)) !== null) {
       const specifier = match[1] ?? match[2] ?? match[3] ?? match[4];
-      // Dynamic imports are permitted for future on-demand CLI/GUI readers; only
-      // load-time edges would put passive contract data onto the ordinary path.
       if (!specifier || match[4] !== undefined) continue;
       const next = resolveRuntimeImport(specifier, current);
       if (!next || previous.has(next)) continue;
@@ -84,24 +121,48 @@ function firstCompatibilityImportPath(entry: string): string[] | null {
   return null;
 }
 
-type OutboundFixtureRequest = {
-  url: string;
-  headers: Record<string, string>;
-  body: Record<string, unknown>;
-};
+function subjectModelAdapter(subject: CompatibilitySubjectV1, modelId: string): string | undefined {
+  const registry = getProviderRegistryEntry(subject.providerId);
+  if (!registry) return undefined;
+  const seed = providerConfigSeed(registry);
+  if (seed.adapter === subject.adapterId) return seed.adapter;
+  return providerModelWireDefault(
+    subject.providerId,
+    seed,
+    modelId,
+    OPENAI_WIRES,
+    subject.inboundProtocol === "messages" ? "anthropic" : subject.inboundProtocol,
+  );
+}
 
-async function outboundRequest(fixtureCase: FixtureCase): Promise<OutboundFixtureRequest> {
-  const registry = getProviderRegistryEntry("openai");
-  if (!registry) throw new Error("openai registry entry missing");
-  const provider = {
-    ...providerConfigSeed(registry),
-    _codexAccountRequired: true,
-    _codexAccountOverride: {
-      accessToken: "fixture-runtime-token",
-      chatgptAccountId: "fixture-account",
-    },
-  };
-  const adapter = createRegisteredAdapter(provider);
+function providerForSubject(subject: CompatibilitySubjectV1): OcxProviderConfig {
+  const registry = getProviderRegistryEntry(subject.providerId);
+  if (!registry) throw new Error(`${subject.providerId} registry entry missing`);
+  if (subject.authMode === "forward") {
+    return {
+      ...providerConfigSeed(registry),
+      _codexAccountRequired: true,
+      _codexAccountOverride: {
+        accessToken: FIXTURE_RUNTIME_TOKEN,
+        chatgptAccountId: "fixture-account",
+      },
+    } as OcxProviderConfig;
+  }
+  if (subject.authMode === "key") {
+    const adapter = subjectModelAdapter(subject, subject.modelIds[0]!);
+    if (adapter !== subject.adapterId) throw new Error(`${subject.providerId} does not resolve to ${subject.adapterId}`);
+    const provider = { ...providerConfigSeed(registry), apiKey: FIXTURE_RUNTIME_TOKEN };
+    enrichProviderFromRegistry(subject.providerId, provider);
+    return { ...provider, adapter };
+  }
+  throw new Error(`no fixture runner for auth mode ${subject.authMode}`);
+}
+
+async function outboundRequest(
+  subject: CompatibilitySubjectV1,
+  fixtureCase: FixtureCase,
+): Promise<OutboundFixtureRequest> {
+  const adapter = createRegisteredAdapter(providerForSubject(subject));
   const parsed = parseRequest(structuredClone(fixtureCase.request));
   const budget = createTranslatorBudget();
   try {
@@ -112,7 +173,9 @@ async function outboundRequest(fixtureCase: FixtureCase): Promise<OutboundFixtur
     try {
       return {
         url: request.url,
-        headers: request.headers,
+        headers: Object.fromEntries(
+          Object.entries(request.headers).map(([name, value]) => [name.toLowerCase(), value]),
+        ),
         body: JSON.parse(request.body) as Record<string, unknown>,
       };
     } finally {
@@ -123,8 +186,8 @@ async function outboundRequest(fixtureCase: FixtureCase): Promise<OutboundFixtur
   }
 }
 
-function expectAssertion(body: Record<string, unknown>, assertion: FixtureAssertion): void {
-  const resolved = resolveJsonPointer(body, assertion.path);
+function expectAssertion(outbound: OutboundFixtureRequest, assertion: FixtureAssertion): void {
+  const resolved = resolveJsonPointer(outbound, assertion.path);
   if (assertion.operator === "absent") {
     expect(resolved.ok, assertion.id).toBe(false);
     return;
@@ -133,18 +196,92 @@ function expectAssertion(body: Record<string, unknown>, assertion: FixtureAssert
   if (resolved.ok) expect(resolved.value, assertion.id).toEqual(assertion.expected);
 }
 
-describe("versioned compatibility manifests", () => {
-  test("every bundled manifest is schema-valid and uniquely identified", () => {
-    expect(COMPATIBILITY_MANIFESTS.length).toBeGreaterThan(0);
-    expect(new Set(COMPATIBILITY_MANIFESTS.map(manifest => manifest.id)).size)
-      .toBe(COMPATIBILITY_MANIFESTS.length);
-    for (const manifest of COMPATIBILITY_MANIFESTS) {
-      expect(compatibilityManifestIssues(manifest), manifest.id).toEqual([]);
+/**
+ * Claim-to-assertion existence gate. The schema validator only requires assertion ids to be listed;
+ * this verifies each cited assertion id exists in the manifest's own fixture and that fixture
+ * assertion ids are unique.
+ */
+function manifestFixtureAssertionIssues(
+  manifest: CompatibilityManifestV1,
+  fixture: CompatibilityFixture,
+): string[] {
+  const issues: string[] = [];
+  const assertionIds = new Set<string>();
+  for (const fixtureCase of fixture.cases) {
+    for (const assertion of fixtureCase.assertions) {
+      if (assertionIds.has(assertion.id)) issues.push(`${fixture.id}: assertion ${assertion.id} is not unique`);
+      assertionIds.add(assertion.id);
     }
-  });
+  }
+  for (const claim of manifest.claims) {
+    for (const evidence of claim.evidence) {
+      if (evidence.kind !== "fixture") continue;
+      if (evidence.id !== fixture.id) {
+        issues.push(`${claim.id}: evidence fixture ${evidence.id} is not ${fixture.id}`);
+        continue;
+      }
+      for (const assertionId of evidence.assertionIds ?? []) {
+        if (!assertionIds.has(assertionId)) {
+          issues.push(`${claim.id}: assertion ${assertionId} does not exist in fixture ${fixture.id}`);
+        }
+      }
+    }
+  }
+  return issues;
+}
 
+const SAMPLE_FORWARD_MANIFEST: CompatibilityManifestV1 = {
+  schemaVersion: 1,
+  id: "openai.codex-forward.gpt-5-6-sol.responses",
+  version: "1.0.0",
+  subject: FIXTURE_SUBJECTS[0]!.subject,
+  claims: [
+    {
+      id: "custom-tools",
+      feature: "request.custom_tools",
+      disposition: "passthrough",
+      summary: "Native custom tools pass through.",
+      evidence: [{ kind: "fixture", id: forwardFixture.id, assertionIds: ["custom-tool-preserved"] }],
+    },
+    {
+      id: "prompt-cache-key",
+      feature: "request.prompt_cache_key",
+      disposition: "passthrough",
+      summary: "Prompt cache key passes through.",
+      evidence: [{ kind: "fixture", id: forwardFixture.id, assertionIds: ["prompt-cache-key-preserved"] }],
+    },
+    {
+      id: "previous-response-id",
+      feature: "request.previous_response_id",
+      disposition: "translated",
+      summary: "Previous response id is translated.",
+      limitation: "Translated locally.",
+      evidence: [{ kind: "fixture", id: forwardFixture.id, assertionIds: ["previous-response-id-removed"] }],
+    },
+    {
+      id: "metadata",
+      feature: "request.metadata",
+      disposition: "unsupported",
+      summary: "Metadata is stripped.",
+      limitation: "Dropped before upstream send.",
+      evidence: [{ kind: "fixture", id: forwardFixture.id, assertionIds: ["metadata-removed"] }],
+    },
+    {
+      id: "custom-tool-grammar",
+      feature: "request.custom_tools.grammar",
+      disposition: "passthrough",
+      summary: "Custom tool grammar passes through.",
+      evidence: [{ kind: "fixture", id: forwardFixture.id, assertionIds: ["custom-tool-grammar-preserved"] }],
+    },
+  ],
+};
+
+describe("versioned compatibility manifests", () => {
   test("rejects duplicate claims and unproved non-passthrough behavior", () => {
-    const invalid = structuredClone(OPENAI_CODEX_FORWARD_GPT56_SOL_MANIFEST) as unknown as {
+    expect(compatibilityManifestIssues(SAMPLE_FORWARD_MANIFEST)).toEqual([]);
+    expect(manifestFixtureAssertionIssues(SAMPLE_FORWARD_MANIFEST, forwardFixture)).toEqual([]);
+
+    const invalid = structuredClone(SAMPLE_FORWARD_MANIFEST) as unknown as {
       subject: Record<string, unknown>;
       claims: Array<Record<string, unknown>>;
     };
@@ -152,7 +289,7 @@ describe("versioned compatibility manifests", () => {
     invalid.claims[1]!.id = invalid.claims[0]!.id;
     invalid.claims[1]!.feature = invalid.claims[0]!.feature;
     delete invalid.claims[2]!.limitation;
-    invalid.claims[3]!.evidence = [{ kind: "fixture", id: fixture.id }];
+    invalid.claims[3]!.evidence = [{ kind: "fixture", id: forwardFixture.id }];
     invalid.claims[4]!.unknownField = true;
     const issues = compatibilityManifestIssues(invalid);
     expect(issues.some(issue => issue.includes("duplicates"))).toBe(true);
@@ -161,21 +298,6 @@ describe("versioned compatibility manifests", () => {
     expect(issues.some(issue => issue.includes("limitation"))).toBe(true);
     expect(issues.some(issue => issue.includes("assertionIds"))).toBe(true);
     expect(issues.some(issue => issue.includes("unknownField"))).toBe(true);
-  });
-
-  test("the first manifest is pinned to the canonical Codex forward route", () => {
-    const manifest = OPENAI_CODEX_FORWARD_GPT56_SOL_MANIFEST;
-    const provider = getProviderRegistryEntry(manifest.subject.providerId);
-    expect(provider).toBeDefined();
-    expect(provider?.baseUrl).toBe(manifest.subject.baseUrl);
-    expect(provider?.adapter).toBe(manifest.subject.adapterId);
-    expect(provider?.authKind).toBe(manifest.subject.authMode);
-    expect(effectiveAdapterContract(manifest.subject.adapterId).wire)
-      .toBe(manifest.subject.upstreamProtocol);
-    expect(manifest.subject.modelIds).toEqual(["gpt-5.6-sol"]);
-    expect(manifest.subject.modelIds.every(model => SUPPORTED_NATIVE_OPENAI_SLUGS.has(model))).toBe(true);
-    expect(Object.isFrozen(manifest.claims)).toBe(true);
-    expect(Object.isFrozen(manifest.claims[0]?.evidence)).toBe(true);
   });
 
   test("ordinary request and startup graphs do not load the passive manifest catalog", () => {
@@ -193,36 +315,58 @@ describe("versioned compatibility manifests", () => {
   });
 });
 
-describe("OpenAI Codex forward compatibility fixture", () => {
+describe("compatibility fixtures", () => {
   test("executes every fixture assertion against the production adapter", async () => {
-    expect(fixture.schemaVersion).toBe(1);
-    expect(fixture.manifestId).toBe(OPENAI_CODEX_FORWARD_GPT56_SOL_MANIFEST.id);
-    expect(new Set(fixture.cases.map(fixtureCase => fixtureCase.id)).size).toBe(fixture.cases.length);
-    for (const fixtureCase of fixture.cases) {
-      const outbound = await outboundRequest(fixtureCase);
-      for (const assertion of fixtureCase.assertions) expectAssertion(outbound, assertion);
-    }
-  });
-
-  test("every manifest claim names assertion-level evidence that exists", () => {
-    const allAssertionIds = new Set(fixture.cases.flatMap(fixtureCase =>
-      fixtureCase.assertions.map(assertion => assertion.id)));
-    expect(allAssertionIds.size).toBe(
-      fixture.cases.reduce((total, fixtureCase) => total + fixtureCase.assertions.length, 0),
-    );
-    const labScenarios = new Set(listScenarioIds());
-
-    for (const claim of OPENAI_CODEX_FORWARD_GPT56_SOL_MANIFEST.claims) {
-      for (const evidence of claim.evidence) {
-        if (evidence.kind === "fixture") {
-          expect(evidence.id, claim.id).toBe(fixture.id);
-          for (const assertionId of evidence.assertionIds ?? []) {
-            expect(allAssertionIds.has(assertionId), `${claim.id}:${assertionId}`).toBe(true);
-          }
-        } else {
-          expect(labScenarios.has(evidence.id), `${claim.id}:${evidence.id}`).toBe(true);
+    for (const { subject, fixture } of FIXTURE_SUBJECTS) {
+      const seenAssertionIds = new Set<string>();
+      for (const fixtureCase of fixture.cases) {
+        const outbound = await outboundRequest(subject, fixtureCase);
+        for (const assertion of fixtureCase.assertions) {
+          expect(seenAssertionIds.has(assertion.id), `${fixture.id}: duplicate ${assertion.id}`).toBe(false);
+          seenAssertionIds.add(assertion.id);
+          expectAssertion(outbound, assertion);
         }
       }
     }
+  });
+});
+
+describe("custom-tool grammar evidence", () => {
+  test("missing assertion evidence fails the catalog gate", () => {
+    const grammarIndex = SAMPLE_FORWARD_MANIFEST.claims.findIndex(claim => claim.id === "custom-tool-grammar");
+    expect(grammarIndex).toBeGreaterThanOrEqual(0);
+
+    const dangling = structuredClone(SAMPLE_FORWARD_MANIFEST) as unknown as CompatibilityManifestV1 & {
+      claims: Array<{ evidence: Array<{ kind: "fixture"; id: string; assertionIds: string[] }> }>;
+    };
+    dangling.claims[grammarIndex]!.evidence = [{
+      kind: "fixture",
+      id: forwardFixture.id,
+      assertionIds: ["no-such-assertion"],
+    }];
+    expect(compatibilityManifestIssues(dangling)).toEqual([]);
+    expect(manifestFixtureAssertionIssues(dangling, forwardFixture)).toContain(
+      `custom-tool-grammar: assertion no-such-assertion does not exist in fixture ${forwardFixture.id}`,
+    );
+
+    const deleted = structuredClone(forwardFixture);
+    for (const fixtureCase of deleted.cases) {
+      fixtureCase.assertions = fixtureCase.assertions.filter(assertion => assertion.id !== "custom-tool-grammar-preserved");
+    }
+    expect(manifestFixtureAssertionIssues(SAMPLE_FORWARD_MANIFEST, deleted)).toContain(
+      `custom-tool-grammar: assertion custom-tool-grammar-preserved does not exist in fixture ${forwardFixture.id}`,
+    );
+
+    const wrongFixture = structuredClone(SAMPLE_FORWARD_MANIFEST) as unknown as CompatibilityManifestV1 & {
+      claims: Array<{ evidence: Array<{ kind: "fixture"; id: string; assertionIds: string[] }> }>;
+    };
+    wrongFixture.claims[grammarIndex]!.evidence = [{
+      kind: "fixture",
+      id: openGatewayFixture.id,
+      assertionIds: ["custom-tool-grammar-preserved"],
+    }];
+    expect(manifestFixtureAssertionIssues(wrongFixture, forwardFixture)).toContain(
+      `custom-tool-grammar: evidence fixture ${openGatewayFixture.id} is not ${forwardFixture.id}`,
+    );
   });
 });

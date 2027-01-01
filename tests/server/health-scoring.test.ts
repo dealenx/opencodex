@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { clearCodexUpstreamHealth } from "../../src/codex/routing";
 import { appendUsageEntry, resetUsageReadCacheForTests, type PersistedUsageEntry } from "../../src/usage/log";
 import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
 import {
@@ -47,6 +48,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // Cooldowns are process-wide and would make the account ineligible for later files.
+  clearCodexUpstreamHealth();
   closeRequestHistoryIndex();
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousHome;
@@ -165,8 +168,6 @@ describe("health-aware scoring (RI-06)", () => {
       },
     });
     const penalized = evaluatePolicyProfile(penalizing, "h", {}, []);
-    // Both candidates have unknown health; penalize keeps them eligible with
-    // the penalized health floor folded into the score.
     expect(penalized.candidates.every(candidate => candidate.eligible)).toBe(true);
     expect(penalized.candidates[0]!.score!.components.health).toBe(0.3);
   });
@@ -182,12 +183,10 @@ describe("health-aware scoring (RI-06)", () => {
     const a = result.candidates[0]!;
     expect(a.score!.components.health).toBeGreaterThan(0);
     expect(a.score!.components.configuredPriority).toBe(1);
-    // Health evidence reaches the trace candidate.
     expect(result.trace.candidates[0]!.health).toBeDefined();
   });
 
   test("historical health moves selection between two eligible candidates", async () => {
-    // "a" has a bad recent streak; "b" is clean.
     for (let index = 0; index < 20; index++) appendUsageEntry(row(`afail-${index}`, 503, 4000));
     for (let index = 0; index < 20; index++) {
       appendUsageEntry({
@@ -217,7 +216,6 @@ describe("health-aware scoring (RI-06)", () => {
       { provider: "a", model: "m1", capability: { contextWindow: 200000 }, health: healthA },
       { provider: "b", model: "m2", capability: { contextWindow: 200000 }, health: healthB },
     ]);
-    // With equal priority weights, the healthier candidate wins.
     expect(result.selectedIndex).toBe(1);
   });
 
@@ -245,6 +243,60 @@ describe("health-aware scoring (RI-06)", () => {
     expect(finalTarget.sampleCount).toBe(1);
     expect(finalTarget.failures).toBeUndefined();
     expect(finalTarget.successRate).toBe(1);
+  });
+
+  test("a stream that dies after its 200 head is a failure for the attempt that dropped it", () => {
+    for (let index = 0; index < 5; index++) appendUsageEntry(row(`ok-${index}`, 200, 800));
+    // b/m2 failed over to a/m1, whose 200 stream was then cut mid-flight.
+    appendUsageEntry({
+      ...row("combo-abort", 200, 1500, {
+        provider: "combo",
+        model: "c1",
+        terminalStatus: "incomplete",
+        timestamp: Date.now() - 1_000,
+      }),
+      attempts: [
+        { ordinal: 1, provider: "b", model: "m2", adapter: "openai-chat", status: 503, durationMs: 400, sendCount: 1, recoveryKinds: [], usageStatus: "reported" },
+        { ordinal: 2, provider: "a", model: "m1", adapter: "openai-chat", status: 200, durationMs: 1100, streamAborted: true, sendCount: 1, recoveryKinds: [], usageStatus: "unreported" },
+      ],
+    });
+    const evidence = healthEvidenceForCandidate({ provider: "a", model: "m1" });
+    expect(evidence.sampleCount).toBe(6);
+    expect(evidence.failures).toBe(1);
+    expect(evidence.incompleteStreamRate).toBeCloseTo(1 / 6, 5);
+  });
+
+  test("a request with no physical send to a target is not health evidence for it", () => {
+    for (let index = 0; index < 5; index++) appendUsageEntry(row(`ok-${index}`, 200, 800));
+    // Answered locally: the row names a/m1 but nothing left the proxy.
+    appendUsageEntry({
+      ...row("local", 200, 5, { localTerminalReason: "local-answer" }),
+      attempts: [
+        { ordinal: 1, provider: "a", model: "m1", adapter: "openai-chat", status: 200, durationMs: 5, locallyAnswered: true, sendCount: 0, recoveryKinds: [], usageStatus: "reported" },
+      ],
+    });
+    // Refused before send for a/m1, then served by b/m2.
+    appendUsageEntry({
+      ...row("refused", 200, 900, { provider: "b", model: "m2", timestamp: Date.now() - 1_000 }),
+      attempts: [
+        { ordinal: 1, provider: "a", model: "m1", adapter: "openai-chat", status: 503, durationMs: 1, sendCount: 0, recoveryKinds: [], usageStatus: "unreported" },
+        { ordinal: 2, provider: "b", model: "m2", adapter: "openai-chat", status: 200, durationMs: 900, sendCount: 1, recoveryKinds: [], usageStatus: "reported" },
+      ],
+    });
+    const evidence = healthEvidenceForCandidate({ provider: "a", model: "m1" });
+    expect(evidence.sampleCount).toBe(5);
+    expect(evidence.failures).toBeUndefined();
+    expect(healthEvidenceForCandidate({ provider: "b", model: "m2" }).sampleCount).toBe(1);
+  });
+
+  test("a local refusal logged before any attempt began is not health evidence", () => {
+    for (let index = 0; index < 5; index++) appendUsageEntry(row(`ok-${index}`, 200, 800));
+    // Refused by the proxy itself (e.g. server_busy admission): no attempts array, and the
+    // persisted row carries only the derived `local-refusal` cause, not `localTerminalReason`.
+    appendUsageEntry(row("busy", 503, 2, { failureCause: "local-refusal", timestamp: Date.now() - 1_000 }));
+    const evidence = healthEvidenceForCandidate({ provider: "a", model: "m1" });
+    expect(evidence.sampleCount).toBe(5);
+    expect(evidence.failures).toBeUndefined();
   });
 
   test("execution path applies live codex account cooldown to openai candidates", async () => {
@@ -296,6 +348,27 @@ describe("health-aware scoring (RI-06)", () => {
     expect(evidence?.cooldownUntilMs).toBeUndefined();
   });
 
+  test("an account with both cooldown and soft-avoid is not double-counted against healthy peers", async () => {
+    const { clearCodexUpstreamHealth, getCodexAccountCooldownUntil, getCodexAccountSoftAvoidUntil, recordCodexUpstreamOutcome } = await import("../../src/codex/routing");
+    clearCodexUpstreamHealth();
+    const now = Date.now();
+    const cfg = config({
+      codexAccounts: [
+        { id: "pool-a", email: "pool-a@example.test", isMain: false },
+        { id: "pool-b", email: "pool-b@example.test", isMain: false },
+      ],
+    });
+    // pool-a accumulates both a live cooldown (429) and a live soft-avoid (503s),
+    // while pool-b stays completely healthy. The aggregate must remain usable.
+    recordCodexUpstreamOutcome(cfg, "pool-a", 429, { retryAfter: "3600", now });
+    recordCodexUpstreamOutcome(cfg, "pool-a", 503, { now: now + 1 });
+    recordCodexUpstreamOutcome(cfg, "pool-a", 503, { now: now + 2 });
+    recordCodexUpstreamOutcome(cfg, "pool-a", 503, { now: now + 3 });
+    expect(getCodexAccountCooldownUntil("pool-a", now + 4)).not.toBeNull();
+    expect(getCodexAccountSoftAvoidUntil("pool-a", now + 4)).not.toBeNull();
+    expect(codexPoolHealthEvidence(cfg, now + 4)).toBeUndefined();
+  });
+
   test("unknown health under allow blends neutrally instead of outranking measured health", () => {
     const cfg = config({
       routingProfiles: {
@@ -318,9 +391,6 @@ describe("health-aware scoring (RI-06)", () => {
         health: { sampleCount: 50, successRate: 1, recentLatencyMs: 100 },
       },
     ]);
-    // a (priority 1.0, unknown -> neutral 0.5) blends to 0.5; b (priority
-    // 0.5, near-perfect health) blends above it. Without the neutral blend the
-    // unknown candidate would outrank the measured one.
     expect(result.selectedIndex).toBe(1);
     expect(result.candidates[0]!.score!.components.health).toBe(0.5);
   });

@@ -45,7 +45,7 @@ görsel üretimini etkinleştirmek için `bridgeEnabled: true` ayarlamalısını
 {
   "images": {
     "bridgeEnabled": true,
-    "bridgeModel": "grok-imagine-image-quality",
+    "bridgeModel": "grok-imagine-image-2.0",
     "maxRounds": 3,
     "timeoutMs": 60000
   }
@@ -55,7 +55,7 @@ görsel üretimini etkinleştirmek için `bridgeEnabled: true` ayarlamalısını
 | Seçenek | Varsayılan | Açıklama |
 | --- | --- | --- |
 | `bridgeEnabled` | `false` | Ana anahtar. Köprüyü etkinleştirmek için `true` yapın. Beklenmeyen xAI maliyetlerini önlemek için varsayılan olarak kapalıdır. |
-| `bridgeModel` | `grok-imagine-image-quality` | İsteklerin gönderileceği xAI görsel model kimliği. |
+| `bridgeModel` | `grok-imagine-image-2.0` | İsteklerin gönderileceği xAI görsel model kimliği. |
 | `maxRounds` | `3` | Tur başına maksimum görsel üretim döngüsü sayısı. Tam sayıya yuvarlanır ve `[0, 10]` aralığına sınırlandırılır; geçersiz değerler `3`'e döner. |
 | `timeoutMs` | `60000` | Milisaniye cinsinden çağrı başına xAI zaman aşımı süresi. |
 | `artifactsKeepCount` | `200` | `artifacts/` dizininde saklanacak maksimum dosya sayısı. Aşıldığında, tamamlanan her çağrıdan sonra en eski dosyalar otomatik temizlenir. |
@@ -75,7 +75,7 @@ Görsel Köprüsü, yalnızca **OpenAI harici** bir model seçiliyken `/v1/respo
 araçlar dizisinde `image_generation` aracını içeren **Responses** turlarında
 devreye girer. Codex'in doğrudan `/v1/images/generations` uç noktasına istek
 atan yerleşik `image_gen` aracına müdahale **etmez** — bu yol [Codex
-Entegrasyonu](/tr/guides/codex-integration/#dahili-görsel-üretimi-image_gen)
+Entegrasyonu](/tr/guides/codex-integration/#yerleşik-görsel-oluşturma-image_gen)
 kılavuzunda ayrı olarak ele alınmıştır.
 
 1. Bir Responses isteği `tools` içinde `image_generation` içerdiğinde, OpenCodex
@@ -106,3 +106,5 @@ herhangi bir sağlayıcıyla sorunsuz çalışır.
   çalışır; `stream: false` olan istekler 400 hatasıyla reddedilir.
 
 
+
+Varsayılan model `grok-imagine-image-2.0` modelidir. `quality` için `low`, `medium`, `auto` desteklenir; OpenAI `high` ve `hd` değerleri `medium` olur. Kullanımdan kaldırılan `grok-imagine-image-quality` (ve 2026-05-15 tarihinden beri ona yönlendirilen `grok-imagine-image-pro`) düşük kalitede 2.0 olarak sunulur. Fiyat kaliteye ve çözünürlüğe bağlıdır; düzenlemede girdi görseli başına $0.01 eklenir. `/v1/images/edits` aktarımı tekrarları ayıkladıktan sonra en fazla beş girdi görseli iletir; `image_gen` köprü aracı bir görsel gönderir.

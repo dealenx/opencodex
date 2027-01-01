@@ -6,6 +6,7 @@ import { responseWithDeferredRequestLog, type RequestLogEntry } from "../../../s
 import { runWithWebSearch as runWithWebSearchProduction, type WebSearchLoopDeps } from "../../../src/web-search/loop";
 import type { OcxProviderConfig } from "../../../src/types";
 import { createTestTranslatorBudget } from "../../helpers/translator-budget";
+import { responseWithThrowingReader } from "../../helpers/throwing-response-reader";
 
 const originalFetch = globalThis.fetch;
 
@@ -119,7 +120,7 @@ describe("anthropic adapter through the web-search bridge", () => {
     );
   });
 
-  test("the formatted message flows into the persisted request log upstreamError", async () => {
+  test("the formatted failure reaches the request log as a closed condition without provider text", async () => {
     const envelope = JSON.stringify({
       type: "error",
       error: { type: "invalid_request_error", message: "prompt shape rejected" },
@@ -141,22 +142,22 @@ describe("anthropic adapter through the web-search bridge", () => {
     );
     await logged.text();
     expect(entries).toHaveLength(1);
-    expect(entries[0].upstreamError).toBe("Provider error 400: invalid_request_error: prompt shape rejected");
+    expect(entries[0].upstreamError).toBeUndefined();
+    expect(entries[0].upstreamCondition).toBe("request_rejected");
+    expect(JSON.stringify(entries[0])).not.toContain("prompt shape rejected");
     expect(entries[0].status).toBe(400);
   });
 
   test("a body-read failure still falls back to the bare status (no formatter, no leak)", async () => {
-    const errorBody = new ReadableStream<Uint8Array>();
-    Object.defineProperty(errorBody, "getReader", {
-      value: () => { throw new Error("reader-secret"); },
-    });
+    const upstream = responseWithThrowingReader(400, "reader-secret");
     const adapter = createAnthropicAdapter(anthropicProvider);
-    adapter.fetchResponse = async () => new Response(errorBody, { status: 400 });
+    adapter.fetchResponse = async () => upstream.response;
 
     const response = await runWithWebSearch(deps(adapter));
     expect(response.status).toBe(400);
     const body = await response.json() as { error: { message: string } };
     expect(body.error.message).toBe("Provider error 400");
     expect(JSON.stringify(body)).not.toContain("reader-secret");
+    expect(upstream.getReader).toHaveBeenCalledTimes(1);
   });
 });

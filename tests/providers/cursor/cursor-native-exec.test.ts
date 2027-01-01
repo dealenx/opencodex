@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { create, fromBinary } from "@bufbuild/protobuf";
 import { afterEach, describe, expect, test } from "bun:test";
 import { handleCursorNativeExec } from "../../../src/adapters/cursor/native-exec";
+import { CursorForegroundShellOwner } from "../../../src/adapters/cursor/native-foreground-shell";
 import {
   backgroundShellAdmissionMetrics,
   resetBackgroundShellStateForTests,
@@ -258,10 +259,6 @@ describe("Cursor native exec bridge", () => {
       case: undefined,
       value: undefined,
     }));
-    // T05 (senpi contract): a frame that cannot be answered gets a typed in-band error
-    // + stream-close so the server unblocks with a known failure. #116 was about an
-    // unhandled throw propagating to failAndClear and killing the whole gRPC connection;
-    // a typed ExecClientThrow does not do that.
     expect(result).toHaveLength(2);
 
     // Control messages use a different top-level case; decode them directly from the wire.
@@ -352,7 +349,7 @@ describe("Cursor native exec bridge", () => {
     expect(deleted.message.value.result.case).toBe("success");
   });
 
-  test("runs harmless shell commands", async () => {
+  test("refuses foreground shell commands even with trusted-local opt-in", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ocx-cursor-shell-"));
     const shell = decode((await handleCursorNativeExec(execMessage({
       case: "shellArgs",
@@ -363,9 +360,11 @@ describe("Cursor native exec bridge", () => {
     }), { unsafeAllowNativeLocalExec: true }))[0]);
 
     expect(shell.message.case).toBe("shellResult");
-    expect(shell.message.value.result.case).toBe("success");
-    if (shell.message.value.result.case === "success") {
-      expect(shell.message.value.result.value.stdout).toBe("cursor-ok");
+    expect(shell.message.value.result.case).toBe("failure");
+    if (shell.message.value.result.case === "failure") {
+      expect(shell.message.value.result.value.stdout).toBe("");
+      expect(shell.message.value.result.value.aborted).toBe(true);
+      expect(shell.message.value.result.value.stderr).toContain("kernel-backed descendant ownership");
     }
   });
 
@@ -386,7 +385,11 @@ describe("Cursor native exec bridge", () => {
     expect(cases[0]).toBe("shellStream");
     const events = execFrames
       .flatMap(frame => (frame.message.case === "shellStream" ? [frame.message.value.event.case] : []));
-    expect(events).toEqual(expect.arrayContaining(["start", "stdout", "exit"]));
+    expect(events).toEqual(["start", "exit"]);
+    const completion = execFrames.at(-1)!.message;
+    if (completion.case !== "shellResult" || completion.value.result.case !== "failure") throw new Error("expected foreground denial");
+    expect(completion.value.result.value.aborted).toBe(true);
+    expect(completion.value.result.value.stdout).toBe("");
     // Completion acknowledgement: structured shellResult then exec streamClose — without these
     // Cursor keeps the turn pending forever (heartbeat-only stall). See native-exec-shell.ts.
     expect(cases).toContain("shellResult");
@@ -414,6 +417,26 @@ describe("Cursor native exec bridge", () => {
       expect(stdin.message.case).toBe("writeShellStdinResult");
       expect(stdin.message.value.result.case).toBe("success");
     }
+  });
+
+  for (const terminal of ["owner closed", "caller aborted"] as const) test(`background spawn returns cancellation without admission when ${terminal}`, async () => {
+    const owner = new CursorForegroundShellOwner();
+    const abort = new AbortController();
+    if (terminal === "owner closed") await owner.close();
+    else abort.abort();
+    let spawnCalls = 0;
+    setBackgroundShellRuntimeForTests({
+      spawn: (() => { spawnCalls++; throw new Error("spawn spy must not run"); }) as typeof import("node:child_process").spawn,
+    });
+    const before = backgroundShellAdmissionMetrics();
+    const reply = decode((await handleCursorNativeExec(execMessage({
+      case: "backgroundShellSpawnArgs", value: create(BackgroundShellSpawnArgsSchema, { command: "fixture" }),
+    }), { unsafeAllowNativeLocalExec: true, sessionId: "closing-owner", foregroundShellOwner: owner, signal: abort.signal }))[0]);
+    expect(spawnCalls).toBe(0);
+    expect(backgroundShellAdmissionMetrics()).toEqual(before);
+    expect(reply.message.case).toBe("backgroundShellSpawnResult");
+    if (reply.message.case !== "backgroundShellSpawnResult" || reply.message.value.result.case !== "error") throw new Error("expected spawn cancellation");
+    expect(reply.message.value.result.value.error).toMatch(/cancelled/i);
   });
 
   test("missing session owner returns typed errors and never spawns or writes", async () => {

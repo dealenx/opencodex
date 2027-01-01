@@ -1,8 +1,12 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { samePath } from "../helpers/same-path";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { ConfigMutationLockError, deleteConfigTopLevelKey, getConfigPath, initializePersistedConfigIfMissing, loadConfig, observeInitialConfigState, readConfigGeneration, saveConfig, withConfigMutationLockSync } from "../../src/config";
+import { armClaudeCodeBaseline, ConfigMutationLockError, deleteConfigTopLevelKey, getConfigPath, initializePersistedConfigIfMissing, loadConfig, mutatePersistedConfig, observeInitialConfigState, readConfigGeneration, saveConfig, saveConfigPreservingClaudeCode, withConfigMutationLockSync } from "../../src/config";
+import { deleteConfigObjectChildKey } from "../../src/config/rebase-provenance";
+import { setCodexAccountAutoSwitchThresholdOverride } from "../../src/codex/account-auto-switch";
 import { InitialConfigPublicationError, publishInitialConfigNoReplace } from "../../src/config/initialize";
 import { nextAtomicTempSequence } from "../../src/config/atomic-write";
 import { CodexCredentialRefreshLockTimeoutError, getCodexAccountCredential, saveCodexAccountCredential } from "../../src/codex/account-store";
@@ -180,6 +184,35 @@ test("a throwing mutation releases the lock and leaves writers available", () =>
   expect(loadConfig().port).toBe(50500);
 });
 
+test("an in-flight cross-process read does not turn a won mutation into a failed commit", async () => {
+  const databasePath = join(testRoot, "config-mutation.sqlite");
+  const readyPath = join(testRoot, "reader-holds-shared");
+  const readerSource = `
+    import { Database } from "bun:sqlite";
+    import { writeFileSync } from "node:fs";
+    const db = new Database(${JSON.stringify(databasePath)});
+    db.exec("PRAGMA busy_timeout = 0; BEGIN");
+    db.query("SELECT count(*) FROM sqlite_master").get();
+    writeFileSync(${JSON.stringify(readyPath)}, "shared");
+    Bun.sleepSync(250);
+    db.exec("COMMIT");
+    db.close();
+  `;
+  let reader: ReturnType<typeof Bun.spawn> | undefined;
+  const result = withConfigMutationLockSync(() => {
+    reader = Bun.spawn([process.execPath, "-e", readerSource], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const deadline = performance.now() + watchdogMs(5_000);
+    while (!existsSync(readyPath)) {
+      if (performance.now() > deadline || reader.exitCode !== null) throw new Error("reader never held its SHARED lock");
+      Bun.sleepSync(5);
+    }
+    return "applied";
+  });
+  expect(result).toBe("applied");
+  expect(await waitForOwnedChild(reader!)).toBe(0);
+  expect(readConfigGeneration()).toEqual({ kind: "ready", generation: { value: 0 } });
+});
+
 const initTemps = () => readdirSync(testRoot).filter(name => name.includes(".ocx.") && name.endsWith(".tmp"));
 
 test("initial publication rejects a missing default provider before writing candidate bytes", () => {
@@ -203,6 +236,43 @@ test("initial creation keeps candidate values and existing bytes; the explicit s
   saveConfig(config(21003));
   expect(loadConfig().port).toBe(21003);
   expect(initTemps()).toEqual([]);
+});
+
+test.each([0, 60])("initial publication consumes a deleted %i account override before a later disk recreation", (threshold) => {
+  const candidate = { ...config(), codexAccountAutoSwitchThresholds: { work: threshold, side: 70 } };
+  setCodexAccountAutoSwitchThresholdOverride(candidate, "work", null);
+  expect(initializePersistedConfigIfMissing(candidate)).toBe("created");
+  expect(loadConfig().codexAccountAutoSwitchThresholds).toEqual({ side: 70 });
+  armClaudeCodeBaseline(candidate);
+
+  const newer = JSON.parse(readFileSync(getConfigPath(), "utf8"));
+  newer.codexAccountAutoSwitchThresholds = { work: 80, side: 70, added: 90 };
+  writeFileSync(getConfigPath(), JSON.stringify(newer));
+  candidate.port = 21001;
+  saveConfigPreservingClaudeCode(candidate);
+
+  expect(candidate.codexAccountAutoSwitchThresholds).toEqual({ work: 80, side: 70, added: 90 });
+  expect(loadConfig().codexAccountAutoSwitchThresholds).toEqual({ work: 80, side: 70, added: 90 });
+  expect(loadConfig().port).toBe(21001);
+});
+
+test("failed initial publication retains child deletion intent for the next guarded save", () => {
+  const candidate = { ...config(), codexAccountAutoSwitchThresholds: { work: 60, side: 70 } };
+  armClaudeCodeBaseline(candidate);
+  setCodexAccountAutoSwitchThresholdOverride(candidate, "work", null);
+  expect(() => initializePersistedConfigIfMissing(candidate, {
+    link() { throw new Error("publication refused"); },
+  })).toThrow();
+  expect(existsSync(getConfigPath())).toBe(false);
+
+  writeFileSync(getConfigPath(), JSON.stringify({
+    ...config(),
+    codexAccountAutoSwitchThresholds: { work: 80, side: 70, added: 90 },
+  }));
+  saveConfigPreservingClaudeCode(candidate);
+
+  expect(candidate.codexAccountAutoSwitchThresholds).toEqual({ side: 70, added: 90 });
+  expect(loadConfig().codexAccountAutoSwitchThresholds).toEqual({ side: 70, added: 90 });
 });
 
 test.each(["", "not-json\n", '{"port":"broken"}', '\uFEFF{ "port":21002, "providers":{}, "defaultProvider":"openai", "unknown":42 }\n'])(
@@ -245,6 +315,28 @@ test("real link collision preserves the winner and does not advance generation o
   expect(readConfigGeneration()).toEqual(generation);
   expect(candidate).toEqual(original);
   expect(initTemps()).toEqual([]);
+});
+
+test("initial config file identity preserves adjacent NTFS-sized values", () => {
+  const identity = 9_007_199_254_740_992n;
+  let ownedFd = -1, tempPath = "";
+  const realFstat = fs.fstatSync, realLstat = fs.lstatSync;
+  const fstat = spyOn(fs, "fstatSync").mockImplementation(((fd, options) => {
+    const stat = options?.bigint ? realFstat(fd, { bigint: true }) : realFstat(fd);
+    return fd === ownedFd ? Object.assign(Object.create(Object.getPrototypeOf(stat)), stat,
+      { ino: options?.bigint ? identity : Number(identity) }) : stat;
+  }) as typeof fs.fstatSync);
+  const lstat = spyOn(fs, "lstatSync").mockImplementation(((path, options) => {
+    const stat = options?.bigint ? realLstat(path, { bigint: true }) : realLstat(path);
+    return samePath(path, tempPath) ? Object.assign(Object.create(Object.getPrototypeOf(stat)), stat,
+      { ino: options?.bigint ? identity + 1n : Number(identity + 1n) }) : stat;
+  }) as typeof fs.lstatSync);
+  try {
+    expect(() => publishInitialConfigNoReplace(getConfigPath(), "candidate bytes", {
+      harden(fd, temp) { ownedFd = fd; tempPath = temp; },
+    })).toThrow(InitialConfigPublicationError);
+    expect(existsSync(getConfigPath())).toBe(false);
+  } finally { fstat.mockRestore(); lstat.mockRestore(); }
 });
 
 test("exclusive temp collision does not remove or modify somebody else's file", () => {
@@ -388,6 +480,48 @@ test("successful init adopts deletion provenance before a subsequent explicit sa
   expect(JSON.parse(readFileSync(getConfigPath(), "utf8")).hostname).toBe("127.0.0.1");
 });
 
+test("a live Claude save preserves independent disk edits and intentional clears", () => {
+  saveConfig({ ...config(), claudeCode: { tierModels: { opus: "before" }, autoContext: true, model: "old" } });
+  const live = loadConfig();
+  armClaudeCodeBaseline(live);
+  mutatePersistedConfig(disk => {
+    disk.claudeCode = { tierModels: { opus: "before", haiku: "other" }, compactGuidance: true, model: "disk" };
+    return { changed: true, value: undefined };
+  });
+  live.claudeCode!.tierModels!.opus = "after";
+  live.claudeCode!.model = "local";
+  saveConfigPreservingClaudeCode(live);
+  const expected = { tierModels: { opus: "after", haiku: "other" }, compactGuidance: true, model: "local" };
+  expect(loadConfig().claudeCode).toEqual(expected);
+  expect(live.claudeCode).toEqual(expected);
+
+  mutatePersistedConfig(disk => {
+    disk.claudeCode = { ...disk.claudeCode, compactGuidance: false, autoContext: true };
+    return { changed: true, value: undefined };
+  });
+  delete live.claudeCode!.compactGuidance;
+  deleteConfigObjectChildKey(live, "claudeCode", "autoContext");
+  saveConfigPreservingClaudeCode(live);
+  expect(loadConfig().claudeCode).toEqual({ tierModels: expected.tierModels, model: "local" });
+  expect(live.claudeCode).toEqual(loadConfig().claudeCode);
+
+  for (const key of ["cliModelVisibility", "desktopModelVisibility"] as const) {
+    const initial = { mode: "include" as const, routes: ["custom/a"] };
+    saveConfig({ ...config(), claudeCode: { [key]: initial } });
+    const client = loadConfig();
+    armClaudeCodeBaseline(client);
+    mutatePersistedConfig(disk => {
+      disk.claudeCode![key] = { ...initial, mode: "exclude" };
+      return { changed: true, value: undefined };
+    });
+    const selection = { ...initial, routes: ["custom/b"] };
+    client.claudeCode![key] = selection;
+    saveConfigPreservingClaudeCode(client);
+    expect(loadConfig().claudeCode?.[key]).toEqual(selection);
+    expect(client.claudeCode?.[key]).toEqual(selection);
+  }
+});
+
 test("management API maps config mutation lock contention to retryable 503", async () => {
   saveConfig(config());
   const readyPath = join(testRoot, "mgmt-holder-ready");
@@ -421,25 +555,78 @@ test("management API maps config mutation lock contention to retryable 503", asy
       throw new Error(`${(error as Error).message}\nchild stderr: ${stderr}`);
     }
     const { handleManagementAPI } = await import("../../src/server/management-api");
-    const url = new URL("http://localhost/api/codex-auth/auto-switch");
-    const response = await handleManagementAPI(
-      new ManagementRequest(url, {
-        method: "PUT",
-        headers: managementHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({ threshold: 50 }),
-      }),
-      url,
-      config(),
-    );
-    expect(response?.status).toBe(503);
-    expect(await response!.json()).toMatchObject({
-      error: "Configuration is busy; retry shortly",
-      code: "CONFIG_MUTATION_LOCK_UNAVAILABLE",
-    });
+    for (const [path, body] of [
+      ["/api/codex-auth/auto-switch", { threshold: 50 }],
+      ["/api/pool/settings", { provider: "openai", upstreamFailoverThreshold: 5 }],
+    ] as const) {
+      const url = new URL(path, "http://localhost");
+      const response = await handleManagementAPI(
+        new ManagementRequest(url, {
+          method: "PUT",
+          headers: managementHeaders({ "content-type": "application/json" }),
+          body: JSON.stringify(body),
+        }),
+        url,
+        config(),
+      );
+      expect(response?.status).toBe(503);
+      expect(await response!.json()).toMatchObject({
+        error: "Configuration is busy; retry shortly",
+        code: "CONFIG_MUTATION_LOCK_UNAVAILABLE",
+      });
+    }
   } finally {
     writeFileSync(releasePath, "release");
     // The readiness-failure path already killed the child; expecting exit 0 here
     // would mask that primary error with a bare 143.
+    if (!childKilled) {
+      expect(await waitForOwnedChild(child)).toBe(0);
+    }
+  }
+});
+
+test("own-state writers honor the shared mutation lock (grok coupon ledger)", async () => {
+  saveConfig(config());
+  const readyPath = join(testRoot, "own-state-holder-ready");
+  const releasePath = join(testRoot, "own-state-holder-release");
+  const configModuleUrl = pathToFileURL(repoPath("src/config.ts")).href;
+  const childSource = `
+    import { existsSync, writeFileSync } from "node:fs";
+    import { withConfigMutationLockSync } from ${JSON.stringify(configModuleUrl)};
+    withConfigMutationLockSync(() => {
+      writeFileSync(${JSON.stringify(readyPath)}, "ready");
+      while (!existsSync(${JSON.stringify(releasePath)})) Bun.sleepSync(10);
+    });
+  `;
+  const child = Bun.spawn([process.execPath, "-e", childSource], {
+    cwd: repoRoot(),
+    env: { ...process.env, OPENCODEX_HOME: testRoot },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  let childKilled = false;
+  try {
+    try {
+      await waitForOwnedChildReady(child, readyPath);
+    } catch (error) {
+      childKilled = true;
+      child.kill();
+      await child.exited;
+      const stderr = await new Response(child.stderr).text().catch(() => "");
+      throw new Error(`${(error as Error).message}\nchild stderr: ${stderr}`);
+    }
+    const { openGrokResetCouponOperation } = await import("../../src/grok/reset-coupon-ledger");
+    const journalPath = join(testRoot, "grok-reset-coupon-ledger.json");
+    expect(() => openGrokResetCouponOperation(
+      { accountId: "acct-1", operationId: crypto.randomUUID() },
+      Date.now(),
+      journalPath,
+    )).toThrow(ConfigMutationLockError);
+    expect(existsSync(journalPath)).toBe(false);
+  } finally {
+    writeFileSync(releasePath, "release");
     if (!childKilled) {
       expect(await waitForOwnedChild(child)).toBe(0);
     }

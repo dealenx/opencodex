@@ -3,21 +3,26 @@
  * most recently started listener. These tests exercise real listeners because
  * bind rollback and out-of-order stop are the ownership boundaries that failed.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { saveConfig } from "../../src/config";
+import { loadConfig, saveConfig } from "../../src/config";
+import { observeCodexLowQuota } from "../../src/codex/low-quota-observer";
+import { MAIN_CODEX_ACCOUNT_ID } from "../../src/codex/account-id";
 import { startServer, type StartServerDeps } from "../../src/server";
 import { registerStateSweepAfterTick } from "../../src/lib/state-store-sweeper";
 import { getActiveMemoryWatchdog } from "../../src/server/memory-watchdog";
+import { acquireServerBackgroundLifecycle } from "../../src/server/background-lifecycle";
 import {
   getStorageCleanupPolicyJobState,
   requestStorageCleanupPolicyRun,
@@ -291,6 +296,157 @@ afterEach(async () => {
 });
 
 describe("server background lifecycle", () => {
+  test.skipIf(process.platform === "win32")("finished Codex update records are removed once, after the start and in the background", async () => {
+    const folder = join(testDir, "codex-cli-update-recovery"), gone = Bun.spawnSync([process.execPath, "-e", ""]).pid;
+    chmodSync(testDir, 0o700); mkdirSync(folder, { mode: 0o700 });
+    for (let index = 0; index < 9; index++) {
+      const token = "00000000-0000-4000-8000-00000000000" + index;
+      writeFileSync(join(folder, token + ".json"), JSON.stringify({ version: 1, token, parentPid: gone, phase: "terminal", pgid: null }), { mode: 0o600 });
+    }
+    const later = globalThis.setTimeout, due: (() => void)[] = [];
+    const timers = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, delay?: number, ...args: unknown[]) => {
+      if (!String(run).includes("cli-update-recovery-cleanup")) return later(run, delay, ...args);
+      expect(delay).toBe(5_000); due.push(run); return later(() => {}, 0);
+    }) as typeof setTimeout);
+    try {
+      saveConfig(baseConfig());
+      servers.add(startServer(0)); servers.add(startServer(0));
+    } finally { timers.mockRestore(); }
+    expect(due).toHaveLength(1);
+    expect(readdirSync(folder)).toHaveLength(9);
+    due[0]!();
+    for (const until = Date.now() + INTERNAL_DEADLINE_MS; readdirSync(folder).length > 5 && Date.now() < until;) await Bun.sleep(10);
+    expect(readdirSync(folder)).toHaveLength(5);
+  }, SERVER_BUDGET_MS);
+
+  test("a server without low-quota work releases its process owner synchronously", async () => {
+    const lease = acquireServerBackgroundLifecycle(() => {}, baseConfig());
+    const completion = lease.release();
+    try {
+      expect(getActiveMemoryWatchdog()).toBeNull();
+    } finally {
+      await completion;
+    }
+  });
+
+  test("authenticated low-quota history is bounded and an unauthenticated reader is refused", async () => {
+    const config = baseConfig();
+    config.codexAccounts = [{ id: "low-quota-pool", email: "pool@example.com", isMain: false }];
+    config.codexPool = { lowQuotaProtection: {
+      enabled: true, threshold: 80,
+      windows: { short: false, weekly: true }, actions: { pause: false, notify: true },
+    } };
+    saveConfig(config);
+    const server = trackedStart();
+    observeCodexLowQuota("low-quota-pool", { weeklyPercent: 85, weeklyResetAt: Date.now() + 60_000 });
+    await Promise.resolve();
+    const url = new URL("/api/codex-auth/low-quota-events?limit=1", server.url);
+    const refused = await fetch(url);
+    expect(refused.status).toBe(401);
+    const allowed = await managementFetch(url);
+    expect(allowed.status).toBe(200);
+    const body = await allowed.json() as { events: Array<{ accountId: string; window: string; percentUsed: number; status: string }> };
+    expect(body.events).toHaveLength(1);
+    expect(body.events[0]).toMatchObject({ accountId: "low-quota-pool", window: "weekly", percentUsed: 85, status: "logged" });
+    expect((await managementFetch(new URL("/api/codex-auth/low-quota-events?limit=oops", server.url))).status).toBe(400);
+    await stopTracked(server);
+  });
+
+  test("two live owners observe independently and either stop order preserves the survivor", async () => {
+    const config = baseConfig();
+    config.codexAccounts = [{ id: "low-quota-pool", email: "pool@example.com", isMain: false }];
+    config.codexPool = { lowQuotaProtection: {
+      enabled: true, threshold: 80,
+      windows: { short: false, weekly: true }, actions: { pause: false, notify: true },
+    } };
+    saveConfig(config);
+    const older = trackedStart();
+    const newer = trackedStart();
+    const reset = Date.now() + 60_000;
+    observeCodexLowQuota("low-quota-pool", { weeklyPercent: 85, weeklyResetAt: reset });
+    await Promise.resolve();
+    const eventsOf = async (server: StartedServer) => {
+      const response = await managementFetch(new URL("/api/codex-auth/low-quota-events", server.url));
+      return (await response.json() as { events: Array<{ status: string }> }).events;
+    };
+    expect((await eventsOf(older)).filter(event => event.status === "logged")).toHaveLength(1);
+    expect((await eventsOf(newer)).filter(event => event.status === "logged")).toHaveLength(1);
+    await stopTracked(older);
+    observeCodexLowQuota("low-quota-pool", { weeklyPercent: 85, weeklyResetAt: reset + 60_000 });
+    await Promise.resolve();
+    expect((await eventsOf(newer)).filter(event => event.status === "logged")).toHaveLength(2);
+    await stopTracked(newer);
+  });
+
+  test("each server GET excludes another live owner's account events", async () => {
+    const firstConfig = baseConfig();
+    firstConfig.codexAccounts = [{ id: "low-quota-a", email: "a@example.com", isMain: false }];
+    firstConfig.codexPool = { lowQuotaProtection: {
+      enabled: true, threshold: 80,
+      windows: { short: false, weekly: true }, actions: { pause: false, notify: true },
+    } };
+    saveConfig(firstConfig);
+    const first = trackedStart();
+    const secondConfig = baseConfig();
+    secondConfig.codexAccounts = [{ id: "low-quota-b", email: "b@example.com", isMain: false }];
+    secondConfig.codexPool = firstConfig.codexPool;
+    saveConfig(secondConfig);
+    const second = trackedStart();
+    observeCodexLowQuota("low-quota-a", { weeklyPercent: 85 });
+    observeCodexLowQuota("low-quota-b", { weeklyPercent: 85 });
+    const accountIds = async (server: StartedServer) => {
+      const response = await managementFetch(new URL("/api/codex-auth/low-quota-events", server.url));
+      expect(response.status).toBe(200);
+      const body = await response.json() as { events: Array<{ accountId: string }> };
+      return body.events.map(event => event.accountId);
+    };
+    await expect(accountIds(first)).resolves.toEqual(["low-quota-a"]);
+    await expect(accountIds(second)).resolves.toEqual(["low-quota-b"]);
+    await stopTracked(second);
+    await stopTracked(first);
+  });
+
+  test("a newer disabled server cannot suppress the older low-quota owner", async () => {
+    const enabled = baseConfig();
+    enabled.codexAccounts = [{ id: "low-quota-pool", email: "pool@example.com", isMain: false }];
+    enabled.codexPool = { lowQuotaProtection: {
+      enabled: true, threshold: 80,
+      windows: { short: false, weekly: true }, actions: { pause: false, notify: true },
+    } };
+    saveConfig(enabled);
+    const older = trackedStart();
+    saveConfig(baseConfig());
+    const newer = trackedStart();
+    observeCodexLowQuota("low-quota-pool", { weeklyPercent: 85 });
+    await Promise.resolve();
+    const olderUrl = new URL("/api/codex-auth/low-quota-events", older.url);
+    const newerUrl = new URL("/api/codex-auth/low-quota-events", newer.url);
+    expect((await (await managementFetch(olderUrl)).json() as { events: unknown[] }).events).toHaveLength(1);
+    expect((await (await managementFetch(newerUrl)).json() as { events: unknown[] }).events).toHaveLength(0);
+    await stopTracked(newer);
+    observeCodexLowQuota("low-quota-pool", { weeklyPercent: 90, weeklyResetAt: Date.now() + 60_000 });
+    await Promise.resolve();
+    expect((await (await managementFetch(olderUrl)).json() as { events: unknown[] }).events).toHaveLength(2);
+    await stopTracked(older);
+  });
+  test("low-quota pause survives reload and server stop unregisters protection", async () => {
+    const config = baseConfig();
+    config.codexAccounts = [{ id: "low-quota-pool", email: "pool@example.com", isMain: false }];
+    config.codexPool = { lowQuotaProtection: {
+      enabled: true, threshold: 80,
+      windows: { short: true, weekly: true }, actions: { pause: true, notify: false },
+    } };
+    saveConfig(config);
+    const server = trackedStart();
+    observeCodexLowQuota("low-quota-pool", { shortPercent: 85 });
+    expect(loadConfig().pausedCodexAccountIds).toBeUndefined();
+    await stopTracked(server);
+    expect(loadConfig().pausedCodexAccountIds).toContain("low-quota-pool");
+    // An account not previously paused would act if stop leaked the registration.
+    observeCodexLowQuota(MAIN_CODEX_ACCOUNT_ID, { weeklyPercent: 95 });
+    expect(loadConfig().pausedCodexAccountIds).toEqual(["low-quota-pool"]);
+  });
+
   test("stopping the newer server preserves the older server's process-wide work", async () => {
     saveConfig(baseConfig());
     const probe = installBackgroundTimerProbe();

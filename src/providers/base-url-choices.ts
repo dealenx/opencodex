@@ -1,9 +1,6 @@
-/**
- * Qwen Cloud OpenAI-compatible endpoint presets.
- * Token plan is the GUI default; pay-as-you-go and custom are selectable.
- */
+/** Qwen Cloud OpenAI-compatible endpoint presets. */
 export const QWEN_CLOUD_TOKEN_PLAN_BASE_URL =
-  "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1";
+  "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1";
 export const QWEN_CLOUD_PAYG_BASE_URL =
   "https://dashscope.aliyuncs.com/compatible-mode/v1";
 
@@ -22,11 +19,8 @@ export const QWEN_CLOUD_BASE_URL_CHOICES: readonly ProviderBaseUrlChoice[] = [
 ];
 
 /**
- * Alibaba Token Plan International (ap-southeast-1) endpoint presets.
- * Same product as the Beijing Token Plan but for international accounts.
- * Note: ALIBABA_INTL_TOKEN_PLAN_BASE_URL intentionally duplicates
- * QWEN_CLOUD_TOKEN_PLAN_BASE_URL — same host, different product branding
- * and model lineup. Kept as a separate constant for clarity.
+ * Alibaba Token Plan International (ap-southeast-1) endpoint presets. Separate regional account and
+ * billing destination; both regions offer both tiers.
  */
 export const ALIBABA_INTL_TOKEN_PLAN_BASE_URL =
   "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1";
@@ -36,16 +30,6 @@ export const ALIBABA_INTL_PAYG_BASE_URL =
 export const ALIBABA_INTL_BASE_URL_CHOICES: readonly ProviderBaseUrlChoice[] = [
   { id: "token-plan", label: "Token plan", baseUrl: ALIBABA_INTL_TOKEN_PLAN_BASE_URL },
   { id: "payg", label: "Pay as you go", baseUrl: ALIBABA_INTL_PAYG_BASE_URL },
-  { id: "custom", label: "Custom" },
-];
-
-/** Alibaba Coding Plan endpoint presets (international default; China mainland selectable). */
-export const ALIBABA_CODING_INTL_BASE_URL = "https://coding-intl.dashscope.aliyuncs.com/v1";
-export const ALIBABA_CODING_CN_BASE_URL = "https://coding.dashscope.aliyuncs.com/v1";
-
-export const ALIBABA_CODING_BASE_URL_CHOICES: readonly ProviderBaseUrlChoice[] = [
-  { id: "intl", label: "International", baseUrl: ALIBABA_CODING_INTL_BASE_URL },
-  { id: "china", label: "China", baseUrl: ALIBABA_CODING_CN_BASE_URL },
   { id: "custom", label: "Custom" },
 ];
 

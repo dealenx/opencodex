@@ -1,16 +1,6 @@
-/**
- * Quota-aware policy scoring (RI-07).
- *
- * Evidence reuses the existing privacy-safe quota sources: the Codex pool
- * account quota cache (usage percents only - no emails, tokens, or raw
- * responses) and the provider per-account quota cache (Anthropic). Unknown
- * quota stays unknown; no raw quota response ever reaches a trace.
- *
- * Boundary: policy profiles select provider/model TARGETS. Exact account
- * selectors and Codex pool strategies remain authoritative inside their
- * existing scope; account-level quota evidence is consumed when a candidate
- * carries an account reference (dry-run/evaluate), never invented.
- */
+import type { OcxConfig } from "../types";
+import { configuredAnthropicInstance } from "../providers/anthropic-instance";
+/** Quota-aware policy scoring (RI-07). */
 
 import {
   codexQuotaWindowForPlan,
@@ -21,7 +11,7 @@ import {
 import { getCachedProviderAccountQuota } from "../providers/quota";
 import type { RouteQuotaEvidence } from "./trace";
 
-export interface QuotaEvidenceInput {
+interface QuotaEvidenceInput {
   provider: string;
   model: string;
   accountRef?: string;
@@ -29,7 +19,7 @@ export interface QuotaEvidenceInput {
   codexAccountPlan?: string;
 }
 
-export interface CodexPoolQuotaAccount {
+interface CodexPoolQuotaAccount {
   accountId: string;
   plan?: string;
 }
@@ -41,11 +31,8 @@ function codexAccountQuotaEvidence(accountId: string, plan?: string): RouteQuota
   const percents = [
     ...(monthly ? [] : [quota.weeklyPercent]),
     quota.monthlyPercent,
-    // The burst window is upstream-enforced independently of the governing window, so an
-    // account at 97% here has 3% headroom whatever its weekly figure says. This was invisible
-    // while the header parser misfiled 5h readings into weeklyPercent - routing saw the burst
-    // by accident. Once that is fixed, omitting it here reports 88% headroom for an account
-    // that is one request away from a 429. computeCodexUsageScore already folds it in.
+    // The burst window is upstream-enforced independently of the governing window, so an account at 97%
+    // here has 3% headroom whatever its weekly figure says.
     quota.shortPercent,
   ].filter((value): value is number => typeof value === "number" && Number.isFinite(value));
   const maxPercent = percents.length > 0 ? Math.max(...percents) : undefined;
@@ -98,7 +85,7 @@ export function codexPoolQuotaEvidence(accounts: readonly CodexPoolQuotaAccount[
   };
 }
 
-export function quotaEvidenceForCandidate(input: QuotaEvidenceInput): RouteQuotaEvidence {
+export function quotaEvidenceForCandidate(input: QuotaEvidenceInput, config?: Pick<OcxConfig, "providers">): RouteQuotaEvidence {
   if (input.provider === "openai" && input.codexAccountId) {
     // listAccountQuotas() is the reconciled quota snapshot: config-generation
     // reconciliation prunes removed accounts. Other eligibility dimensions
@@ -113,8 +100,10 @@ export function quotaEvidenceForCandidate(input: QuotaEvidenceInput): RouteQuota
     return codexAccountQuotaEvidence(input.codexAccountId, input.codexAccountPlan);
   }
 
-  if (input.provider === "anthropic" && input.accountRef) {
-    const quota = getCachedProviderAccountQuota("anthropic", input.accountRef);
+  const instance = config ? configuredAnthropicInstance(config, input.provider)
+    : input.provider === "anthropic" ? "anthropic" : undefined;
+  if (instance && input.accountRef) {
+    const quota = getCachedProviderAccountQuota(instance, input.accountRef);
     if (quota) {
       const family = anthropicFamilyWindow(input.model, quota.customWindows ?? []);
       const percents = [quota.fiveHourPercent, quota.weeklyPercent, quota.monthlyPercent, family?.percent]

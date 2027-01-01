@@ -11,7 +11,7 @@
  * zero across the suite would need a finalizer that aggregates many short-lived
  * sharded processes, which does not exist. This file covers the route.
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { handleManagementAPI } from "../../src/server/management-api";
 import {
@@ -41,7 +41,6 @@ const url = "http://127.0.0.1:10100/api/system/windows-replace-retries";
 const get = (method = "GET") =>
   new Request(url, { method, headers: { Host: "127.0.0.1:10100" } });
 
-/** A rename that fails `failures` times with `code`, then succeeds. */
 function flakyIo(failures: number, code = "EBUSY", platform: NodeJS.Platform = "win32") {
   let seen = 0;
   return {
@@ -56,6 +55,11 @@ function flakyIo(failures: number, code = "EBUSY", platform: NodeJS.Platform = "
     sleep: () => {},
   };
 }
+
+// The counters are process-wide: start from zero so an earlier file's retries are not read here.
+beforeEach(() => {
+  resetWindowsReplaceRetryCountersForTests();
+});
 
 afterEach(() => {
   resetWindowsReplaceRetryCountersForTests();
@@ -90,7 +94,6 @@ describe("windows replace retry counters", () => {
 
   test("exhausting the envelope rethrows and is counted separately", () => {
     expect(() => renameAtomicFile("a", "b", flakyIo(99), "config-ownership")).toThrow();
-    // Two retries then the throw: the envelope is 2, not unbounded.
     expect(readWindowsReplaceRetryCounters()).toEqual({
       "config-ownership:EBUSY": { retried: 2, exhausted: 1 },
     });

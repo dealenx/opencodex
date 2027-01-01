@@ -7,10 +7,13 @@
  *
  * Design of record: devlog/_fin/260802_client_toggle_api/021 §5-6.
  */
-import { mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import type { ConfigFormat } from "../clients/config-export";
-import { MAX_JSON_NESTING } from "./serialize";
-import { atomicWriteFile } from "../config";
+import { lstatSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { readBoundedRegularFileSync } from "../lib/bounded-file-read";
+import { canonicalizeJsonc } from "../lib/jsonc";
+import { parseDotenv } from "./dotenv-source";
+import { decodeGeminiCliFiles } from "./gemini-cli-document";
+import { MAX_JSON_NESTING, type TargetFormat } from "./serialize";
+import { atomicWriteFileNoFollow, isMissingPathError, syncParentDirectory } from "../config/atomic-write";
 import type { JournalEntry } from "./journal";
 import type { OwnershipRecord } from "./ownership";
 import type { IntegrationClientId } from "./registry";
@@ -23,6 +26,10 @@ import type { IntegrationClientId } from "./registry";
  * then overwritten.
  */
 export const PARSE_FAILED = Symbol("parse-failed");
+export const MAX_INTEGRATION_CONFIG_FILE_BYTES = 4 * 1024 * 1024;
+
+/** Raised before any target mutation, including pending-marker creation. */
+export class IntegrationWriteSizeError extends Error {}
 
 /**
  * What `JSON.parse` has already discarded by the time we hold the parsed value,
@@ -132,7 +139,11 @@ function jsonTextSafeToRewrite(text: string): boolean {
 }
 
 /** Parse a client config, tolerating absence. PARSE_FAILED on garbage. */
-export function parseConfig(text: string | null, format: ConfigFormat): unknown | typeof PARSE_FAILED {
+export function parseConfig(
+  text: string | null,
+  format: TargetFormat,
+  options?: { jsonc?: boolean },
+): unknown | typeof PARSE_FAILED {
   if (text === null || text.trim().length === 0) return {};
   try {
     switch (format) {
@@ -143,9 +154,13 @@ export function parseConfig(text: string | null, format: ConfigFormat): unknown 
          * would otherwise cap the rewrite only after JSON.parse had already
          * built the 50k-deep object graph. The outcome is unchanged: invalid
          * JSON still returns PARSE_FAILED, from the catch below.
+         *
+         * Kilo's global file is JSONC. Comments and trailing commas are
+         * stripped first so the rewrite-safety scan sees JSON, not comment text.
          */
-        if (!jsonTextSafeToRewrite(text)) return PARSE_FAILED;
-        return JSON.parse(text);
+        const source = options?.jsonc ? canonicalizeJsonc(text) : text;
+        if (!jsonTextSafeToRewrite(source)) return PARSE_FAILED;
+        return JSON.parse(source);
       }
       case "json5": return Bun.JSON5.parse(text);
       case "yaml": return Bun.YAML.parse(text);
@@ -179,18 +194,46 @@ export function parseConfig(text: string | null, format: ConfigFormat): unknown 
         }
         return document;
       }
+      case "dotenv": return parseDotenv(text);
+      case "dotenv+json": {
+        // A file that does not exist is absent from the document, so that taking our values out removes it again.
+        const files = decodeGeminiCliFiles(text);
+        const settings = parseConfig(files.settings, "json", { jsonc: true });
+        if (settings === PARSE_FAILED) return PARSE_FAILED;
+        return {
+          ...(files.env === null ? {} : { env: parseDotenv(files.env) }),
+          ...(files.settings === null ? {} : { settings }),
+        };
+      }
     }
   } catch {
     return PARSE_FAILED;
   }
 }
 
+/** The code of a file that holds bytes no UTF-8 text has. */
+export const NOT_UTF8 = "NOT_UTF8";
+
 export type ReadResult =
   | { kind: "text"; text: string }
   | { kind: "missing" }
-  | { kind: "failed"; code?: string };
+  | { kind: "failed"; code?: string; path?: string };
 
 export type StatKind = "file" | "dir" | "other" | "missing" | "failed";
+
+function lstatKind(path: string): StatKind {
+  try {
+    const stats = lstatSync(path);
+    return stats.isFile() ? "file" : stats.isDirectory() ? "dir" : "other";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "failed";
+  }
+}
+
+export interface IntegrationWriteRefusal {
+  reason: "unsafe" | "copilot_linked_sessions" | "copilot_active_models" | "copilot_unsafe_settings";
+  message: string;
+}
 
 export interface IntegrationIO {
   /**
@@ -200,19 +243,64 @@ export interface IntegrationIO {
   readText: (path: string) => ReadResult;
   /** `failed` is distinct from `missing` for the same reason. */
   statKind: (path: string) => StatKind;
-  writeText: (path: string, text: string) => void;
-  removeFile: (path: string) => void;
+  /** Optional no-follow probe for paired-file clients. */
+  lstatKind?: (path: string) => StatKind;
+  /** Fails when the file no longer holds "expected", which is checked again right before it is replaced. */
+  writeText: (path: string, text: string, expected?: string | null) => void;
+  /** Logical targets can refuse mutations that cannot safely be journaled or applied. */
+  validateWrite?: (before: string | null, next: string | null) => IntegrationWriteRefusal | null;
+  /** Why nothing may be connected now, from files beside the target. Disconnect and undo never ask. */
+  validateApply?: (before: string | null) => IntegrationWriteRefusal | null;
+  /** The files behind a target that stands for more than one, and what each holds when the target holds "text". */
+  physicalFiles?: (text: string | null) => readonly { path: string; text: string | null }[];
+  /**
+   * Settle a change that died between two such files. Null when the ordinary rules of recovery decide. "recorded" says
+   * that the new ownership was written, so both files had been, and only putting them back can have been interrupted.
+   */
+  settlePartialWrite?: (
+    operation: Pick<IntegrationTransaction, "entry" | "before" | "nextText" | "record" | "priorRecord">,
+    recorded: boolean,
+  ) => SettledPartialWrite | null;
+  /** Read-only active-session model IDs observed during the latest readText. */
+  readActiveModels?: () => readonly string[];
+  /** Fails like "writeText" when the file no longer holds "expected". */
+  removeFile: (path: string, expected?: string | null) => void;
   mkdirp: (path: string) => void;
   now: () => number;
   /** Bookkeeping seams, bound to one store so a test can redirect them. */
   appendJournal: (entry: JournalEntry) => void;
   putRecord: (record: OwnershipRecord) => void;
   dropRecord: (clientId: IntegrationClientId) => void;
+  beginTransaction?: (transaction: IntegrationTransaction) => void;
+  finishTransaction?: () => void;
 }
 
-export type TargetState =
+export interface IntegrationTransaction {
+  entry: JournalEntry;
+  before: string | null;
+  nextText: string | null;
+  record: OwnershipRecord | null;
+  priorRecord: OwnershipRecord | null;
+}
+
+export interface SettledPartialWrite {
+  /** Whether the change counts as finished. Null when nothing tells, as in the table for a single file. */
+  landed: boolean | null;
+  /** Managed paths the record that is kept may not claim. */
+  released: readonly (readonly string[])[];
+  /** What the files hold, for the values of the record that is kept. A file that cannot be read is missing from it alone. */
+  document: unknown;
+}
+
+type TargetState =
   | { ok: true; before: string | null }
-  | { ok: false; why: "not-regular-file" | "read-failed" };
+  | { ok: false; why: "not-regular-file" | "read-failed"; notUtf8?: string };
+
+/** Why a target that could not be loaded is left alone, for the person who asked for the change. */
+export function targetFailureMessage(configPath: string, target: Extract<TargetState, { ok: false }>): string {
+  if (target.notUtf8) return `${target.notUtf8} is not UTF-8 text, and changing it would damage the characters in it; save it as UTF-8 first`;
+  return target.why === "read-failed" ? `${configPath} exists but could not be read` : `${configPath} is not a regular file`;
+}
 
 /**
  * Read the target and classify the three failure shapes correctly.
@@ -222,13 +310,25 @@ export type TargetState =
  * an unreadable config gets clobbered.
  */
 export function loadTarget(io: IntegrationIO, configPath: string): TargetState {
+  // Managed client paths are a lower-trust boundary. Never inspect through a
+  // final symlink that can be retargeted between this read and the eventual
+  // write: when a no-follow probe exists, the named directory entry itself must
+  // be a regular file or absent. `missing` stays legal so a virtual pair probe
+  // (such as Cline's pair-aware statKind) can still report one absent member.
+  const named = io.lstatKind?.(configPath);
+  // A failed probe is uncertainty, not evidence about the entry's shape: it
+  // keeps the read-failed classification the follow-probe would have produced.
+  if (named === "failed") return { ok: false, why: "read-failed" };
+  if (named !== undefined && named !== "file" && named !== "missing") {
+    return { ok: false, why: "not-regular-file" };
+  }
   const kind = io.statKind(configPath);
   if (kind === "missing") return { ok: true, before: null };
   if (kind === "failed") return { ok: false, why: "read-failed" };
   if (kind !== "file") return { ok: false, why: "not-regular-file" };
   const read = io.readText(configPath);
   if (read.kind === "text") return { ok: true, before: read.text };
-  if (read.kind === "failed") return { ok: false, why: "read-failed" };
+  if (read.kind === "failed") return { ok: false, why: "read-failed", ...(read.code === NOT_UTF8 ? { notUtf8: read.path ?? configPath } : {}) };
   // Raced deletion between the stat and the read.
   return { ok: true, before: null };
 }
@@ -239,15 +339,32 @@ export function loadTarget(io: IntegrationIO, configPath: string): TargetState {
  * decides WHERE bookkeeping goes.
  */
 export function fileIO(): Omit<IntegrationIO, "appendJournal" | "putRecord" | "dropRecord"> {
+  const readText = (path: string): ReadResult => {
+    try {
+      const bytes = readBoundedRegularFileSync(path, MAX_INTEGRATION_CONFIG_FILE_BYTES);
+      const text = bytes.toString("utf8");
+      // In another encoding, the characters we cannot decode would be lost from the parts of the file we leave alone.
+      if (!Buffer.from(text, "utf8").equals(bytes)) return { kind: "failed", code: NOT_UTF8, path };
+      return { kind: "text", text };
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      return code === "ENOENT" ? { kind: "missing" } : { kind: "failed", ...(code ? { code } : {}) };
+    }
+  };
+  /**
+   * The last look before a file is replaced or removed. Editors and the clients do not use our lock.
+   *
+   * No file system replaces or removes a file on the condition of its content. A save between this look and the system
+   * call that follows it is still lost, and nothing here can prevent or notice that.
+   */
+  const assertStillHolds = (path: string, expected: string | null | undefined): void => {
+    if (expected === undefined) return;
+    const read = readText(path);
+    if (read.kind === "failed" || (read.kind === "text" ? read.text : null) !== expected) throw new Error(`${path} changed meanwhile`);
+  };
   return {
-    readText: path => {
-      try {
-        return { kind: "text", text: readFileSync(path, "utf8") };
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        return code === "ENOENT" ? { kind: "missing" } : { kind: "failed", ...(code ? { code } : {}) };
-      }
-    },
+    lstatKind,
+    readText,
     statKind: path => {
       try {
         const stats = statSync(path);
@@ -256,8 +373,50 @@ export function fileIO(): Omit<IntegrationIO, "appendJournal" | "putRecord" | "d
         return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "failed";
       }
     },
-    writeText: (path, text) => atomicWriteFile(path, text),
-    removeFile: path => rmSync(path, { force: true }),
+    writeText: (path, text, expected) => {
+      /*
+       * One bound on both halves of the seam: a file past this size is one
+       * readText refuses, so writing it would strand the integration against
+       * its own configuration — or, for Cline's pending marker, leave a
+       * transaction recovery could never read back.
+       */
+      const bytes = Buffer.byteLength(text, "utf8");
+      if (bytes > MAX_INTEGRATION_CONFIG_FILE_BYTES) {
+        throw new IntegrationWriteSizeError(
+          `refusing oversized integration write to ${path}: `
+          + `${bytes} bytes is past the ${MAX_INTEGRATION_CONFIG_FILE_BYTES}-byte read bound`,
+        );
+      }
+      const kind = lstatKind(path);
+      if (kind !== "file" && kind !== "missing") {
+        throw new Error(`refusing unsafe integration write target: ${path}`);
+      }
+      assertIntegrationWriteOwnership(path);
+      atomicWriteFileNoFollow(path, text, undefined, {
+        // The ownership record written next must not reach the disk before the bytes it describes.
+        syncBeforeRename: true,
+        // The pre-check above rejects a symlink already in place; this one runs
+        // inside the atomic write immediately before the rename, so a link
+        // exchanged after validation is refused rather than followed. Even a
+        // swap past this point can only replace the named entry, never redirect
+        // the write through it.
+        validateBeforeRename: target => {
+          try {
+            if (lstatSync(target).isSymbolicLink()) {
+              throw new Error(`refusing to replace symbolic-link integration target: ${target}`);
+            }
+          } catch (error) {
+            if (!isMissingPathError(error)) throw error;
+          }
+          assertStillHolds(target, expected);
+        },
+      });
+    },
+    removeFile: (path, expected) => {
+      assertStillHolds(path, expected);
+      rmSync(path, { force: true });
+      syncParentDirectory(path);
+    },
     mkdirp: path => mkdirSync(path, { recursive: true, mode: 0o700 }),
     now: () => Date.now(),
   };
@@ -281,4 +440,53 @@ export function defaultIntegrationIO(store: {
     putRecord: record => store.putRecord(record),
     dropRecord: clientId => store.dropRecord(clientId),
   };
+}
+
+/**
+ * Refuse to replace an integration file this process does not own.
+ *
+ * `atomicWriteFile` writes a private temp file and renames it over the target. That is the right
+ * shape for a secret — the replacement is atomic and the result is owner-only `0600` — but it also
+ * means the surviving inode belongs to whoever runs opencodex. When the target is another product's
+ * configuration on a shared mount, the replace quietly takes the file away from its owner. #4197 is
+ * that case: opencodex at uid 1000 replaces a DSH `settings.yaml` owned by uid 987, and DSH dies with
+ * `EACCES` on its next read while the restore call reports success.
+ *
+ * Preserving the previous uid would need a `chown` capability we usually do not have, and relaxing
+ * `0600` would weaken every integration to fix one. So refuse before writing, and say what is wrong,
+ * rather than succeeding into a broken state.
+ *
+ * Windows has no uid model here; `hardenSecretPath` owns that platform, so the check is skipped when
+ * the runtime exposes no effective uid.
+ */
+export function assertIntegrationWriteOwnership(
+  path: string,
+  deps: {
+    effectiveUid?: () => number | undefined;
+    ownerUid?: (target: string) => number | undefined;
+  } = {},
+): void {
+  const effectiveUid = deps.effectiveUid ?? (() =>
+    typeof process.geteuid === "function" ? process.geteuid() : undefined);
+  const euid = effectiveUid();
+  if (euid === undefined) return;
+
+  const ownerUid = deps.ownerUid ?? ((target: string) => {
+    try {
+      return statSync(target).uid;
+    } catch {
+      // An absent or unreadable target has no owner to dispossess; the write itself will report
+      // any real failure.
+      return undefined;
+    }
+  });
+  const owner = ownerUid(path);
+  if (owner === undefined || owner === euid) return;
+
+  throw new Error(
+    `refusing to replace ${path}: it belongs to uid ${owner} while opencodex runs as uid ${euid}. `
+    + "An atomic replace would transfer ownership of that file and leave its owner unable to read "
+    + "its own configuration. Run both under the same user, or give each one its own copy instead "
+    + "of sharing the mount.",
+  );
 }

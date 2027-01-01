@@ -1,8 +1,10 @@
-import type { TFn, TKey } from "./i18n/shared";
+import type { TFn, TKey } from "./i18n/translation-context";
 
 const PROVIDER_ICON_ALIASES: Record<string, string> = {
   anthropic: "claude-color.svg",
+  anthropic2: "claude-green.svg",
   "anthropic-apikey": "claude-color.svg",
+  "claude-cli": "claude-color.svg",
   "azure-openai": "openai.svg",
   chatgpt: "openai.svg",
  "cloudflare-ai-gateway": "cloudflare-ai-gateway-color.svg",
@@ -12,19 +14,27 @@ const PROVIDER_ICON_ALIASES: Record<string, string> = {
   "command-code": "commandcode-color.svg",
   commandcode: "commandcode-color.svg",
   cursor: "cursor-color.svg",
+  "cursor-acp": "cursor-color.svg",
+  "mistral-vibe-acp": "mistral-color.svg",
   deepseek: "deepseek-color.svg",
+  "dsh-account": "deepseek-color.svg",
+  "workbuddy-ai": "workbuddy-color.svg",
+  devin: "devin.svg",
   firepass: "firepass-color.svg",
   fireworks: "fireworks-color.svg",
   github: "github-copilot-color.svg",
   "github-copilot": "copilot-color.svg",
+  "m365-copilot": "copilot-color.svg",
   "gitlab-duo": "gitlab-duo-color.svg",
   google: "gemini-color.svg",
   "google-antigravity": "antigravity-color.svg",
+  "antigravity-acp": "antigravity-color.svg",
   "google-vertex": "gemini-color.svg",
   groq: "groq-color.svg",
   huggingface: "huggingface-color.svg",
   kimi: "kimi-color.svg",
   "kimi-code": "kimi-color.svg",
+  "kimi-responses": "kimi-color.svg",
   kiro: "kiro-color.svg",
   "lm-studio": "lm-studio-color.svg",
   "meta-model": "meta.svg",
@@ -38,17 +48,14 @@ const PROVIDER_ICON_ALIASES: Record<string, string> = {
   "ollama-cloud": "ollama-color.svg",
   openai: "openai.svg",
   "openai-apikey": "openai.svg",
+  "codex-app-server": "openai.svg",
   "opencode-free": "opencode.svg",
   "opencode-go": "opencode.svg",
   "opencode-zen": "opencode.svg",
   openrouter: "openrouter-color.svg",
+  opengateway: "opengateway.svg",
+  opper: "opper.svg",
   qianfan: "qianfan-color.svg",
-  /*
-   * Qoder Global and Qoder CN are one brand on two operators (BRIGHT ZENITH
-   * PRIVATE LIMITED and 通义云启（杭州）信息技术有限公司), the meta-model/meta-muse
-   * shape. codebuddy / codebuddy-cn deliberately have no alias: see the
-   * provider-icons README for the terms clause that forbids the Tencent mark.
-   */
   qoder: "qoder.svg",
   "qoder-cn": "qoder.svg",
   alibaba: "alibaba-color.svg",
@@ -57,6 +64,7 @@ const PROVIDER_ICON_ALIASES: Record<string, string> = {
   baseten: "baseten.svg",
   bizrouter: "bizrouter.svg",
   cerebras: "cerebras.svg",
+  crusoe: "crusoe.svg",
   deepinfra: "deepinfra.svg",
   digitalocean: "digitalocean.svg",
   featherless: "featherless.svg",
@@ -70,9 +78,11 @@ const PROVIDER_ICON_ALIASES: Record<string, string> = {
   orcarouter: "orcarouter.svg",
   "orcarouter-oauth": "orcarouter.svg",
   packycode: "packycode.svg",
+  tokenlab: "tokenlab.svg",
   parallel: "parallel.svg",
   sambanova: "sambanova.svg",
   scaleway: "scaleway.svg",
+  stepfun: "stepfun-color.svg",
   siliconflow: "siliconflow.svg",
   synthetic: "synthetic.svg",
   together: "together.svg",
@@ -81,13 +91,6 @@ const PROVIDER_ICON_ALIASES: Record<string, string> = {
   vultr: "vultr.svg",
   litellm: "litellm.svg",
   zenmux: "zenmux.svg",
-  /*
-   * Z.AI and Zhipu's BigModel are the same company on two brands. `zai` is the
-   * international GLM Coding Plan and the mark comes from z.ai; the two
-   * `zhipu-bigmodel*` ids are the mainland console, which publishes only a
-   * horizontal wordmark, so they borrow it rather than render a lockup squeezed
-   * into a 19px box.
-   */
   zai: "zai.svg",
   "zhipu-bigmodel": "zai.svg",
   "zhipu-bigmodel-coding": "zai.svg",
@@ -95,16 +98,14 @@ const PROVIDER_ICON_ALIASES: Record<string, string> = {
   "vercel-ai-gateway": "vercel-ai-gateway-color.svg",
   vllm: "vllm-color.svg",
   xai: "grok.svg",
+  "grok-acp": "grok.svg",
+  "grok-legacy-oauth": "grok.svg",
   "mimo-free": "xiaomi-color.svg",
   mimo: "xiaomi-color.svg",
   xiaomi: "xiaomi-color.svg",
   "xiaomi-mimo": "xiaomi-color.svg",
 };
 
-/**
- * Canonical brand casing for known provider ids (config keys stay lowercase).
- * Current OpenAI ids follow the registry labels; legacy `chatgpt` keeps its historical label.
- */
 const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   anthropic: "Anthropic Claude",
   "anthropic-apikey": "Anthropic Claude",
@@ -112,6 +113,7 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   openai: "OpenAI (Codex login)",
   "openai-apikey": "OpenAI API",
   "azure-openai": "Azure OpenAI",
+  "antigravity-acp": "Antigravity CLI (ACP)",
  "cloudflare-ai-gateway": "Cloudflare AI Gateway",
   "cloudflare-workers-ai": "Cloudflare Workers AI",
   cline: "Cline",
@@ -123,17 +125,26 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   "mimo-free": "MiMo Free",
   xiaomi: "Xiaomi",
   cursor: "Cursor",
+  "cursor-acp": "Cursor CLI (ACP)",
+  "mistral-vibe-acp": "Mistral Vibe (ACP)",
   deepseek: "DeepSeek",
+  zed: "Zed",
+  "dsh-account": "DeepSeek Account (DSH)",
+  "workbuddy-ai": "WorkBuddy AI",
+  devin: "Devin",
   github: "GitHub",
   "github-copilot": "GitHub Copilot",
   "gitlab-duo": "GitLab Duo",
   openrouter: "OpenRouter",
+  opengateway: "OpenGateway",
+  opper: "Opper",
   "opencode-go": "OpenCode Go",
   "opencode-free": "OpenCode Free",
   "opencode-zen": "OpenCode Zen",
   orcarouter: "OrcaRouter - API",
   "orcarouter-oauth": "OrcaRouter - Auth",
   packycode: "PackyCode",
+  tokenlab: "TokenLab",
   mistral: "Mistral",
   groq: "Groq",
   "meta-model": "Meta Model API",
@@ -143,6 +154,7 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   "alibaba-token-plan-intl": "Alibaba Token Plan (Intl)",
   kimi: "Kimi",
   "kimi-code": "Kimi",
+  "kimi-responses": "Kimi",
   moonshot: "Moonshot",
   google: "Google",
   "google-vertex": "Google Vertex",
@@ -150,6 +162,7 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   huggingface: "Hugging Face",
   "qwen-cloud": "Qwen Cloud",
   siliconflow: "SiliconFlow",
+  stepfun: "StepFun",
   "tencent-coding-plan": "Tencent Cloud Coding Plan",
   codebuddy: "CodeBuddy",
   "codebuddy-cn": "CodeBuddy CN",
@@ -161,6 +174,7 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
 };
 
 const PROVIDER_DISPLAY_NAME_KEYS: Record<string, TKey> = {
+  anthropic2: "provider.name.anthropic2",
   "command-code": "provider.name.commandCodeAuth",
   commandcode: "provider.name.commandCodeApi",
   orcarouter: "provider.name.orcaRouterApi",
@@ -185,6 +199,12 @@ function providerIconAlias(provider: string): string | undefined {
   return Object.hasOwn(PROVIDER_ICON_ALIASES, key) ? PROVIDER_ICON_ALIASES[key] : undefined;
 }
 
+// The native menu bar panel embeds the same table in desktop/src-tauri/src/provider_icons.rs;
+// gui/tests/provider-icons-native.test.ts keeps the two identical.
+export function providerIconAliasEntries(): Array<[provider: string, file: string]> {
+  return Object.entries(PROVIDER_ICON_ALIASES);
+}
+
 /** Optional hints kept for call-site compatibility; resolution is name-based for now. */
 export function providerIconSrc(provider: string, _hints?: ProviderIconHints): string | undefined {
   void _hints;
@@ -192,22 +212,6 @@ export function providerIconSrc(provider: string, _hints?: ProviderIconHints): s
   return icon ? `/provider-icons/${icon}` : undefined;
 }
 
-/**
- * Marks whose artwork is one neutral ink, so the ink has to come from the theme.
- *
- * Keyed by asset path, deliberately, and for the same reason `MASKED_MARKS` is on
- * the client side: an asset reachable from two surfaces cannot be masked on one
- * and drawn plain on the other without looking like a bug.
- *
- * Membership is a measurement, not a guess. Each of these renders a single fill
- * that is either near-black or near-white, which means it disappears against one
- * of the two tile surfaces (`--raised` resolves to #f4f4f4 light, #303030 dark).
- * `zenmux` is #000, `synthetic` is #ffffff, `neuralwatt` is #081a17.
- *
- * A mark that carries real colour never belongs here. Masking discards every ink
- * in the file and repaints the silhouette, so applying it to a palette is
- * destructive in a way that still looks deliberate on screen.
- */
 const MASKED_PROVIDER_ICONS: ReadonlySet<string> = new Set([
   "cerebras.svg",
   "deepinfra.svg",
@@ -215,20 +219,13 @@ const MASKED_PROVIDER_ICONS: ReadonlySet<string> = new Set([
   "nous.svg",
   "novita.svg",
   "packycode.svg",
+  "tokenlab.svg",
+  "opper.svg",
+  "opengateway.svg",
   "siliconflow.svg",
   "synthetic.svg",
   "zenmux.svg",
 
-  /*
-   * Marks that predate this pass and were invisible on one tile the whole time.
-   *
-   * `opencode.svg` (#211e1e) and `kimi-color.svg` (#1a1a1a) are the same two files
-   * the client surface already masks -- the Integrations page fixed them and the
-   * provider rail kept drawing them plain, because the two surfaces had no shared
-   * decision. `grok.svg` is the same story one PR later. `ollama-color.svg`
-   * (#141414) and `vercel-ai-gateway-color.svg` (#000000) were never caught by
-   * either pass; the luminance guard found all five at once.
-   */
   "grok.svg",
   "kimi-color.svg",
   "ollama-color.svg",
@@ -236,23 +233,6 @@ const MASKED_PROVIDER_ICONS: ReadonlySet<string> = new Set([
   "vercel-ai-gateway-color.svg",
 ]);
 
-/**
- * Marks that carry colour but whose dominant ink is near-black.
- *
- * These cannot be masked -- that would flatten a real palette -- and they cannot
- * be left alone either: measured against the dark tile they land between 1.04:1
- * and 1.59:1, which is invisible. `zai` is 1.04, `bizrouter` 1.08, `baseten` 1.59.
- *
- * The fix belongs to the tile rather than the file. A vendor's artwork is drawn
- * unchanged on a constant light plate, which is what a favicon assumes anyway:
- * every one of these was designed to sit on a page, not on a #303030 chip.
- *
- * `digitalocean.svg` looks like it belongs here and must not: its file carries
- * its own `@media (prefers-color-scheme: dark)` rule that repaints the glyph
- * #F4F5F5. A constant plate defeats that -- the file goes light-on-light and
- * measures 1.01:1 -- so the one mark that solves this problem itself is left
- * alone to do it. Check for an embedded media query before plating anything.
- */
 const PLATED_PROVIDER_ICONS: ReadonlySet<string> = new Set([
   "baseten.svg",
   "kilo.svg",
@@ -261,19 +241,6 @@ const PLATED_PROVIDER_ICONS: ReadonlySet<string> = new Set([
   "zai.svg",
 ]);
 
-/**
- * The same problem pointing the other way: colour artwork whose dominant ink is
- * near-WHITE, drawn for a dark header and invisible on the light tile.
- *
- * Measured dominant luminance: `parallel` 1.00, `bizrouter` 0.98, `nebius` 0.87,
- * `featherless` 0.87, `umans` 0.84, `hyperbolic` 0.84 -- all of which land near
- * 1.0:1 against #f4f4f4. A light plate would make them worse, so they get a dark
- * one, which is the surface their own designers assumed.
- *
- * Two plates rather than one theme-following plate on purpose: a plate that
- * followed the theme would put light-ink art back on a light tile in light mode,
- * which is the exact failure being fixed.
- */
 const DARK_PLATED_PROVIDER_ICONS: ReadonlySet<string> = new Set([
   "bizrouter.svg",
   "featherless.svg",
@@ -284,7 +251,7 @@ const DARK_PLATED_PROVIDER_ICONS: ReadonlySet<string> = new Set([
 ]);
 
 /** How a provider mark must be painted so it survives both themes. */
-export type ProviderIconPaint = "mask" | "plate" | "dark-plate" | "image";
+type ProviderIconPaint = "mask" | "plate" | "dark-plate" | "image";
 
 export function providerIconPaint(src: string | undefined): ProviderIconPaint {
   if (!src) return "image";
@@ -328,15 +295,6 @@ export function providerDisplaySlug(provider: string): string {
   return provider;
 }
 
-/**
- * Rewrite a `provider/model` route to a clearly distinguishable slug. Command Code's two
- * config ids differ by a single dash (`command-code` vs `commandcode`), so relabel them to
- * `commandcode-auth/...` and `commandcode-api/...` — the same lowercase-dash style the
- * opencode presets use (`opencode-free/mimo-v2.5`, `opencode-go/hy3`). Also collapse a
- * redundant `<provider>-<model>` prefix when the model id itself repeats the family
- * (`command-code/deepseek-deepseek-v4-flash` -> `commandcode-auth/deepseek-v4-flash`).
- * Every other provider keeps the raw route exactly as before.
- */
 export function formatNamespacedModelId(namespaced: string, _t: TFn): string {
   const slash = namespaced.indexOf("/");
   if (slash <= 0) return namespaced;

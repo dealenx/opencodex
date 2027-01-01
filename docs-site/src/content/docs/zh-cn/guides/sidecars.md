@@ -21,7 +21,7 @@ OAuth 账户时使用 `anthropic`，否则使用 `openai`。显式选择 `anthro
 1. **移除**托管的 `web_search` 工具，改为向路由模型提供一个合成的
    `web_search(query)` function 工具。原托管工具的选项会保留并用于 sidecar 调用。
 2. 让路由模型在一个小型 **agentic 循环**中运行。模型调用 `web_search` 时，opencodex 使用所选
-   后端：OpenAI 默认以 `gpt-5.6-luna` 运行托管 `web_search`；Anthropic 默认以
+   后端：OpenAI 默认以 `gpt-6-luna` 运行托管 `web_search`；Anthropic 默认以
    `claude-sonnet-5` 运行 `web_search_20250305`。xAI 默认以 `grok-4.6` 运行托管 `web_search`，
    并在 `xSearch.enabled` 为 true 时把 `x_search` 加入同一请求。Streaming 答案及引用会解析为工具结果。
 3. **循环**直到模型回答，或真实查询总数达到 `maxSearchesPerTurn`（默认 3）。达到上限后会移除
@@ -32,7 +32,8 @@ OAuth 账户时使用 `anthropic`，否则使用 `openai`。显式选择 `anthro
 在内部完整缓冲所有语义 event。只有第一次迭代的最终 header/status 和 429 key rotation 会被提前
 取得。因此，合成搜索调用和中间输出不会作为模型输出暴露给客户端。
 
-注入结果会包裹在不可信数据边界中，限制长度，并按来源 URL 去重。在结构化输出 turn
+opencodex 将搜索结果标为不可信数据并限制其长度。批量处理多个查询时，同一 URL 可能出现在多个查询的结果中。
+为这批查询单独生成的引用列表中，每个 URL 只出现一次。在结构化输出 turn
 （`json_schema` / `json_object`）中，结果会以紧凑 JSON 而不是普通文本传入。若路由模型是纯文本
 模型，search 模型还会收到指令，用文字描述相关图像并附上来源 URL。
 
@@ -66,11 +67,13 @@ OAuth 账户时使用 `anthropic`，否则使用 `openai`。显式选择 `anthro
 
 当路由模型列在其 provider 的 `noVisionModels` 中，或该模型在 `modelInputModalities` 中被声明为仅文本，
 并且请求包含图像时，只要有可用的 vision sidecar plan，opencodex 就会在主调用**之前**描述每张图像并用文字替换图像。
-如果没有可用 plan，原始图像会被移除，而不会继续转发给纯文本后端。模型目录会为每个由 sidecar 覆盖的模型声明图像输入。
-只有当每个 combo 成员都能原生或通过 sidecar 接受图像、且 combo 的 `imageInput` 设置未禁用时，combo 才会声明图像输入；
+如果没有可用 plan，原始图像会被移除，而不会继续转发给纯文本后端。当 `visionSidecar.enabled: false` 时，
+模型目录不会为纯文本模型添加由 sidecar 提供的图像输入，包括自定义模型和 combo 成员。原生图像支持和显式配置的
+图像输入会保留。省略 `enabled` 时，默认仍会声明 sidecar 图像支持；目录中的声明不保证 sidecar 凭据或容量可用。
+只有当每个 combo 成员都能原生或通过已启用的 sidecar 接受图像、且 combo 的 `imageInput` 设置未禁用时，combo 才会声明图像输入；
 这样 Codex 应用等客户端会允许附件，而不会在 sidecar 运行前阻止它们。当 `visionSidecar.model` 缺失或为空时，OpenAI 执行路径、
-Dashboard 和管理 API 都使用 `gpt-5.4-mini` 作为回退。启动时仍会把明确保存的旧
-`gpt-5.4-mini` 值迁移到 `gpt-5.6-luna`；该迁移只作用于已保存值，不适用于缺失的 model 字段。
+Dashboard 和管理 API 都使用 `gpt-6-luna` 作为回退。启动时仍会把明确保存的旧
+`gpt-5.4-mini` 值迁移到 `gpt-6-luna`；该迁移只作用于已保存值，不适用于缺失的 model 字段。
 
 - 图像可以来自 user、developer 和 tool-result message，也包括 Codex 的 `view_image` 结果。
 - OpenAI 路径（ChatGPT 登录透传）会通过 Responses 端点把每张图像发送给配置的视觉模型，并携带所选
@@ -98,7 +101,7 @@ Dashboard 和管理 API 都使用 `gpt-5.4-mini` 作为回退。启动时仍会�
   "visionSidecar": {
     "enabled": true,
     "backend": "openai",
-    "model": "gpt-5.6-luna",
+    "model": "gpt-6-luna",
     "reasoning": "medium",
     "maxDescriptionsPerTurn": 8,
     "timeoutMs": 45000
@@ -113,7 +116,7 @@ Dashboard 和管理 API 都使用 `gpt-5.4-mini` 作为回退。启动时仍会�
   "providers": {
     "ollama-cloud": {
       "baseUrl": "https://ollama.com/v1",
-      "noVisionModels": ["glm-5.2", "gpt-oss", "qwen3-coder", "deepseek-v4-pro"]
+      "noVisionModels": ["glm-5.2", "gpt-oss", "qwen3-coder", "deepseek-v4-flash"]
     }
   }
 }
@@ -126,5 +129,17 @@ Dashboard 和管理 API 都使用 `gpt-5.4-mini` 作为回退。启动时仍会�
 
 `PUT /api/sidecar-settings` 接受相同字段。部分更新会保留未提交的键。`timeoutMs` 使用运行时整数边界（1–2147483647 毫秒）。
 
+Vision 的实际启用状态改变时，保存后也会刷新受管理的 Codex 目录和模型缓存。
+若刷新未完成，响应会返回 `catalogRefreshPending: true`，已保存的开关设置仍然保留。
+目录发布成功并不表示运行中的客户端已重新加载目录。
+
+Web 搜索 sidecar 卡片采用相同的控件形态：模型选择器的第一行是 **关闭 (Off)**。关闭会停止
+OpenCodex 对 `web_search` 的拦截，同时 Codex 集成会把 `web_search = "disabled"`
+写入 `~/.codex/config.toml`；因为 Codex 在自身模式如此声明前会一直声明其原生托管的
+`web_search` 工具，而当 MCP 搜索服务器需要成为唯一搜索路径时，这正是必需的。重新开启会
+移除该行，并恢复 Codex 日志中记录的、由操作者写入的根级 `web_search` 行。该写入需要受管理的
+`~/.codex/config.toml`（`ocx sync`）；若未执行，仪表盘卡片会给出警告，
+`ocx agent sidecar web --enabled off` 也会报告结果。
+
 如果更想直接改文件，仍可在 `config.json` 中把 `enabled` 设为 `false`。Anthropic OAuth 搜索和图像描述沿用现有 Claude Code OAuth fingerprint 先例，但仍应使用目标账户和实际负载充分 soak test。所有字段见
-[配置参考](/zh-cn/reference/configuration/#sidecars)。
+[配置参考](/zh-cn/reference/configuration/server/#侧车)。

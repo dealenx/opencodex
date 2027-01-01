@@ -1,10 +1,16 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { samePath } from "../helpers/same-path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { zstdCompressSync } from "node:zlib";
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { classifyRecoverableHistoryError, countPendingOpencodexHistory, historyBackupPathFor, isRecoverableHistoryError, migrateHistoryToOpenai, restoreLegacyOpenaiHistory, restoredUserEventFor, setAfterNoopPendingCountForTests, setAfterStrictHistoryRolloutAppendForTests, setBeforeHistoryApplyTransactionForTests, setBeforeHistoryBackupConsumeForTests, setBeforeStrictHistoryRolloutAppendForTests, setHistoryDbBusyTimeoutForTests, snapshotCodexHistoryNoop, syncCodexHistoryProvider, withHistoryRetry } from "../../src/codex/history-provider";
+import { afterEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
+import { classifyRecoverableHistoryError, countPendingOpencodexHistory, historyBackupPathFor, isRecoverableHistoryError, legacyHistoryBackupPathFor, migrateHistoryToOpenai, resolveExistingHistoryBackupPath, restoreLegacyOpenaiHistory, restoredUserEventFor, setAfterNoopPendingCountForTests, setAfterStrictHistoryRolloutAppendForTests, setBeforeHistoryApplyTransactionForTests, setBeforeHistoryBackupConsumeForTests, setBeforeStrictHistoryRolloutAppendForTests, setHistoryDbBusyTimeoutForTests, snapshotCodexHistoryNoop, syncCodexHistoryProvider, withHistoryRetry } from "../../src/codex/history-provider";
+import { codexHistoryBackupId, legacyCodexHistoryBackupId, sameCodexHistoryPath } from "../../src/codex/history-manifest";
 import { INVALID_HISTORY_BACKUP_FIXTURES, validHistoryBackupFixture } from "../helpers/codex-history-manifest-fixtures";
+import { preflightCodexHistoryInjection, setHistoryAppendHooksForTests } from "../../src/codex/history-provider";
+import { setStateDbPreflightOpenFailureForTests } from "../../src/codex/history-state-open";
 
 // Windows CI: a transient file lock can consume the full production 5s busy timeout, tripping
 // bun's 5s default per-test timeout by itself. Fail fast into withHistoryRetry instead.
@@ -15,6 +21,8 @@ setDefaultTimeout(30_000);
 
 const noopSnapshotArtifacts = new Set<string>();
 afterEach(() => {
+  setHistoryAppendHooksForTests(undefined);
+  setStateDbPreflightOpenFailureForTests(undefined);
   setBeforeHistoryBackupConsumeForTests(undefined);
   setBeforeStrictHistoryRolloutAppendForTests(undefined);
   setAfterStrictHistoryRolloutAppendForTests(undefined);
@@ -101,6 +109,326 @@ function makeFixture({ includeExec = false, includeLegacy = false } = {}) {
 }
 
 describe("Codex history provider sync", () => {
+  test("descriptor guard rejects adjacent NTFS-sized file identities", () => {
+    const fixture = makeFixture();
+    noopSnapshotArtifacts.add(join(fixture.dbPath, ".."));
+    const id = 9_007_199_254_740_992n;
+    const realLstat = fs.lstatSync, realFstat = fs.fstatSync, realOpen = fs.openSync, realClose = fs.closeSync;
+    let armed = false;
+    const rolloutFds = new Set<number>();
+    const open = spyOn(fs, "openSync").mockImplementation(((path, flags, mode) => {
+      const fd = realOpen(path, flags, mode);
+      if (samePath(path, fixture.rollout)) rolloutFds.add(fd);
+      return fd;
+    }) as typeof fs.openSync);
+    const close = spyOn(fs, "closeSync").mockImplementation((fd => { rolloutFds.delete(fd); realClose(fd); }) as typeof fs.closeSync);
+    const lstat = spyOn(fs, "lstatSync").mockImplementation(((path, options) => {
+      const stat = options?.bigint ? realLstat(path, { bigint: true }) : realLstat(path);
+      return samePath(path, fixture.rollout) && armed ? Object.assign(Object.create(Object.getPrototypeOf(stat)), stat,
+        { ino: options?.bigint ? id : Number(id) }) : stat;
+    }) as typeof fs.lstatSync);
+    const fstat = spyOn(fs, "fstatSync").mockImplementation(((fd, options) => {
+      const stat = options?.bigint ? realFstat(fd, { bigint: true }) : realFstat(fd);
+      return armed && rolloutFds.has(fd) ? Object.assign(Object.create(Object.getPrototypeOf(stat)), stat,
+        { ino: options?.bigint ? id + 1n : Number(id + 1n) }) : stat;
+    }) as typeof fs.fstatSync);
+    setHistoryAppendHooksForTests({ beforeWrite: () => { armed = true; } });
+    try {
+      expect(syncCodexHistoryProvider("opencodex", fixture.dbPath, fixture.backupPath))
+        .toMatchObject({ failed: true, integrityCode: "history_rollout_identity_changed" });
+    } finally { close.mockRestore(); open.mockRestore(); fstat.mockRestore(); lstat.mockRestore(); }
+  });
+  test.each(["{broken", "null", "[]", "42", '"text"'])("invalid first record %s is a structured integrity failure", (first) => {
+    const fixture = makeFixture();
+    noopSnapshotArtifacts.add(join(fixture.dbPath,".."));
+    writeFileSync(fixture.rollout, first + "\n");
+    expect(syncCodexHistoryProvider("opencodex",fixture.dbPath,fixture.backupPath)).toMatchObject({failed:true,rows:0,files:0,integrityCode:"history_rollout_record_invalid"});
+    const db = new Database(fixture.dbPath);
+    db.run("UPDATE threads SET model_provider='opencodex'");
+    db.close();
+    expect(restoreLegacyOpenaiHistory(fixture.dbPath)).toMatchObject({failed:true,rows:0,files:0,integrityCode:"history_rollout_record_invalid"});
+    expect(readFileSync(fixture.rollout,"utf8")).toBe(first+"\n");
+  });
+
+  test.each(["beforeWrite", "afterWrite"] as const)("descriptor-bound append refuses path replacement %s", (stage) => {
+    const fixture = makeFixture();
+    noopSnapshotArtifacts.add(join(fixture.dbPath,".."));
+    const replacement=JSON.stringify({ordinal:0,type:"session_meta",payload:{id:"thread-1",history_mode:"paginated",model_provider:"openai"}})+"\n";
+    setHistoryAppendHooksForTests({[stage]:(path:string)=>{
+      if(path!==fixture.rollout)return;
+      renameSync(path,path+".old");
+      writeFileSync(path,replacement);
+    }});
+    expect(syncCodexHistoryProvider("opencodex",fixture.dbPath,fixture.backupPath)).toMatchObject({failed:true,rows:0,integrityCode:"history_rollout_identity_changed"});
+    expect(readFileSync(fixture.rollout,"utf8")).toBe(replacement);
+    const db=new Database(fixture.dbPath,{readonly:true});
+    expect(db.query("SELECT model_provider FROM threads WHERE id='thread-1'").get()).toEqual({model_provider:"openai"});
+    db.close();
+  });
+
+  for (const stage of ["beforeFirstLineOpen", "beforeFirstLineWrite", "afterFirstLineWrite"] as const) {
+    test.each([false, true])(`first-line identity guard preserves replacement (${stage}, strict=%s)`, (strict) => {
+      const fixture = makeFixture();
+      noopSnapshotArtifacts.add(join(fixture.dbPath, ".."));
+      // Leave enough first-line padding for forward provider replacement in place.
+      const raw = readFileSync(fixture.rollout, "utf8");
+      writeFileSync(fixture.rollout, raw.replace('"model_provider":"openai"', '"model_provider":"openai"                '));
+      if (strict) expect(syncCodexHistoryProvider("opencodex", fixture.dbPath, fixture.backupPath).rows).toBe(1);
+      const provider = strict ? "opencodex" : "openai";
+      const replacement = JSON.stringify({ordinal:0,type:"session_meta",payload:{id:"thread-1",history_mode:"paginated",model_provider:provider}}) + "\n";
+      let fired = false;
+      setHistoryAppendHooksForTests({[stage]:(path:string)=>{
+        if(path!==fixture.rollout || fired)return;
+        fired=true;
+        renameSync(path,path+".old");
+        writeFileSync(path,replacement);
+      }});
+      const result=syncCodexHistoryProvider(strict?"openai":"opencodex",fixture.dbPath,fixture.backupPath);
+      expect(fired).toBe(true);
+      expect(result).toMatchObject({failed:true,rows:0,integrityCode:strict?"history_backup_partial_restore":"history_rollout_identity_changed"});
+      expect(readFileSync(fixture.rollout,"utf8")).toBe(replacement);
+      const db=new Database(fixture.dbPath,{readonly:true});
+      expect(db.query("SELECT model_provider FROM threads WHERE id='thread-1'").get()).toEqual({model_provider:provider});
+      db.close();
+      if(strict) expect(existsSync(fixture.backupPath)).toBe(true);
+    });
+  }
+
+  test("late paginated conversion rolls back routing instead of swallowing integrity failure",()=>{
+    const fixture=makeFixture();
+    noopSnapshotArtifacts.add(join(fixture.dbPath,".."));
+    const replacement=JSON.stringify({ordinal:0,type:"session_meta",payload:{id:"thread-1",history_mode:"paginated",model_provider:"openai"}})+"\n";
+    setBeforeHistoryApplyTransactionForTests(()=>writeFileSync(fixture.rollout,replacement));
+    expect(syncCodexHistoryProvider("opencodex",fixture.dbPath,fixture.backupPath)).toMatchObject({failed:true,rows:0,integrityCode:"history_paginated_requires_native_writer"});
+    expect(readFileSync(fixture.rollout,"utf8")).toBe(replacement);
+    const db=new Database(fixture.dbPath,{readonly:true});
+    expect(db.query("SELECT model_provider FROM threads WHERE id='thread-1'").get()).toEqual({model_provider:"openai"});
+    db.close();
+  });
+  test("refuses legacy rows in a migration-capable store before external writes", () => {
+    const fixture = makeFixture();
+    noopSnapshotArtifacts.add(join(fixture.dbPath, ".."));
+    const before = readFileSync(fixture.rollout, "utf8");
+    const db = new Database(fixture.dbPath);
+    db.run("ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'legacy'");
+    db.close();
+    expect(syncCodexHistoryProvider("opencodex", fixture.dbPath, fixture.backupPath)).toMatchObject({failed:true,rows:0,files:0,integrityCode:"history_paginated_requires_native_writer"});
+    expect(readFileSync(fixture.rollout,"utf8")).toBe(before);
+    expect(existsSync(fixture.backupPath)).toBe(false);
+  });
+  test("injection preflight reports the paginated refusal for every target set that reaches a paginated row", () => {
+    const fixture = makeFixture({ includeLegacy: true });
+    noopSnapshotArtifacts.add(join(fixture.dbPath, ".."));
+    const db = new Database(fixture.dbPath);
+    db.run("ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'legacy'");
+    db.run("UPDATE threads SET history_mode='paginated' WHERE id='thread-3'");
+    db.close();
+    expect(preflightCodexHistoryInjection(false, false, fixture.dbPath)).toBe("history_paginated_requires_native_writer");
+    expect(preflightCodexHistoryInjection(true, true, fixture.dbPath)).toBe("history_paginated_requires_native_writer");
+    expect(preflightCodexHistoryInjection(true, false, fixture.dbPath)).toBeNull();
+    expect(existsSync(fixture.backupPath)).toBe(false);
+  });
+  test("injection preflight refuses a paginated openai row that scans after a paginated opencodex row", () => {
+    const fixture = makeFixture({ includeLegacy: true });
+    noopSnapshotArtifacts.add(join(fixture.dbPath, ".."));
+    const db = new Database(fixture.dbPath);
+    db.run("ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'legacy'");
+    db.run("UPDATE threads SET model_provider='opencodex', history_mode='paginated' WHERE id='thread-1'");
+    db.run("UPDATE threads SET model_provider='openai', history_mode='paginated' WHERE id='thread-3'");
+    db.close();
+    expect(preflightCodexHistoryInjection(true, true, fixture.dbPath)).toBe("history_paginated_openai_requires_native_writer");
+    expect(existsSync(fixture.backupPath)).toBe(false);
+  });
+
+  test.each(["compressed sibling", "large ordinal", "large ordinal before legacy metadata", "beyond inspection cap", "blank tail window"])("preflight and apply preserve history with %s", kind => {
+    const fixture = makeFixture();
+    noopSnapshotArtifacts.add(join(fixture.dbPath, ".."));
+    const first = readFileSync(fixture.rollout, "utf8").split("\n")[0]!;
+    const compressed = kind === "compressed sibling";
+    const large = kind === "beyond inspection cap" ? (1 << 24) : (1 << 20);
+    const last = { ordinal: 1, type: "event_msg", payload: { message: "x".repeat(compressed ? 1 : large) } };
+    let trailer = "";
+    if (kind === "large ordinal before legacy metadata") trailer = first + "\n";
+    if (kind === "blank tail window") trailer = "\n".repeat(1 << 20);
+    const data = Buffer.from(first + "\n" + JSON.stringify(last) + "\n" + trailer);
+    const path = compressed ? fixture.rollout + ".zst" : fixture.rollout;
+    const original = compressed ? zstdCompressSync(data) : data;
+    if (compressed) rmSync(fixture.rollout);
+    writeFileSync(path, original);
+    const code = kind.startsWith("large ordinal") ? "history_paginated_requires_native_writer" : "history_rollout_uninspectable";
+    expect(preflightCodexHistoryInjection(true, true, fixture.dbPath)).toBe(code);
+    expect(syncCodexHistoryProvider("opencodex", fixture.dbPath, fixture.backupPath))
+      .toMatchObject({ rows: 0, files: 0, failed: true, integrityCode: code });
+    expect(readFileSync(path).equals(original)).toBe(true);
+    if (compressed) expect(existsSync(fixture.rollout)).toBe(false);
+    expect(existsSync(fixture.backupPath)).toBe(false);
+    const db = new Database(fixture.dbPath, { readonly: true });
+    try {
+      expect(db.query("SELECT model_provider FROM threads WHERE id='thread-1'").get()).toEqual({ model_provider: "openai" });
+    } finally { db.close(); }
+  });
+
+  test.each([true, false])("direct compressed path during explicit legacy recovery (exists=%s)", present => {
+    const fixture = makeFixture({ includeLegacy: true });
+    noopSnapshotArtifacts.add(join(fixture.dbPath, ".."));
+    const path = fixture.legacyRollout + ".zst";
+    const original = zstdCompressSync(readFileSync(fixture.legacyRollout));
+    if (present) writeFileSync(path, original);
+    rmSync(fixture.legacyRollout);
+    const db = new Database(fixture.dbPath);
+    try {
+      db.run("UPDATE threads SET rollout_path=? WHERE id='thread-3'", [path]);
+      const result = restoreLegacyOpenaiHistory(fixture.dbPath);
+      if (present) {
+        expect(result).toMatchObject({ rows: 0, files: 0, failed: true, integrityCode: "history_rollout_uninspectable" });
+        expect(readFileSync(path).equals(original)).toBe(true);
+      } else {
+        expect(result).toMatchObject({ rows: 1, files: 0 });
+        expect(existsSync(path)).toBe(false);
+      }
+      expect(db.query("SELECT model_provider FROM threads WHERE id='thread-3'").get())
+        .toEqual({ model_provider: present ? "opencodex" : "openai" });
+    } finally { db.close(); }
+  });
+
+  test("an unterminated legacy record cannot be joined to a metadata append", () => {
+    const fixture = makeFixture();
+    noopSnapshotArtifacts.add(join(fixture.dbPath, ".."));
+    const original = readFileSync(fixture.rollout, "utf8").trimEnd();
+    writeFileSync(fixture.rollout, original);
+    expect(syncCodexHistoryProvider("opencodex", fixture.dbPath, fixture.backupPath))
+      .toMatchObject({ rows: 0, files: 0, failed: true, integrityCode: "history_rollout_uninspectable" });
+    expect(readFileSync(fixture.rollout, "utf8")).toBe(original);
+    expect(existsSync(fixture.backupPath)).toBe(false);
+  });
+
+  test("compression between the file check and lstat rolls back the provider change", () => {
+    const fixture = makeFixture();
+    noopSnapshotArtifacts.add(join(fixture.dbPath, ".."));
+    const compressed = zstdCompressSync(readFileSync(fixture.rollout));
+    let armed = false;
+    let converted = false;
+    setBeforeHistoryApplyTransactionForTests(() => { armed = true; });
+    const originalLstat = fs.lstatSync;
+    const stat = spyOn(fs, "lstatSync").mockImplementation(((path, options) => {
+      if (armed && !converted && path === fixture.rollout) {
+        writeFileSync(fixture.rollout + ".zst", compressed);
+        rmSync(fixture.rollout);
+        converted = true;
+      }
+      return originalLstat(path, options);
+    }) as typeof fs.lstatSync);
+    try {
+      expect(syncCodexHistoryProvider("opencodex", fixture.dbPath, fixture.backupPath))
+        .toMatchObject({ failed: true, rows: 0, files: 0, integrityCode: "history_rollout_uninspectable" });
+    } finally { stat.mockRestore(); }
+    expect(converted).toBe(true);
+    expect(readFileSync(fixture.rollout + ".zst").equals(compressed)).toBe(true);
+    expect(JSON.parse(readFileSync(fixture.backupPath, "utf8")).entries["thread-1"].relabel).toBe("pending");
+    const db = new Database(fixture.dbPath, { readonly: true });
+    try {
+      expect(db.query("SELECT model_provider FROM threads WHERE id='thread-1'").get()).toEqual({ model_provider: "openai" });
+    } finally { db.close(); }
+  });
+
+  test.each(["metadata", "event"])("large unnumbered legacy %s remains routable", kind => {
+    const fixture = makeFixture();
+    noopSnapshotArtifacts.add(join(fixture.dbPath, ".."));
+    const meta = JSON.parse(readFileSync(fixture.rollout, "utf8").split("\n")[0]!);
+    const large = "한".repeat(360_000);
+    const records = [meta];
+    if (kind === "metadata") meta.payload.base_instructions = { text: large };
+    else records.push({ type: "event_msg", payload: { message: large } });
+    writeFileSync(fixture.rollout, records.map(record => JSON.stringify(record)).join("\r\n") + "\r\n");
+    expect(syncCodexHistoryProvider("opencodex", fixture.dbPath, fixture.backupPath)).toMatchObject({ rows: 1, files: 1 });
+    expect(latestSessionMetaPayload(fixture.rollout).model_provider).toBe("opencodex");
+  });
+
+  for (const marker of ["ordinal", "history_mode"] as const) {
+    test(`refuses paginated ${marker} before routing any row or writing a manifest`, () => {
+      const fixture = makeFixture();
+      noopSnapshotArtifacts.add(join(fixture.dbPath, ".."));
+      const records = readFileSync(fixture.rollout, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      if (marker === "ordinal") records.forEach((record, ordinal) => { record.ordinal = ordinal; });
+      else records[0].payload.history_mode = "paginated";
+      const before = records.map(record => JSON.stringify(record)).join("\n") + "\n";
+      writeFileSync(fixture.rollout, before);
+      const result = syncCodexHistoryProvider("opencodex", fixture.dbPath, fixture.backupPath);
+      expect(result).toMatchObject({ rows: 0, files: 0, failed: true, integrityCode: "history_paginated_requires_native_writer" });
+      expect(readFileSync(fixture.rollout, "utf8")).toBe(before);
+      expect(existsSync(fixture.backupPath)).toBe(false);
+      const db = new Database(fixture.dbPath, { readonly: true });
+      expect(db.query("SELECT model_provider FROM threads WHERE id = 'thread-1'").get()).toEqual({ model_provider: "openai" });
+      db.close();
+    });
+  }
+
+  for (const marker of ["ordinal", "history_mode"] as const) {
+    test(`refuses a later paginated ${marker} when the first line is still legacy`, () => {
+      const fixture = makeFixture();
+      noopSnapshotArtifacts.add(join(fixture.dbPath, ".."));
+      const records = readFileSync(fixture.rollout, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      const first = records[0];
+      // Keep line 1 legacy. A later native migration writes the paginated marker
+      // onto a new session_meta (and, for ordinals, the following event) so the
+      // first-line-only guard would miss it and clone ordinal 0 (#4311).
+      const laterMeta = marker === "ordinal"
+        ? { ordinal: 0, type: "session_meta", payload: { ...first.payload } }
+        : { type: "session_meta", payload: { ...first.payload, history_mode: "paginated" } };
+      const laterEvent = marker === "ordinal"
+        ? { ordinal: 1, type: "event_msg", timestamp: "2026-01-01T00:00:00.000Z", payload: { message: "x" } }
+        : { type: "event_msg", timestamp: "2026-01-01T00:00:00.000Z", payload: { message: "x" } };
+      const before = [first, laterMeta, laterEvent].map(record => JSON.stringify(record)).join("\n") + "\n";
+      writeFileSync(fixture.rollout, before);
+      const result = syncCodexHistoryProvider("opencodex", fixture.dbPath, fixture.backupPath);
+      expect(result).toMatchObject({ rows: 0, files: 0, failed: true, integrityCode: "history_paginated_requires_native_writer" });
+      expect(readFileSync(fixture.rollout, "utf8")).toBe(before);
+      expect(existsSync(fixture.backupPath)).toBe(false);
+      const db = new Database(fixture.dbPath, { readonly: true });
+      expect(db.query("SELECT model_provider FROM threads WHERE id = 'thread-1'").get()).toEqual({ model_provider: "openai" });
+      db.close();
+    });
+  }
+
+  test("preserves a routed paginated rollout and its restore manifest", () => {
+    const fixture = makeFixture();
+    noopSnapshotArtifacts.add(join(fixture.dbPath, ".."));
+    expect(syncCodexHistoryProvider("opencodex", fixture.dbPath, fixture.backupPath).failed).toBeUndefined();
+    const records = readFileSync(fixture.rollout, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    records.forEach((record, ordinal) => { record.ordinal = ordinal; });
+    const before = records.map(record => JSON.stringify(record)).join("\n") + "\n";
+    writeFileSync(fixture.rollout, before);
+    const manifest = readFileSync(fixture.backupPath, "utf8");
+    for (const result of [syncCodexHistoryProvider("openai", fixture.dbPath, fixture.backupPath), restoreLegacyOpenaiHistory(fixture.dbPath)]) {
+      expect(result).toMatchObject({ rows: 0, files: 0, failed: true, integrityCode: "history_paginated_requires_native_writer" });
+    }
+    expect(readFileSync(fixture.rollout, "utf8")).toBe(before);
+    expect(readFileSync(fixture.backupPath, "utf8")).toBe(manifest);
+    const db = new Database(fixture.dbPath, { readonly: true });
+    expect(db.query("SELECT model_provider FROM threads WHERE id = 'thread-1'").get()).toEqual({ model_provider: "opencodex" });
+    db.close();
+  });
+
+  test("preserves a routed rollout that later becomes paginated past line 1", () => {
+    const fixture = makeFixture();
+    noopSnapshotArtifacts.add(join(fixture.dbPath, ".."));
+    expect(syncCodexHistoryProvider("opencodex", fixture.dbPath, fixture.backupPath).failed).toBeUndefined();
+    const records = readFileSync(fixture.rollout, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    records.push({ ordinal: 0, type: "session_meta", payload: { id: "thread-1", model_provider: "opencodex", history_mode: "paginated" } });
+    records.push({ ordinal: 1, type: "event_msg", timestamp: "2026-01-01T00:00:01.000Z", payload: { message: "x" } });
+    const before = records.map(record => JSON.stringify(record)).join("\n") + "\n";
+    writeFileSync(fixture.rollout, before);
+    const manifest = readFileSync(fixture.backupPath, "utf8");
+    for (const result of [syncCodexHistoryProvider("openai", fixture.dbPath, fixture.backupPath), restoreLegacyOpenaiHistory(fixture.dbPath)]) {
+      expect(result).toMatchObject({ rows: 0, files: 0, failed: true, integrityCode: "history_paginated_requires_native_writer" });
+    }
+    expect(readFileSync(fixture.rollout, "utf8")).toBe(before);
+    expect(readFileSync(fixture.backupPath, "utf8")).toBe(manifest);
+    const db = new Database(fixture.dbPath, { readonly: true });
+    expect(db.query("SELECT model_provider FROM threads WHERE id = 'thread-1'").get()).toEqual({ model_provider: "opencodex" });
+    db.close();
+  });
+
   test("maps resumable Codex threads to opencodex via the latest session_meta", () => {
     const { dbPath, backupPath, rollout } = makeFixture();
 
@@ -137,11 +465,6 @@ describe("Codex history provider sync", () => {
   });
 
   test("a surviving manifest is re-snapshotted by the next routing attempt (#3026)", () => {
-    // A manifest that outlives its restore is the real hazard: its recorded snapshot
-    // describes the PREVIOUS attempt. Carrying it into a new route makes the new routed row
-    // match the expected post-image, and restore then erases activity that arrived in
-    // between. Forcing the consume to fail is what actually reaches that path - an ordinary
-    // restore deletes the manifest and the reopen code never runs.
     const fixture = makeFixture();
     const db = new Database(fixture.dbPath);
     db.run("UPDATE threads SET first_user_message = NULL, has_user_event = 0 WHERE id = 'thread-1'");
@@ -154,7 +477,6 @@ describe("Codex history provider sync", () => {
       throw new Error("manifest consume interrupted");
     });
     try {
-      // Reported rather than thrown: the restore itself succeeded, only the consume failed.
       expect(syncCodexHistoryProvider("openai", fixture.dbPath, fixture.backupPath))
         .toMatchObject({ failed: true });
     } finally {
@@ -235,18 +557,8 @@ describe("Codex history provider sync", () => {
   });
 
   test("restores an event OpenCodex authored even after legacy recovery returns the tuple", () => {
-    // The history the audit rounds kept circling: route writes opencodex/vscode/1, legacy
-    // recovery pulls it back to openai/vscode/1, and the row now wears its ORIGINAL tuple
-    // carrying an event OpenCodex wrote. The classifier has to read the committed marker
-    // plus the route's expected event rather than the tuple, or restore keeps a 1 the user
-    // never generated. A pure classifier input cannot express this - it needs the real
-    // route and the real recovery.
     const fixture = makeFixture({ includeLegacy: true });
 
-    // The fixture's rollout omits `source`, which makes restore refuse during rollout
-    // preflight before the classifier is ever consulted - a test that passes on that
-    // refusal would stay green with a broken classifier. Write the matching source so the
-    // real path runs.
     appendFileSync(fixture.rollout, JSON.stringify({
       type: "session_meta",
       payload: { id: "thread-1", model_provider: "openai", source: "vscode" },
@@ -299,13 +611,11 @@ describe("Codex history provider sync", () => {
     });
 
     const cases: Array<[string, ReturnType<typeof row>, ReturnType<typeof entry>, 0 | 1 | null]> = [
-      // A - exactly the recorded original.
       ["A: untouched original restores its own value", row("openai", "vscode", 0), entry(), 0],
       // B - the expected post-image; OpenCodex wrote it, so the manifest is authoritative.
       ["B: routed post-image restores the recorded 0", row("opencodex", "vscode", 1), entry({ hadFirstUserMessage: true }), 0],
       ["B: routed post-image of a null-message row", row("opencodex", "vscode", 0, null), entry({ hadFirstUserMessage: false }), 0],
       ["B: exec legacy bridge is still recognized", row("openai", "cli", 1), entry({ modelProvider: "opencodex", source: "exec", hasUserEvent: 1 }), 1],
-      // C - original tuple with 0 to 1 drift, decided by provenance.
       ["C: relabel none is user activity", row("openai", "vscode", 1), entry({ relabel: "none", hadFirstUserMessage: false }), 1],
       ["C: committed whose route expected 1 is OpenCodex's own", row("openai", "vscode", 1), entry({ relabel: "committed", hadFirstUserMessage: true }), 0],
       ["C: committed whose route expected 0 cannot be OpenCodex's", row("openai", "vscode", 1), entry({ relabel: "committed", hadFirstUserMessage: false }), 1],
@@ -335,9 +645,6 @@ describe("Codex history provider sync", () => {
   });
 
   test("preserves a first user message that arrived after routing (#3026)", () => {
-    // Routing derives the post-image has_user_event from the message AT SNAPSHOT TIME. A
-    // restore that recomputes it from the message as it is NOW reads the user's first
-    // message as OpenCodex's own write and erases the activity.
     const fixture = makeFixture();
     const db = new Database(fixture.dbPath);
     db.run("UPDATE threads SET first_user_message = NULL, has_user_event = 0 WHERE id = 'thread-1'");
@@ -354,8 +661,6 @@ describe("Codex history provider sync", () => {
     expect(syncCodexHistoryProvider("openai", fixture.dbPath, fixture.backupPath))
       .toEqual({ rows: 1, files: 1 });
     const restored = new Database(fixture.dbPath, { readonly: true });
-    // Provenance restored, activity kept: OpenCodex owns provider and source, the user owns
-    // this flag, and the routing write for this entry produced a 0.
     expect(restored.query("SELECT model_provider, source, has_user_event FROM threads WHERE id = 'thread-1'").get())
       .toEqual({ model_provider: "openai", source: "vscode", has_user_event: 1 });
     restored.close();
@@ -363,9 +668,6 @@ describe("Codex history provider sync", () => {
   });
 
   test("restores a legacy manifest that predates the snapshot fields", () => {
-    // Every manifest already on disk lacks hadFirstUserMessage and relabel. Refusing them
-    // would brick exactly the population this fix exists to repair, so an entry without the
-    // fields must restore on the pre-existing behaviour.
     const fixture = makeFixture();
     expect(syncCodexHistoryProvider("opencodex", fixture.dbPath, fixture.backupPath))
       .toEqual({ rows: 1, files: 1 });
@@ -440,7 +742,6 @@ describe("Codex history provider sync", () => {
     // Exactly one new session_meta line was appended, and it carries the new provider.
     expect(after.split("\n").filter(Boolean).length).toBe(beforeLineCount + 1);
     expect(latestSessionMetaPayload(rollout).model_provider).toBe("opencodex");
-    // The original first line is untouched.
     expect(JSON.parse(before.split("\n")[0])).toEqual(JSON.parse(after.split("\n")[0]));
   });
 
@@ -472,7 +773,6 @@ describe("Codex history provider sync", () => {
 
   test("rewrites line 1 in place (length-preserving) when reverting an opencodex-origin rollout, so a later first-line clone cannot resurrect opencodex", () => {
     const { dbPath, legacyRollout } = makeFixture({ includeLegacy: true });
-    // Only the explicit legacy recovery command may force a bare routed row to OpenAI.
     const firstLineBefore = readFileSync(legacyRollout, "utf8").split("\n")[0];
     const inodeBefore = statSync(legacyRollout).ino;
 
@@ -486,7 +786,6 @@ describe("Codex history provider sync", () => {
     expect(Buffer.byteLength(firstLineAfter)).toBe(Buffer.byteLength(firstLineBefore));
     expect(statSync(legacyRollout).ino).toBe(inodeBefore);
 
-    // Simulate the Codex app cloning line 1 and re-appending it (git/memory-mode update path).
     const cloned = JSON.parse(firstLineAfter);
     cloned.timestamp = "2026-02-01T00:00:00.000Z";
     cloned.payload.git = { branch: "main" };
@@ -518,6 +817,48 @@ describe("Codex history provider sync", () => {
     expect(Buffer.byteLength(firstLineAfter)).toBe(Buffer.byteLength(firstLineBefore));
     expect(readFileSync(rollout, "utf8").includes("live turn keep me")).toBe(true);
   });
+
+  test("a multibyte character split across the 64KiB first-line read survives the patch", () => {
+    const dir = join(tmpdir(), "ocx-splithead-" + process.pid + "-" + Date.now() + "-" + Math.random().toString(16).slice(2));
+    mkdirSync(dir, { recursive: true });
+    const rollout = join(dir, "rollout.jsonl");
+    const marker = "测";
+    const key = '"base_instructions":"';
+    const skeleton = JSON.stringify({
+      type: "session_meta",
+      payload: { id: "split-1", model_provider: "opencodex", source: "cli", cwd: dir, base_instructions: "" },
+    });
+    const insertAt = skeleton.indexOf(key) + key.length;
+    const boundary = 1 << 16;
+    const line = JSON.stringify({
+      type: "session_meta",
+      payload: {
+        id: "split-1",
+        model_provider: "opencodex",
+        source: "cli",
+        cwd: dir,
+        base_instructions: "x".repeat(boundary - insertAt) + marker,
+      },
+    });
+    const encoded = Buffer.from(line);
+    expect(encoded.subarray(boundary, boundary + Buffer.byteLength(marker)).toString()).toBe(marker);
+    writeFileSync(rollout, line + "\n" + JSON.stringify({
+      type: "event_msg", timestamp: "2026-01-01T00:00:00.000Z", payload: { message: "after the split" },
+    }) + "\n");
+    const dbPath = join(dir, "state_5.sqlite");
+    const db = new Database(dbPath);
+    db.run("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, model_provider TEXT NOT NULL, source TEXT NOT NULL, first_user_message TEXT NOT NULL, has_user_event INTEGER NOT NULL DEFAULT 0)");
+    db.run("INSERT INTO threads VALUES ('split-1', ?, 'opencodex', 'cli', 'hi', 1)", rollout);
+    db.close();
+    restoreLegacyOpenaiHistory(dbPath);
+    const restored = readFileSync(rollout, "utf8");
+    const firstLine = restored.split("\n")[0];
+    expect(firstLine.includes(marker)).toBe(true);
+    expect(JSON.parse(firstLine).payload.model_provider).toBe("openai");
+    expect(Buffer.byteLength(firstLine)).toBe(Buffer.byteLength(line));
+    expect(restored.includes("after the split")).toBe(true);
+  });
+
 
   test("maps resumable Codex threads back to openai", () => {
     const { dbPath, backupPath, rollout } = makeFixture();
@@ -1090,6 +1431,24 @@ describe("history lock retry", () => {
 });
 
 describe("Design B migration helpers", () => {
+  test("no-op snapshot rejects adjacent NTFS-sized database identities", () => {
+    const fixture = makeFixture();
+    const backup = historyBackupPathFor(fixture.dbPath);
+    noopSnapshotArtifacts.add(join(fixture.dbPath, ".."));
+    noopSnapshotArtifacts.add(backup);
+    const id = 9_007_199_254_740_992n;
+    const real = fs.statSync;
+    let replaced = false;
+    const stat = spyOn(fs, "statSync").mockImplementation(((path, options) => {
+      const result = options?.bigint ? real(path, { bigint: true }) : real(path);
+      const ino = id + (replaced ? 1n : 0n);
+      return samePath(path, fixture.dbPath) ? Object.assign(Object.create(Object.getPrototypeOf(result)), result,
+        { ino: options?.bigint ? ino : Number(ino) }) : result;
+    }) as typeof fs.statSync);
+    setAfterNoopPendingCountForTests(() => { replaced = true; });
+    try { expect(snapshotCodexHistoryNoop(fixture.dbPath, backup)).toMatchObject({ kind: "unknown", reason: "snapshot-race" }); }
+    finally { setAfterNoopPendingCountForTests(undefined); stat.mockRestore(); }
+  });
   test("strict no-op snapshots distinguish absence from manifest uncertainty", () => {
     const dir = join(tmpdir(), `ocx-history-noop-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
     mkdirSync(dir, { recursive: true });
@@ -1307,8 +1666,6 @@ describe("Design B migration helpers", () => {
     expect(result).toEqual({ pendingRows: 0, backupEntries: 0 });
   });
 
-  // Byte-identity covers the rollout and the main DB file; the no-write guarantee itself
-  // lives in the code path (the gate returns before withHistoryRetry ever opens a writer).
   test("migrateHistoryToOpenai steady state leaves rollouts and the main DB file byte-identical", () => {
     const { dbPath, backupPath, rollout } = makeFixture(); // only an openai-tagged row, no backup
     const rolloutBefore = readFileSync(rollout, "utf8");
@@ -1381,5 +1738,166 @@ describe("Design B migration helpers", () => {
     const db = new Database(pending.dbPath, { readonly: true });
     expect(db.query("SELECT model_provider FROM threads WHERE id = 'thread-1'").get()).toEqual({ model_provider: "openai" });
     db.close();
+  });
+});
+
+/**
+ * #4442: Codex records some rollout paths with the Win32 extended-length prefix
+ * (`\\?\C:\...`) and others without. Both spellings name the same file, but the
+ * integrity check compared them literally and failed intact sessions. The identity
+ * leaf strips the prefix before resolving, and the manifest filename keeps a
+ * legacy-name fallback so a backup written under the pre-fix identity is still
+ * discovered. These tests fake win32 to pin the path shapes directly; the real
+ * platform is restored after each one.
+ */
+describe("Windows history path identity (#4442)", () => {
+  const originalPlatform = process.platform;
+  afterEach(() => {
+    Object.defineProperty(process, "platform", { configurable: true, value: originalPlatform });
+  });
+  const fakeWin32 = () => {
+    Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+  };
+
+  test("treats extended-length-prefixed spellings as the same file", () => {
+    fakeWin32();
+    expect(sameCodexHistoryPath(
+      "\\\\?\\C:\\Users\\a\\.codex\\sessions\\r.jsonl",
+      "C:\\Users\\a\\.codex\\sessions\\r.jsonl",
+    )).toBe(true);
+    // The case-insensitive contract still holds across the prefix boundary.
+    expect(sameCodexHistoryPath(
+      "c:\\users\\a\\r.jsonl",
+      "\\\\?\\C:\\Users\\A\\r.jsonl",
+    )).toBe(true);
+    expect(sameCodexHistoryPath(
+      "\\\\?\\UNC\\server\\share\\r.jsonl",
+      "\\\\server\\share\\r.jsonl",
+    )).toBe(true);
+    expect(sameCodexHistoryPath(
+      "\\\\?\\C:\\Users\\a\\r.jsonl",
+      "C:\\Users\\a\\other.jsonl",
+    )).toBe(false);
+    expect(sameCodexHistoryPath(
+      "\\\\?\\C:\\Users\\a\\.codex\\archived_sessions\\r.jsonl",
+      "C:\\Users\\a\\.codex\\sessions\\r.jsonl",
+    )).toBe(false);
+  });
+
+  test("hashes both spellings to one backup id while keeping the pre-fix id reachable", () => {
+    fakeWin32();
+    const plain = "C:\\Users\\a\\.codex\\state_5.sqlite";
+    const prefixed = "\\\\?\\C:\\Users\\a\\.codex\\state_5.sqlite";
+    expect(codexHistoryBackupId(prefixed)).toBe(codexHistoryBackupId(plain));
+    expect(legacyCodexHistoryBackupId(prefixed)).not.toBe(codexHistoryBackupId(prefixed));
+    expect(legacyCodexHistoryBackupId(plain)).toBe(codexHistoryBackupId(plain));
+  });
+
+  test("discovers a manifest named under the pre-#4442 identity and never replaces it silently", () => {
+    fakeWin32();
+    const stateDb = "\\\\?\\C:\\Users\\a\\.codex\\state_5.sqlite";
+    const canonical = historyBackupPathFor(stateDb);
+    const legacy = legacyHistoryBackupPathFor(stateDb);
+    expect(legacy).not.toBe(canonical);
+
+    const present = new Set<string>([legacy]);
+    const exists = (path: string) => present.has(path);
+    // Only the legacy name exists: it still shadows the database, so restore and
+    // no-op probes keep finding its provenance instead of reading it as absent.
+    expect(resolveExistingHistoryBackupPath(stateDb, exists)).toBe(legacy);
+    present.add(canonical);
+    expect(resolveExistingHistoryBackupPath(stateDb, exists)).toBe(canonical);
+    expect(present.has(legacy)).toBe(true);
+    // Neither exists: a new manifest is written under the canonical name.
+    present.clear();
+    expect(resolveExistingHistoryBackupPath(stateDb, exists)).toBe(canonical);
+  });
+});
+
+describe("Codex history injection preflight on a WAL store with no live writer", () => {
+  /**
+   * The store the issue describes: `journal_mode=wal` recorded in the database header, and
+   * no `-wal`/`-shm` on disk because the last writer closed cleanly.
+   *
+   * The sidecars are removed explicitly rather than left to close semantics. Whether a clean
+   * close unlinks them or truncates them to zero bytes varies by platform, and this fixture
+   * has to mean "no sidecar is present" on every runner for the assertions below to be about
+   * the preflight rather than about the host.
+   */
+  function checkpointedWalFixture(options?: { includeLegacy?: boolean }) {
+    const fixture = makeFixture(options);
+    noopSnapshotArtifacts.add(join(fixture.dbPath, ".."));
+    const db = new Database(fixture.dbPath);
+    db.exec("PRAGMA journal_mode = wal");
+    db.close();
+    rmSync(`${fixture.dbPath}-wal`, { force: true });
+    rmSync(`${fixture.dbPath}-shm`, { force: true });
+    return fixture;
+  }
+
+  /** What SQLite answers when it needs the `-shm` and may not create one. */
+  const missingSharedMemory = () => Object.assign(new Error("unable to open database file"), { code: "SQLITE_CANTOPEN" });
+
+  test("reaches a verdict on a cleanly-closed WAL store rather than the catch-all refusal", () => {
+    const fixture = checkpointedWalFixture();
+    // No forced failure here: whichever way this runner's SQLite build answers a bare
+    // read-only open of a checkpointed WAL store, the operator must get a real answer.
+    expect(preflightCodexHistoryInjection(true, false, fixture.dbPath)).toBeNull();
+  });
+
+  test("admits the immutable read when no sidecar is on disk", () => {
+    const fixture = checkpointedWalFixture();
+    setStateDbPreflightOpenFailureForTests(missingSharedMemory);
+    expect(preflightCodexHistoryInjection(true, false, fixture.dbPath)).toBeNull();
+  });
+
+  test("the fallback still produces the paginated refusal it exists to produce", () => {
+    const fixture = checkpointedWalFixture({ includeLegacy: true });
+    const db = new Database(fixture.dbPath);
+    db.run("ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'legacy'");
+    db.run("UPDATE threads SET history_mode='paginated' WHERE id='thread-3'");
+    db.close();
+    rmSync(`${fixture.dbPath}-wal`, { force: true });
+    rmSync(`${fixture.dbPath}-shm`, { force: true });
+    setStateDbPreflightOpenFailureForTests(missingSharedMemory);
+    expect(preflightCodexHistoryInjection(false, false, fixture.dbPath)).toBe("history_paginated_requires_native_writer");
+  });
+
+  test.each(["-wal", "-shm"])("STILL refuses when a %s sidecar is present", (suffix) => {
+    const fixture = checkpointedWalFixture();
+    // A `-wal` holds committed content an immutable connection would not read, and a `-shm`
+    // means a writer is attached. Either one makes the snapshot potentially stale, so the
+    // refusal has to stand even though the open failure looks identical.
+    writeFileSync(`${fixture.dbPath}${suffix}`, "");
+    setStateDbPreflightOpenFailureForTests(missingSharedMemory);
+    expect(preflightCodexHistoryInjection(true, false, fixture.dbPath)).toBe("history_injection_preflight_unavailable");
+  });
+
+  test("STILL refuses when the open failed for some other reason", () => {
+    const fixture = checkpointedWalFixture();
+    // Absent sidecars do not make every open failure recoverable. A permission error is not
+    // the missing-shared-memory condition, and reading around it with an immutable snapshot
+    // would be guessing at a store this process cannot open.
+    setStateDbPreflightOpenFailureForTests(() => Object.assign(new Error("access to the database file is denied"), { code: "SQLITE_PERM" }));
+    expect(preflightCodexHistoryInjection(true, false, fixture.dbPath)).toBe("history_injection_preflight_unavailable");
+  });
+
+  test("covers the first read, which is where macOS raises the missing shared memory", () => {
+    // `sqlite3_open_v2` never reads page 1, so a WAL header is not inspected until the first
+    // prepare. On macOS that is where the absent `-shm` is discovered; the guarded attempt
+    // had already returned, the failure landed in the caller, and a healthy store got the
+    // catch-all refusal #4943 was supposed to remove. Linux cannot show this: its SQLite
+    // materializes both sidecars on that same read and never fails.
+    const fixture = checkpointedWalFixture();
+    const phases: string[] = [];
+    setStateDbPreflightOpenFailureForTests((_path, phase) => {
+      phases.push(String(phase));
+      return phase === "first-read" ? missingSharedMemory() : undefined;
+    });
+    // A failure raised at the first read has to reach the same verdict as one raised at open,
+    expect(preflightCodexHistoryInjection(true, false, fixture.dbPath)).toBeNull();
+    // and the attempt has to actually offer that phase: before this fix only "open" existed,
+    // which is exactly why the platform that fails later was not covered.
+    expect(phases).toEqual(["open", "first-read"]);
   });
 });

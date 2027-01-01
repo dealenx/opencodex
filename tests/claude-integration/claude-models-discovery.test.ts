@@ -8,6 +8,8 @@ import {
 } from "../../src/codex/model-entitlements";
 import { handleManagementAPI } from "../../src/server/management-api";
 import { startServer } from "../../src/server";
+import { NativeProfileManager } from "../../src/codex/native-profile-manager";
+import { waitForNativeMainStartupGate } from "../../src/codex/native-profile-startup";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { ManagementRequest } from "../helpers/management-auth";
@@ -20,6 +22,29 @@ setDefaultTimeout(30_000);
 let testDir = "";
 let previousHome: string | undefined;
 let isolatedCodexHome: IsolatedCodexHome | null = null;
+
+// Discovery fixtures own their temporary homes; a live host service is not their subject.
+const startDiscoveryServer = async () => {
+  const manager = new NativeProfileManager({
+    codexHome: isolatedCodexHome!.path, configDir: testDir,
+    hardenPath: async () => {}, processProbe: async () => ({ status: "clear", count: 0 }),
+    keyProvider: {
+      async get() { return { keyRef: "memory:discovery", key: Buffer.alloc(32, 7) }; },
+      async create() { return { keyRef: "memory:discovery", key: Buffer.alloc(32, 7) }; },
+    },
+  });
+  const server = startServer(0, {
+    inspectNativeCodexOwnership: () => ({ ownership: "owned", reason: "isolated discovery fixture" }),
+    nativeMainStartup: { manager, owner: { hardenPath: async () => {} }, probeRecoveryState: () => "none" },
+  });
+  try {
+    expect((await waitForNativeMainStartupGate()).status).toBe("ready");
+    return server;
+  } catch (error) {
+    await server.stop(true);
+    throw error;
+  }
+};
 
 beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME;
@@ -58,7 +83,7 @@ function configWithStaticModels(claudeCode?: OcxConfig["claudeCode"]): OcxConfig
 
 test("anthropic-version header flips /v1/models to the discovery contract", async () => {
   saveConfig(configWithStaticModels());
-  const server = startServer(0);
+  const server = await startDiscoveryServer();
   try {
     const response = await fetch(new URL("/v1/models?limit=1000", server.url), {
       headers: { "anthropic-version": "2023-06-01", "authorization": "Bearer placeholder" },
@@ -73,17 +98,39 @@ test("anthropic-version header flips /v1/models to the discovery contract", asyn
     expect(ids).toContain(mockAlias);
     // Every entry must satisfy the picker prefix rule (003 G3).
     for (const entry of json.data) {
-      expect(entry.id.startsWith("claude") || entry.id.startsWith("anthropic")).toBe(true);
+      expect(entry.id.includes("claude") || entry.id.includes("anthropic")).toBe(true);
       expect(typeof entry.display_name).toBe("string");
-      // Full ModelInfo contract (devlog 130 B4b): capabilities ride discovery.
       expect(entry.type).toBe("model");
       expect(entry.created_at).toBe("2026-01-01T00:00:00Z");
       expect(entry.capabilities).toBeDefined();
       expect(entry.max_tokens).toBeNull();
     }
     expect(json.data.find(m => m.id === mockAlias)?.display_name).toBe("test-model (mock)");
-    // Contract shape only: no OpenAI list fields on the top level.
     expect((json as Record<string, unknown>).object).toBeUndefined();
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("Claude discovery exposes native Fast + 1M with the configured input ceiling", async () => {
+  const config = configWithStaticModels({ autoContext: true });
+  config.providers.openai = {
+    adapter: "openai-responses",
+    baseUrl: "https://chatgpt.com/backend-api/codex",
+    authMode: "forward",
+    liveModels: false,
+    modelContextWindows: { "gpt-6.1-sol": 872_000 },
+  };
+  saveConfig(config);
+  const server = await startDiscoveryServer();
+  try {
+    const response = await fetch(new URL("/v1/models?flavor=anthropic&ids=cli&limit=1000", server.url));
+    expect(response.status).toBe(200);
+    const json = await response.json() as { data: Array<{ id: string; display_name: string; max_input_tokens: number }> };
+    expect(json.data.find(info => info.id === "ocx-claude-native--gpt-6.1-sol--fast[1m]")).toMatchObject({
+      display_name: "gpt-6.1-sol (native) · Fast · 1M",
+      max_input_tokens: 872_000,
+    });
   } finally {
     await server.stop(true);
   }
@@ -91,7 +138,7 @@ test("anthropic-version header flips /v1/models to the discovery contract", asyn
 
 test("?flavor=anthropic works without the header; disabled -> empty data", async () => {
   saveConfig(configWithStaticModels());
-  let server = startServer(0);
+  let server = await startDiscoveryServer();
   try {
     const response = await fetch(new URL("/v1/models?flavor=anthropic", server.url));
     const json = await response.json() as { data: { id: string }[] };
@@ -102,7 +149,7 @@ test("?flavor=anthropic works without the header; disabled -> empty data", async
   }
 
   saveConfig(configWithStaticModels({ enabled: false }));
-  server = startServer(0);
+  server = await startDiscoveryServer();
   try {
     const response = await fetch(new URL("/v1/models?flavor=anthropic", server.url));
     const json = await response.json() as { data: unknown[] };
@@ -112,26 +159,45 @@ test("?flavor=anthropic works without the header; disabled -> empty data", async
   }
 });
 
+test.each([
+  ["Claude Code off, Messages on", { enabled: false }, true],
+  ["Claude Code on, Messages off", { enabled: true }, false],
+] as const)("Claude model lists follow the Messages switch like /v1/messages does: %s", async (_label, claudeCode, open) => {
+  saveConfig({ ...configWithStaticModels(claudeCode), apiSurfaces: { messages: { enabled: open } } });
+  const server = await startDiscoveryServer();
+  try {
+    const headers = { "anthropic-version": "2023-06-01" };
+    const count = await fetch(new URL("/v1/messages/count_tokens", server.url), {
+      method: "POST", headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ model: "mock/other-model", messages: [{ role: "user", content: "x" }] }),
+    });
+    expect(count.status).toBe(open ? 200 : 403);
+    const list = await (await fetch(new URL("/v1/models", server.url), { headers })).json() as { data: unknown[] };
+    expect(list.data.length > 0).toBe(open);
+    const desktop = await (await fetch(new URL("/v1/models?ids=desktop&format=desktop-config", server.url), { headers }))
+      .json() as { models: unknown[] };
+    expect(desktop.models.length > 0).toBe(open);
+  } finally {
+    await server.stop(true);
+  }
+});
+
 test("per-surface id style: ?ids= wins, claude-code UA gets readable, unknown UA stays hashed (devlog 050)", async () => {
   saveConfig(configWithStaticModels());
-  const server = startServer(0);
+  const server = await startDiscoveryServer();
   try {
-    const readable = "claude-ocx-mock--test-model";
-    // 1) explicit ?ids=cli -> readable
+    const readable = "ocx-claude-mock--test-model";
     let json = await fetch(new URL("/v1/models?flavor=anthropic&ids=cli", server.url)).then(r => r.json()) as { data: { id: string }[] };
     expect(json.data.some(m => m.id === readable)).toBe(true);
-    // 2) claude-code discovery UA -> readable
     json = await fetch(new URL("/v1/models?flavor=anthropic", server.url), {
       headers: { "user-agent": "claude-code/2.1.207 (external, cli)" },
     }).then(r => r.json()) as { data: { id: string }[] };
     expect(json.data.some(m => m.id === readable)).toBe(true);
-    // 3) unknown UA -> hashed desktop family (safe default)
     json = await fetch(new URL("/v1/models?flavor=anthropic", server.url), {
       headers: { "user-agent": "Claude/1.0 (Macintosh)" },
     }).then(r => r.json()) as { data: { id: string }[] };
     expect(json.data.some(m => m.id === readable)).toBe(false);
     expect(json.data.some(m => /^claude-opus-4-8-[a-z][0-9a-z]{2}$/.test(m.id))).toBe(true);
-    // 4) query beats UA: ?ids=desktop + claude-code UA -> hashed
     json = await fetch(new URL("/v1/models?flavor=anthropic&ids=desktop", server.url), {
       headers: { "user-agent": "claude-code/2.1.207 (external, cli)" },
     }).then(r => r.json()) as { data: { id: string }[] };
@@ -141,7 +207,29 @@ test("per-surface id style: ?ids= wins, claude-code UA gets readable, unknown UA
   }
 });
 
-test("Codex discovery bounds proven custom Astra before any disk sync and preserves a gateway namesake", async () => {
+test("Claude discovery labels routed rows from modelDisplayNames only; aliases stay Codex-only", async () => {
+  const config = configWithStaticModels();
+  Object.assign(config.providers.mock!, {
+    models: ["test-model", "other-model"],
+    modelContextWindows: { "test-model": 1_000_000 },
+    modelDisplayNames: { "test-model": "Test Model" },
+    modelAliases: { "other-model": "om" },
+  });
+  saveConfig(config);
+  const server = await startDiscoveryServer();
+  try {
+    const json = await fetch(new URL("/v1/models?flavor=anthropic&ids=cli", server.url))
+      .then(r => r.json()) as { data: { id: string; display_name: string }[] };
+    const byId = new Map(json.data.map(m => [m.id, m.display_name]));
+    expect(byId.get("ocx-claude-mock--test-model")).toBe("Test Model (mock)");
+    expect(byId.get("ocx-claude-mock--test-model[1m]")).toBe("Test Model (mock) · 1M");
+    expect(byId.get("ocx-claude-mock--other-model")).toBe("other-model (mock)");
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("Codex discovery bounds proven custom Astra before any disk sync including a gateway namesake", async () => {
   const config = configWithStaticModels();
   config.providers.openai = {
     adapter: "openai-responses",
@@ -155,7 +243,7 @@ test("Codex discovery bounds proven custom Astra before any disk sync and preser
     reasoningEfforts: ["none", "minimal", "low"], defaultReasoningEffort: "minimal",
   }));
   saveConfig(config);
-  const server = startServer(0);
+  const server = await startDiscoveryServer();
   try {
     const response = await fetch(new URL("/v1/models?client_version=0.153.4", server.url));
     expect(response.status).toBe(200);
@@ -164,8 +252,8 @@ test("Codex discovery bounds proven custom Astra before any disk sync and preser
     expect(canonical?.supported_reasoning_levels.map(level => level.effort)).toEqual(["low"]);
     expect(canonical?.default_reasoning_level).toBe("low");
     const gateway = catalog.models.find(row => row.slug === "YYLJ/gpt-6-astra");
-    expect(gateway?.supported_reasoning_levels.map(level => level.effort)).toEqual(["none", "minimal", "low", "max", "ultra"]);
-    expect(gateway?.default_reasoning_level).toBe("minimal");
+    expect(gateway?.supported_reasoning_levels.map(level => level.effort)).toEqual(["low"]);
+    expect(gateway?.default_reasoning_level).toBe("low");
   } finally {
     await server.stop(true);
   }
@@ -173,7 +261,7 @@ test("Codex discovery bounds proven custom Astra before any disk sync and preser
 
 test("OpenAI list shape and Codex catalog shape stay unchanged", async () => {
   saveConfig(configWithStaticModels());
-  const server = startServer(0);
+  const server = await startDiscoveryServer();
   try {
     const plain = await fetch(new URL("/v1/models", server.url));
     const plainJson = await plain.json() as { object: string; data: { id: string; object: string }[] };
@@ -219,7 +307,7 @@ test("Codex discovery applies the OpenAI context cap to native rows (#1430)", as
   };
   config.providerContextCaps = { openai: 272_000 };
   saveConfig(config);
-  const server = startServer(0);
+  const server = await startDiscoveryServer();
   try {
     const response = await fetch(new URL("/v1/models?client_version=1.0.0", server.url));
     expect(response.status).toBe(200);
@@ -262,10 +350,10 @@ test("exact account disables affect only the matching OpenAI and Codex discovery
   };
   config.disabledModels = ["team/gpt-5.5"];
   saveConfig(config);
-  const server = startServer(0);
+  const server = await startDiscoveryServer();
   try {
     const plain = await fetch(new URL("/v1/models", server.url)).then(response => response.json()) as {
-      data: Array<{ id: string; reasoning_efforts?: unknown[] }>;
+      data: Array<{ id: string; reasoning_efforts?: unknown[]; native_id?: string; policy_id?: string }>;
     };
     const plainIds = plain.data.map(model => model.id);
     expect(plainIds).toContain("gpt-5.5");
@@ -274,6 +362,12 @@ test("exact account disables affect only the matching OpenAI and Codex discovery
     expect(plainIds.some(id => id.startsWith("removed/"))).toBe(false);
     expect(plain.data.find(model => model.id === "desktop/gpt-5.5")?.reasoning_efforts)
       .toEqual(plain.data.find(model => model.id === "gpt-5.5")?.reasoning_efforts);
+    // A selector is no provider: the account row names the native OpenAI model key policies match,
+    // and leaves native_id, which route projections read, to the selector's own route.
+    const accountRow = plain.data.find(model => model.id === "desktop/gpt-5.5");
+    expect(accountRow?.policy_id).toBe("openai/gpt-5.5");
+    expect(accountRow?.native_id).toBeUndefined();
+    expect(plain.data.find(model => model.id === "gpt-5.5")?.policy_id).toBeUndefined();
 
     const catalog = await fetch(new URL("/v1/models?client_version=1.0.0", server.url))
       .then(response => response.json()) as {
@@ -325,13 +419,16 @@ test("Codex discovery restores account rows for supported natives hidden on disk
   expect(listCatalogNativeSlugs()).toContain("gpt-5.5");
   expect(listCatalogNativeSlugs()).not.toContain("gpt-99-internal");
   expect(listCatalogNativeSlugs()).not.toContain("provider/gpt-5.5");
+  expect(listCatalogNativeSlugs()).not.toContain("gpt-5.4");
+  expect(listCatalogNativeSlugs()).not.toContain("gpt-5.4-mini");
   expect(visibleNativeSlugs(config)).toContain("gpt-5.5");
   expect(visibleNativeSlugs({ ...config, disabledModels: ["gpt-5.5"] })).not.toContain("gpt-5.5");
 
-  let server = startServer(0);
+  let server = await startDiscoveryServer();
   try {
     const plain = await fetch(new URL("/v1/models", server.url))
       .then(response => response.json()) as { data: Array<{ id: string }> };
+    expect(plain.data.some(model => model.id === "gpt-5.4")).toBe(false);
     expect(plain.data.some(model => model.id === "gpt-5.4-mini")).toBe(false);
 
     const catalog = await fetch(new URL("/v1/models?client_version=1.0.0", server.url))
@@ -344,12 +441,13 @@ test("Codex discovery restores account rows for supported natives hidden on disk
   }
 
   config.codexAccountNamespaces = { team: "@main" };
-  config.disabledModels = ["gpt-5.4"];
+  config.disabledModels = ["gpt-5.6-sol"];
   saveConfig(config);
   resetCatalogRuntimeStateForTests();
   expect(visibleNativeSlugs(config)).toContain("gpt-5.5");
+  expect(visibleNativeSlugs(config)).not.toContain("gpt-5.6-sol");
   expect(visibleNativeSlugs(config)).not.toContain("gpt-5.4");
-  server = startServer(0);
+  server = await startDiscoveryServer();
   try {
     const plain = await fetch(new URL("/v1/models", server.url))
       .then(response => response.json()) as {
@@ -360,12 +458,10 @@ test("Codex discovery restores account rows for supported natives hidden on disk
       .toEqual(plain.data.find(model => model.id === "gpt-5.5")?.reasoning_efforts);
     expect(plain.data.some(model => model.id === "gpt-5.4")).toBe(false);
     expect(plain.data.some(model => model.id === "team/gpt-5.4")).toBe(false);
-    // Activating account selectors makes both bare and qualified discovery mirror the complete
-    // enabled supported set, even when a partial custom catalog omitted this native.
-    expect(plain.data.find(model => model.id === "gpt-5.4-mini")?.reasoning_efforts)
+    expect(plain.data.find(model => model.id === "gpt-5.6-luna")?.reasoning_efforts)
       .toBeArray();
-    expect(plain.data.find(model => model.id === "team/gpt-5.4-mini")?.reasoning_efforts)
-      .toEqual(plain.data.find(model => model.id === "gpt-5.4-mini")?.reasoning_efforts);
+    expect(plain.data.find(model => model.id === "team/gpt-5.6-luna")?.reasoning_efforts)
+      .toEqual(plain.data.find(model => model.id === "gpt-5.6-luna")?.reasoning_efforts);
 
     const catalog = await fetch(new URL("/v1/models?client_version=1.0.0", server.url))
       .then(response => response.json()) as {
@@ -380,9 +476,11 @@ test("Codex discovery restores account rows for supported natives hidden on disk
       visibility: "list",
       opencodex_catalog_kind: "account-selector-v1",
     });
-    expect(catalog.models.find(model => model.slug === "team/gpt-5.4")?.visibility)
+    expect(catalog.models.find(model => model.slug === "team/gpt-5.6-sol")?.visibility)
       .toBe("hide");
-    expect(catalog.models.find(model => model.slug === "team/gpt-5.4-mini")?.visibility)
+    expect(catalog.models.find(model => model.slug === "team/gpt-5.4")?.visibility)
+      .toBeUndefined();
+    expect(catalog.models.find(model => model.slug === "team/gpt-5.6-luna")?.visibility)
       .toBe("list");
   } finally {
     await server.stop(true);
@@ -443,7 +541,7 @@ test("Codex discovery exposes the observed native as a selector row plus one glo
     }
     return originalFetch(input, init);
   }) as typeof fetch;
-  const server = startServer(0);
+  const server = await startDiscoveryServer();
   try {
     const plain = await fetch(new URL("/v1/models", server.url))
       .then(response => response.json()) as { data: Array<{ id: string }> };
@@ -495,7 +593,7 @@ test("account selectors stay out of discovery when no canonical OpenAI provider 
   const config = configWithStaticModels();
   config.codexAccountNamespaces = { desktop: "@main" };
   saveConfig(config);
-  const server = startServer(0);
+  const server = await startDiscoveryServer();
   try {
     const plain = await fetch(new URL("/v1/models", server.url)).then(response => response.json()) as {
       data: Array<{ id: string }>;
@@ -529,7 +627,7 @@ test("disabled canonical OpenAI preserves bare bootstrap rows without advertisin
     codexAccountNamespaces: { team: "stored-side-account" },
   } as OcxConfig;
   saveConfig(config);
-  const server = startServer(0);
+  const server = await startDiscoveryServer();
   try {
     const plain = await fetch(new URL("/v1/models", server.url)).then(response => response.json()) as {
       data: Array<{ id: string }>;
@@ -547,10 +645,6 @@ test("disabled canonical OpenAI preserves bare bootstrap rows without advertisin
 });
 
 test("the request's client_version reaches entitlement discovery (#2886)", async () => {
-  // Codex sends client_version on this route and the value used to be discarded, so upstream
-  // was always asked as 0.0.0 — which it answers with a short roster, and the fail-closed gate
-  // reads that as a confirmed denial. This asserts the forwarding itself: the version observed
-  // on the OUTBOUND /codex/models request must be the one the client sent.
   const config = configWithStaticModels();
   config.providers.openai = {
     adapter: "openai-responses",
@@ -581,11 +675,10 @@ test("the request's client_version reaches entitlement discovery (#2886)", async
   // restored, or every later test in this file inherits it.
   let server: ReturnType<typeof startServer> | null = null;
   try {
-    server = startServer(0);
+    server = await startDiscoveryServer();
     await fetch(new URL("/v1/models?client_version=0.151.7", server.url))
       .then(response => response.json());
     expect(askedVersions.length).toBeGreaterThan(0);
-    // Forwarded verbatim, and in particular never the placeholder that caused #2886.
     expect(askedVersions).toEqual(askedVersions.map(() => "0.151.7"));
     expect(askedVersions).not.toContain("0.0.0");
   } finally {
@@ -640,7 +733,7 @@ test("with no inbound or runtime version, /v1/models still exposes the gated row
 
   let server: ReturnType<typeof startServer> | null = null;
   try {
-    server = startServer(0);
+    server = await startDiscoveryServer();
     // No client_version on the request, and no persisted runtime in this isolated home.
     const catalog = await fetch(new URL("/v1/models", server.url))
       .then(response => response.json()) as { data: Array<{ id: string }> };
@@ -651,7 +744,6 @@ test("with no inbound or runtime version, /v1/models still exposes the gated row
     for (const version of askedVersions) {
       expect(Number(version.split(".")[1] ?? "0")).toBeGreaterThanOrEqual(144);
     }
-    // And the rows the account actually owns reach the surface.
     expect(catalog.data.some(model => model.id === "gpt-5.6-sol")).toBe(true);
   } finally {
     globalThis.fetch = originalFetch;

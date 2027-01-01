@@ -1,5 +1,8 @@
 import { parseRetryAfterMs } from "../combos";
 import { classifyError, parseRetryAfterFromMessage } from "./errors";
+import { formatClientRetryAfter } from "./client-retry-after";
+
+export { formatClientRetryAfter } from "./client-retry-after";
 
 /** Small default when a retryable 429 has no upstream Retry-After (#507). */
 export const DEFAULT_RETRYABLE_429_RETRY_AFTER_SEC = "2";
@@ -20,16 +23,8 @@ export function validateClientRetryAfterHeader(
   return parseRetryAfterMs(trimmed, now) !== undefined ? trimmed : undefined;
 }
 
-/**
- * Pick a Retry-After value that clients (especially Codex) can back off on.
- *
- * Order: validated upstream header → delay embedded in the error message →
- * small default for retryable rate-limit 429s. Quota-exhausted 429s get no
- * default — hammering a spent quota is not a backoff problem.
- *
- * Pass `includeDefault: false` when the value feeds cooldown/failover metadata:
- * the synthetic client fallback must not shorten combo cooldowns from 60s to 2s.
- */
+// Order: validated upstream header → delay embedded in the error message → small default for
+// retryable rate-limit 429s.
 export function resolveClientRetryAfter(opts: {
   status: number;
   message?: string;

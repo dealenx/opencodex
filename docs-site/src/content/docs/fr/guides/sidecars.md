@@ -22,7 +22,7 @@ Lorsque Codex demande un hébergement `web_search` pour un modèle routé sans p
 1. **Supprime** l'outil hébergé `web_search` et expose à sa place un outil de fonction synthétique `web_search(query)`
    au modèle routé. Les options de l'outil hébergé d'origine sont conservées pour l'appel du service auxiliaire.
 2. Exécute le modèle routé dans une petite **boucle d'agent**. Lorsqu'il appelle `web_search`, opencodex utilise le
-   moteur du service auxiliaire sélectionné : OpenAI exécute l'outil hébergé `web_search` avec `gpt-5.6-luna` par défaut ;
+   moteur du service auxiliaire sélectionné : OpenAI exécute l'outil hébergé `web_search` avec `gpt-6-luna` par défaut ;
    Anthropic exécute `web_search_20250305` avec `claude-sonnet-5` par défaut. La réponse en streaming et
    les citations deviennent le résultat d’un outil. xAI exécute `web_search` avec `grok-4.6` par défaut et ajoute
    `x_search` à la même requête lorsque `xSearch.enabled` vaut true.
@@ -49,9 +49,10 @@ avant l'événement terminal. Ce traitement reste inchangé avec ou sans `stream
 à la décision de recherche — les appels d'outils et tout ce qui suit la limite du premier appel — restent dans le tampon afin que la
 décision concernant `web_search` demeure atomique.
 
-Le résultat injecté est enveloppé dans une limite de données non fiables, limité en longueur et dédupliqué par
-URL source. Dans les tours à sortie structurée (`json_schema` / `json_object`), il est fourni sous une forme compacte
-plutôt qu'en prose. Pour les modèles routés limités au texte, le modèle de recherche doit également décrire
+opencodex traite les résultats comme des données non fiables et limite leur longueur. Une même URL peut
+figurer dans les résultats de plusieurs requêtes d’un lot. La liste des citations du lot est établie séparément
+et ne contient chaque URL qu’une seule fois. Pour les tours à sortie structurée (`json_schema` / `json_object`),
+les résultats sont transmis en JSON compact. Pour les modèles routés limités au texte, le modèle de recherche doit également décrire
 les images pertinentes et inclure leurs URL sources.
 
 ```json
@@ -88,13 +89,16 @@ les échecs de génération postérieurs à l'envoi des en-têtes sont transmis 
 Lorsqu'un modèle routé figure dans le `noVisionModels` de son fournisseur — ou est déclaré texte seul pour ce modèle
 via `modelInputModalities` — et qu'une requête porte une image, opencodex décrit chaque image **avant** l'appel principal
 et la remplace par du texte, à condition qu'un plan de sidecar vision soit disponible. Sans plan disponible, l'image brute
-est supprimée au lieu d'être transmise à un backend texte seul. Le catalogue de modèles annonce l'entrée image pour chaque
-modèle couvert par le sidecar. Les combos annoncent l'entrée image seulement lorsque chaque membre accepte les images,
-nativement ou via un sidecar, et que le paramètre `imageInput` du combo n'est pas désactivé, afin que des clients comme
+est supprimée au lieu d'être transmise à un backend texte seul. Avec `visionSidecar.enabled: false`, le catalogue de modèles
+n'ajoute pas d'entrée image fournie par le sidecar aux modèles texte seuls, y compris les entrées personnalisées et les
+membres des combos. La prise en charge native des images et les modalités image explicitement configurées sont conservées.
+Si `enabled` est omis, l'annonce des capacités du sidecar reste activée ; la présence dans le catalogue ne garantit pas
+que les identifiants ou la capacité du sidecar sont disponibles. Les combos annoncent l'entrée image seulement lorsque
+chaque membre accepte les images, nativement ou via un sidecar activé, et que le paramètre `imageInput` du combo n'est pas désactivé, afin que des clients comme
 l'application Codex autorisent les pièces jointes au lieu de les bloquer avant l'exécution du sidecar. Lorsque
 `visionSidecar.model` est absent ou vide, le chemin d'exécution OpenAI, le tableau de bord et l'API de gestion
-utilisent le modèle de repli `gpt-5.4-mini`. Au démarrage, une ancienne valeur `gpt-5.4-mini` explicitement enregistrée
-est toujours migrée vers `gpt-5.6-luna` ; cette migration s'applique à une valeur stockée, et non à l'absence du
+utilisent le modèle de repli `gpt-6-luna`. Au démarrage, une ancienne valeur `gpt-5.4-mini` explicitement enregistrée
+est toujours migrée vers `gpt-6-luna`, et une valeur `gpt-5.6-luna` enregistrée l'est une seule fois ; cette migration s'applique à une valeur stockée, et non à l'absence du
 champ du modèle.
 
 - Les images peuvent provenir de messages utilisateur, développeur et de résultats d’outils, y compris de `view_image` dans Codex.
@@ -122,7 +126,7 @@ champ du modèle.
   mises en cache.
 
 L'API de gestion et le sélecteur du tableau de bord répertorient désormais les modèles qui peuvent réellement accepter des images.
-Lorsque le moteur correspondant est disponible, `gpt-5.6-luna` (OpenAI) et `claude-haiku-4-5` (Anthropic)
+Lorsque le moteur correspondant est disponible, `gpt-6-luna` (OpenAI) et `claude-haiku-4-5` (Anthropic)
 sont toujours proposés comme options de base. `PUT /api/sidecar-settings` rejette un modèle connu pour être
 texte uniquement, mais accepte toujours un identifiant inconnu afin que les noms personnalisés ou en avance sur le catalogue continuent de fonctionner.
 
@@ -131,7 +135,7 @@ texte uniquement, mais accepte toujours un identifiant inconnu afin que les noms
   "visionSidecar": {
     "enabled": true,
     "backend": "openai",
-    "model": "gpt-5.6-luna",
+    "model": "gpt-6-luna",
     "reasoning": "medium",
     "maxDescriptionsPerTurn": 8,
     "timeoutMs": 45000
@@ -146,7 +150,7 @@ Un modèle est marqué en texte uniquement par fournisseur :
   "providers": {
     "ollama-cloud": {
       "baseUrl": "https://ollama.com/v1",
-      "noVisionModels": ["glm-5.2", "gpt-oss", "qwen3-coder", "deepseek-v4-pro"]
+      "noVisionModels": ["glm-5.2", "gpt-oss", "qwen3-coder", "deepseek-v4-flash"]
     }
   }
 }
@@ -163,6 +167,18 @@ le délai d'attente et la limite précédemment choisis.
 `PUT /api/sidecar-settings` accepte les mêmes champs. Les mises à jour partielles laissent
 les clés omises inchangées. `timeoutMs` utilise les limites entières de l'environnement d'exécution
 (1–2147483647 ms).
+
+Un changement de l'état d'activation effectif de Vision via `PUT /api/sidecar-settings` actualise le catalogue et le cache gérés après l'enregistrement ; `catalogRefreshPending=true` signale que cette actualisation n'a pas abouti et ne constitue pas un accusé de réception du client.
+
+La carte du service auxiliaire de recherche web reprend la même forme de contrôle : la première
+ligne du sélecteur de modèle est **Désactivé (Off)**. La désactivation arrête l'interception de
+`web_search` par OpenCodex et l'intégration Codex écrit `web_search = "disabled"` dans
+`~/.codex/config.toml`, car Codex continue sinon d'annoncer son propre outil hébergé
+`web_search` natif, ce qu'il faut lorsqu'un serveur de recherche MCP doit être le seul chemin
+de recherche. La réactivation supprime cette ligne et rétablit la ligne racine `web_search`
+écrite par l'opérateur, enregistrée dans le journal Codex. L'écriture exige un
+`~/.codex/config.toml` géré (`ocx sync`) ; la carte du tableau de bord vous avertit
+lorsqu'elle n'a pas eu lieu et `ocx agent sidecar web --enabled off` indique si elle a réussi.
 
 Vous pouvez toujours définir `enabled: false` dans `config.json` si vous préférez modifier le
 fichier directement. La recherche et la description d'images avec OAuth Anthropic réutilisent les identifiants

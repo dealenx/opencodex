@@ -19,8 +19,19 @@ import {
   routedConfig,
   ROUTING_ENVELOPE,
 } from "../helpers/agent-task-recovery";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 
 const realDateNow = Date.now;
+
+// Direct handler dispatch never takes the writer lease that startServer would take, so it is refused.
+let releaseSpendHome: (() => void) | undefined;
+beforeEach(() => {
+  releaseSpendHome = acquireOwnedSpendHome();
+});
+afterEach(() => {
+  releaseSpendHome?.();
+  releaseSpendHome = undefined;
+});
 
 describe("agent task recovery security", () => {
   beforeEach(() => resetAgentTaskRecoveryState());
@@ -38,7 +49,7 @@ describe("agent task recovery security", () => {
     const header = { type: "input_text", text: ROUTING_ENVELOPE };
     const encrypted = { type: "encrypted_content", encrypted_content: FERNET_TASK };
     const inputs = [
-      agentMessage([header, encrypted, encrypted]),
+      agentMessage([header, encrypted, { type: "input_text", text: "" }, encrypted]),
       agentMessage([header, { ...encrypted, encrypted_content: FERNET_TASK.slice(0, 50) },
         { ...encrypted, encrypted_content: FERNET_TASK.slice(50) }]),
       agentMessage([{ ...header, text: ROUTING_ENVELOPE.replace("NEW_TASK", "new_task") }, encrypted]),
@@ -82,7 +93,14 @@ describe("agent task recovery security", () => {
 
   test("uses only the fixed ChatGPT endpoint and forwards only allowlisted credentials", async () => {
     const accountId = "acct-boundary";
-    const token = fakeChatGptJwt(accountId);
+    const headers = codexHeaders(accountId, {
+      "openai-beta": "responses=experimental",
+      "user-agent": "codex-test/1",
+      cookie: "private-cookie",
+      "x-private-caller-header": "private-value",
+      "x-codex-parent-thread-id": "parent-boundary",
+    });
+    const token = headers.get("authorization")!.slice("Bearer ".length);
     const assignment = "Keep credentials on their owning transport.";
     let recoveryUrl = "";
     let recoveryHeaders = new Headers();
@@ -109,13 +127,7 @@ describe("agent task recovery security", () => {
       routedConfig(),
       "xai/grok-4.5",
       encryptedInput(),
-      codexHeaders(accountId, {
-        "openai-beta": "responses=experimental",
-        "user-agent": "codex-test/1",
-        cookie: "private-cookie",
-        "x-private-caller-header": "private-value",
-        "x-codex-parent-thread-id": "parent-boundary",
-      }),
+      headers,
     );
 
     expect(response.status).toBe(200);
@@ -339,7 +351,7 @@ describe("agent task recovery security", () => {
       throw new Error("recovery must stay unreachable");
     }) as typeof fetch;
     const ambiguous = encryptedInput() as Array<{ content: Array<Record<string, unknown>> }>;
-    ambiguous[0]!.content.push({ type: "encrypted_content", encrypted_content: FERNET_TASK });
+    ambiguous[0]!.content.push({ type: "input_text", text: "" }, { type: "encrypted_content", encrypted_content: FERNET_TASK });
 
     const response = await post(
       routedConfig(),

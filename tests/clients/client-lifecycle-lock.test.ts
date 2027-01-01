@@ -1,9 +1,11 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  assertClientLifecycleHeld, withClientLifecycle, withClientLifecycleSync,
+  assertClientLifecycleHeld, tryHoldClientConnectAttempt, tryHoldExistingClientLockFile,
+  withClientConnectAttempt, withClientDisconnectAttempt, withClientLifecycle, withClientLifecycleSync,
   type ClientLifecycleHeld,
 } from "../../src/client/lifecycle-lock";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -195,6 +197,43 @@ test("same-process recursive acquisition is busy and independent namespaces rema
   }, { lockPath });
 }, PROCESS_TIMEOUT);
 
+test("every contended entry point and probe answers from one attempt that never waits", async () => {
+  // Orphan recovery probes these locks out of order and depends on the immediate answer.
+  const entries: Array<[suffix: string, contend: () => unknown, answer: "busy" | null]> = [
+    ["", () => withClientLifecycleSync(() => "entered", { lockPath }), "busy"],
+    ["", () => withClientLifecycle(async () => "entered", { lockPath }), "busy"],
+    ["", () => tryHoldExistingClientLockFile(lockPath), null],
+    [".connect-attempt", () => tryHoldClientConnectAttempt({ lockPath }), null],
+    [".connect-attempt", () => withClientConnectAttempt(async () => "entered", { lockPath }), "busy"],
+    [".disconnect-attempt", () => withClientDisconnectAttempt(async () => "entered", { lockPath }), "busy"],
+  ];
+  for (const [suffix, contend, answer] of entries) {
+    withClientLifecycleSync(() => {}, { lockPath: lockPath + suffix });
+    const holder = new Database(lockPath + suffix);
+    holder.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE");
+    const waits: unknown[] = [];
+    const exec = Database.prototype.exec;
+    const spy = spyOn(Database.prototype, "exec").mockImplementation(function (this: Database, sql, ...args) {
+      // Read the live connection setting at the only statement that could wait for the holder.
+      if (sql === "BEGIN IMMEDIATE") waits.push(Object.values(this.query("PRAGMA busy_timeout").get() as object)[0]);
+      return exec.call(this, sql, ...args);
+    });
+    const sleep = spyOn(Bun, "sleepSync");
+    try {
+      if (answer === "busy") {
+        let failure: unknown;
+        try { await contend(); } catch (error) { failure = error; }
+        expect(String((failure as { code?: unknown } | undefined)?.code)).toMatch(/^client_(?:lifecycle|connect|disconnect)_busy/);
+      } else expect(contend()).toBeNull();
+      expect(waits).toEqual([0]);
+      expect(sleep).not.toHaveBeenCalled();
+    } finally {
+      sleep.mockRestore(); spy.mockRestore();
+      holder.exec("ROLLBACK"); holder.close();
+    }
+  }
+}, PROCESS_TIMEOUT);
+
 test("real contender processes cannot enter a held async SQLite transaction", async () => {
   const held = holder();
   await ready(held.child, held.marker);
@@ -214,6 +253,32 @@ test("real contender processes cannot enter a held async SQLite transaction", as
   const after = contender(lockPath, true);
   expect(await exited(after)).toBe(0);
   expect(JSON.parse(await new Response(after.stdout).text())).toEqual({ ran: true, acquired: true });
+}, PROCESS_TIMEOUT);
+
+test("the lifecycle lock excludes an older SQLite holder and leaves no rollback journal", async () => {
+  const held = holder();
+  await ready(held.child, held.marker);
+  try {
+    expect(existsSync(`${lockPath}-journal`)).toBe(false);
+    const legacy = new Database(lockPath);
+    try {
+      legacy.exec("PRAGMA locking_mode = NORMAL; PRAGMA busy_timeout = 0");
+      expect(() => legacy.exec("BEGIN IMMEDIATE")).toThrow(/locked|busy/i);
+    } finally { legacy.close(); }
+  } finally {
+    writeFileSync(held.release, "release");
+    expect(await exited(held.child)).toBe(0);
+  }
+
+  const legacy = new Database(lockPath);
+  try {
+    legacy.exec("PRAGMA locking_mode = NORMAL; PRAGMA busy_timeout = 0; BEGIN IMMEDIATE");
+    const blocked = contender(lockPath, true);
+    expect(await exited(blocked)).toBe(0);
+    expect(JSON.parse(await new Response(blocked.stdout).text())).toEqual({ ran: false, code: "client_lifecycle_busy" });
+    legacy.exec("ROLLBACK");
+  } finally { legacy.close(); }
+  expect(withClientLifecycleSync(() => existsSync(`${lockPath}-journal`), { lockPath })).toBe(false);
 }, PROCESS_TIMEOUT);
 
 test("SIGKILL releases the OS lock without deleting or reclaiming the database", async () => {

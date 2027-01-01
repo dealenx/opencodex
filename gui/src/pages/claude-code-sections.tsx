@@ -1,22 +1,21 @@
 import { IconPlus, IconX } from "../icons";
-import { useT } from "../i18n/shared";
+import { SettingRow } from "../components/shared/SettingRow";
+import { CodeBlock } from "../components/v2-connect/code-block";
+import { useT } from "../i18n/translation-context";
 import { Trans } from "../i18n/provider";
 import { Select } from "../ui";
 import {
   applySidecarBackendChange,
   applySidecarModelChange,
+  applySidecarPoolChange,
   sidecarSelectValue,
   type SidecarSelectValue,
 } from "./claude-code-sidecar";
 import { AutoConnectSetting, SettingToggle } from "./claude-code-settings";
 import type { ClaudeCodeState, MapRow } from "./claude-code-types";
 import { newClientId } from "./claude-code-types";
-import type { TFn, TKey } from "../i18n/shared";
+import type { TFn, TKey } from "../i18n/translation-context";
 
-/**
- * Which detector proved the Claude login. Falls back to a generic label so an
- * unrecognised source id from a newer backend never renders a raw key.
- */
 function authSourceLabel(source: string | undefined, t: TFn): string {
   const known = ["claude-json-oauth", "claude-credentials-file", "macos-keychain", "exported-env"];
   return source && known.includes(source)
@@ -40,17 +39,16 @@ export function ClaudeCodeSettingsCard({
   return (
     <div className="card" style={{ overflow: "hidden" }}>
       {/*
-        The connection toggle lives in the Claude Code header, where it commits
-        immediately. Keeping a copy here as a Save-gated draft row meant one
-        setting with two controls and two different commit semantics — a user
-        who flipped this one and navigated away had changed nothing.
+        The connection toggle is not in this card: it commits immediately, so ClaudeCode
+        keeps it in its own card at the bottom of the page. A Save-gated draft copy once
+        lived here too: one setting with two controls and two commit semantics, so a user
+        who flipped it and navigated away had changed nothing. Keep exactly one control.
       */}
-      <div className="setting-row">
-        <div className="setting-label">
-          <span className="title">{t("claude.authMode")}</span>
-          <span className="desc">{t("claude.authModeHint")}</span>
-        </div>
-        <div className="setting-controls">
+      <SettingRow
+        variant="legacy"
+        label={t("claude.authMode")}
+        hint={t("claude.authModeHint")}
+        control={
           <Select
             value={state.authMode}
             options={[
@@ -64,8 +62,8 @@ export function ClaudeCodeSettingsCard({
             align="right"
             portal
           />
-        </div>
-      </div>
+        }
+      />
 
       {state.authModeOrigin && (
         <div className={`claude-effective-auth${state.authModeOrigin === "auto-unknown" ? " warn" : ""}`} role="status">
@@ -91,12 +89,11 @@ export function ClaudeCodeSettingsCard({
         onChange={systemEnv => onStateChange({ ...state, systemEnv })}
       />
 
-      <div className="setting-row">
-        <div className="setting-label">
-          <span className="title">{t("claude.fastMode")}</span>
-          <span className="desc">{t("claude.fastModeDesc")}</span>
-        </div>
-        <div className="setting-controls">
+      <SettingRow
+        variant="legacy"
+        label={t("claude.fastMode")}
+        hint={t("claude.fastModeDesc")}
+        control={
           <Select
             value={state.fastMode === null ? "auto" : state.fastMode ? "on" : "off"}
             options={[
@@ -110,26 +107,49 @@ export function ClaudeCodeSettingsCard({
             align="right"
             portal
           />
-        </div>
-      </div>
+        }
+      />
 
-      <div className="setting-row">
-        <div className="setting-label">
-          <span className="title">{t("claude.autoContext")}</span>
-          <span className="desc">{t("claude.autoContextDesc")}</span>
+      <SettingRow
+        variant="legacy"
+        label={t("claude.contextAccounting")}
+        hint={t("claude.contextAccountingDesc")}
+        control={
+          <Select
+            value={state.contextAccounting}
+            options={[
+              { value: "1m", label: t("claude.contextAccounting1m") },
+              { value: "200k", label: t("claude.contextAccounting200k") },
+            ]}
+            onChange={v => onStateChange({ ...state, contextAccounting: v === "200k" ? "200k" : "1m" })}
+            label={t("claude.contextAccounting")}
+            style={{ minWidth: 140 }}
+            align="right"
+            portal
+          />
+        }
+      />
+
+      {state.contextAccounting === "1m" && (
+        <SettingRow
+          variant="legacy"
+          wrapControl={false}
+          label={t("claude.autoContext")}
+          hint={t("claude.autoContextDesc")}
+          control={
+            <SettingToggle label={t("claude.autoContext")} checked={state.autoContext} onChange={autoContext => onStateChange({ ...state, autoContext })} />
+          }
+        >
           {state.maxContextTokens !== null && <span className="desc" style={{ color: "var(--muted)" }}>{t("claude.autoContextInert")}</span>}
-        </div>
-        <SettingToggle label={t("claude.autoContext")} checked={state.autoContext} onChange={autoContext => onStateChange({ ...state, autoContext })} />
-      </div>
+        </SettingRow>
+      )}
 
-      {state.autoContext && (
-        <div className="setting-row">
-          <div className="setting-label">
-            <span className="title">{t("claude.autoCompactWindow")}</span>
-            <span className="desc">{t("claude.autoCompactWindowDesc")}</span>
-            {state.autoCompactWindow !== null && <span className="desc" style={{ color: "var(--red)" }}>{t("claude.autoCompactWindowWarn")}</span>}
-          </div>
-          <div className="setting-controls">
+      {state.contextAccounting === "1m" && state.autoContext && (
+        <SettingRow
+          variant="legacy"
+          label={t("claude.autoCompactWindow")}
+          hint={t("claude.autoCompactWindowDesc")}
+          control={
             <Select
               value={state.autoCompactWindow === null ? "" : String(state.autoCompactWindow)}
               options={autoCompactOptions}
@@ -139,30 +159,35 @@ export function ClaudeCodeSettingsCard({
               align="right"
               portal
             />
-          </div>
-        </div>
+          }
+        >
+          {state.autoCompactWindow !== null && <span className="desc" style={{ color: "var(--red)" }}>{t("claude.autoCompactWindowWarn")}</span>}
+        </SettingRow>
       )}
 
-      <div className="setting-row">
-        <div className="setting-label">
-          <span className="title">{t("claude.injectAgents")}</span>
-          <span className="desc">{t("claude.injectAgentsDesc")}</span>
-        </div>
-        <SettingToggle label={t("claude.injectAgents")} checked={state.injectAgents} onChange={injectAgents => onStateChange({ ...state, injectAgents })} />
-      </div>
+      <SettingRow
+        variant="legacy"
+        wrapControl={false}
+        label={t("claude.injectAgents")}
+        hint={t("claude.injectAgentsDesc")}
+        control={
+          <SettingToggle label={t("claude.injectAgents")} checked={state.injectAgents} onChange={injectAgents => onStateChange({ ...state, injectAgents })} />
+        }
+      />
 
       {(["webSearchSidecar", "visionSidecar"] as const).map(key => {
         const override = state[key];
         const titleKey = key === "webSearchSidecar" ? "claude.webSearchSidecar" : "claude.visionSidecar";
         const hintKey = key === "webSearchSidecar" ? "claude.webSearchSidecarHint" : "claude.visionSidecarHint";
         const listId = `claude-sidecar-models-${key}`;
+        const backend = override?.backend ?? state.sidecarPools?.[key]?.backend;
         return (
-          <div className="setting-row" key={key} style={{ alignItems: "flex-start" }}>
-            <div className="setting-label setting-copy" style={{ flex: 1 }}>
+          <div className="setting-row claudecode-sidecar-row" key={key}>
+            <div className="setting-label setting-copy">
               <span className="title">{t(titleKey)}</span>
               <span className="desc">{t(hintKey)}</span>
             </div>
-            <div className="setting-controls" style={{ display: "flex", gap: 8 }}>
+            <div className="setting-controls">
               <Select
                 value={sidecarSelectValue(override)}
                 options={[
@@ -195,7 +220,6 @@ export function ClaudeCodeSettingsCard({
                 disabled={!override}
                 list={override ? listId : undefined}
                 aria-label={t("dash.sidecarModel")}
-                style={{ minWidth: 210 }}
                 autoComplete="off"
               />
               {override && (
@@ -204,6 +228,21 @@ export function ClaudeCodeSettingsCard({
                     <option key={m} value={m} />
                   ))}
                 </datalist>
+              )}
+              {backend === "anthropic" && (
+                <Select value={override?.anthropicInstance ?? ""} label={t("sidecar.pool")}
+                  options={[
+                    { value: "", label: t("sidecar.poolCurrent") },
+                    { value: "anthropic", label: t("sidecar.poolA") },
+                    { value: "anthropic2", label: t("sidecar.poolB") },
+                  ]}
+                  onChange={value => onStateChange({ ...state, [key]: applySidecarPoolChange(override, value) })}
+                  portal />
+              )}
+              {backend === "anthropic" && override?.anthropicInstance
+                && state.sidecarPools?.[key]?.parent
+                && override.anthropicInstance !== state.sidecarPools[key].parent && (
+                <span className="muted setting-hint">{t("sidecar.poolMixed")}</span>
               )}
             </div>
           </div>
@@ -215,14 +254,14 @@ export function ClaudeCodeSettingsCard({
 
 export function ClaudeCodeQuickstartSection({ manualEnv }: { manualEnv: string }) {
   const t = useT();
-  // Title lives in ClaudeCode's shared ccw-main-head so every rail pane shares one top inset.
+  // The section title lives in ClaudeCode's CcwSection heading.
   return (
     <>
-      <p className="muted text-label" style={{ margin: "0 0 8px" }}><Trans k="claude.quickstartHint" cmd="ocx claude" /></p>
-      <pre className="mono card" style={{ padding: "10px 14px", overflowX: "auto", margin: 0 }}>ocx claude</pre>
-      <details style={{ margin: "10px 0 0" }}>
-        <summary className="muted text-label" style={{ cursor: "pointer", padding: "2px 2px" }}>{t("claude.manualEnv")}</summary>
-        <pre className="mono card text-label" style={{ padding: "10px 14px", overflowX: "auto", margin: "6px 0 0" }}>{manualEnv}</pre>
+      <p className="muted text-label claude-quickstart-hint"><Trans k="claude.quickstartHint" cmd="ocx claude" /></p>
+      <CodeBlock code="ocx claude" />
+      <details className="claude-quickstart-manual">
+        <summary className="muted text-label">{t("claude.manualEnv")}</summary>
+        <CodeBlock code={manualEnv} size="sm" />
       </details>
     </>
   );
@@ -236,11 +275,11 @@ export function ClaudeCodeModelMapSection({
   onRowsChange: (rows: MapRow[]) => void;
 }) {
   const t = useT();
-  // Title + count live in ClaudeCode's shared ccw-main-head (stable across rail panes).
+  // Title + count live in ClaudeCode's CcwSection heading.
   return (
     <>
       <p className="muted text-label" style={{ margin: "0 0 8px" }}>{t("claude.modelMapHint")}</p>
-      <div className="stack" style={{ gap: 8 }}>
+      {rows.length > 0 && <div className="stack" style={{ gap: 8 }}>
         {rows.map((row, i) => (
           <div key={row.id} className="row" style={{ gap: 8 }}>
             <input
@@ -251,7 +290,7 @@ export function ClaudeCodeModelMapSection({
               onChange={e => onRowsChange(rows.map((r, j) => j === i ? { ...r, from: e.target.value } : r))}
               style={{ flex: 1 }}
             />
-            <span className="muted" aria-hidden>→</span>
+            <span className="muted" aria-hidden="true">→</span>
             <input
               className="input mono"
               value={row.to}
@@ -261,13 +300,13 @@ export function ClaudeCodeModelMapSection({
               style={{ flex: 1 }}
             />
             <button type="button" className="btn btn-ghost btn-icon btn-sm" onClick={() => onRowsChange(rows.filter((_, j) => j !== i))}
-              aria-label={t("claude.removeMapping")} style={{ color: "var(--red)" }}>
+              aria-label={t("claude.removeMapping")} title={`${t("claude.removeMapping")} #${i + 1}`} style={{ color: "var(--red)" }}>
               <IconX />
             </button>
           </div>
         ))}
-      </div>
-      <div style={{ marginTop: 8 }}>
+      </div>}
+      <div style={{ marginTop: rows.length > 0 ? 8 : 0 }}>
         <button type="button" className="btn btn-ghost btn-sm" onClick={() => onRowsChange([...rows, { id: newClientId(), from: "", to: "" }])}>
           <IconPlus /> {t("claude.addMapping")}
         </button>
@@ -295,7 +334,7 @@ function groupAliasesByProvider(aliases: AliasRow[]): Array<[string, AliasRow[]]
 
 export function ClaudeCodeAliasesSection({ aliases }: { aliases: AliasRow[] }) {
   const t = useT();
-  // Title + count live in ClaudeCode's shared ccw-main-head (stable across rail panes).
+  // Title + count live in ClaudeCode's CcwSection heading.
   return (
     <div className="claude-aliases">
       <p className="muted text-label claude-aliases-hint">{t("claude.aliasesHint")}</p>
